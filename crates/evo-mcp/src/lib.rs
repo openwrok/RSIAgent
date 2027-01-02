@@ -113,10 +113,16 @@ impl McpHost {
         Box::pin(async move {
             match self
                 .service
-                .prepare_complete(&self.caller, request, &self.prepare_config)
+                .prepare_complete_standalone_mcp(&self.caller, request, &self.prepare_config)
                 .await
             {
                 Ok(value) => structured(value),
+                Err(Error::Conflict(message))
+                    if message
+                        == evo_engine::delivery_surface::DELIVERY_ENVIRONMENT_MISMATCH_CODE =>
+                {
+                    structured_error(Error::Conflict("conflict".into()))
+                }
                 Err(error) => structured_error(error),
             }
         })
@@ -193,9 +199,21 @@ impl ServerHandler for McpHost {
 fn router_tool_source(router: &ToolRouter<McpHost>) -> CoreResult<ToolSourceV1> {
     evo_mcp_schema::tool_source_from_tools(router.list_all())
 }
+
+/// Returns the canonical v1 MCP [`ToolSourceV1`] produced by [`McpHost`]'s
+/// actual tool router (plan2:D-59, plan2:MT-07).
+pub fn mcp_tool_source() -> CoreResult<ToolSourceV1> {
+    router_tool_source(&McpHost::tool_router())
+}
+
 /// Descriptor utility only. Actual advertisement/prepare use the instance router.
 pub fn tool_descriptors() -> CoreResult<Vec<Value>> {
-    Ok(router_tool_source(&McpHost::tool_router())?.definitions)
+    Ok(mcp_tool_source()?.definitions)
+}
+
+/// Complete MCP tool source produced by the live router for this build.
+pub fn current_tool_source() -> CoreResult<ToolSourceV1> {
+    router_tool_source(&McpHost::tool_router())
 }
 
 pub async fn serve_stdio(
@@ -378,7 +396,13 @@ fn structured_error(error: Error) -> CallToolResult {
         Error::Invalid(_) => "invalid_input",
         Error::Forbidden => "forbidden",
         Error::NotFound => "not_found",
-        Error::Conflict(_) | Error::Capacity(_) => "conflict",
+        Error::Conflict(message) => {
+            match evo_core::error_codes::classify_conflict_message(message) {
+                evo_core::error_codes::ConflictClassification::Conflict(code)
+                | evo_core::error_codes::ConflictClassification::Gone(code) => code,
+            }
+        }
+        Error::Capacity(_) => "conflict",
         Error::Budget => "budget_unavailable",
         Error::Cancelled => "cancelled",
         Error::ClockRegressed => "clock_regressed",
@@ -437,5 +461,23 @@ mod tests {
             old.structured_content.unwrap(),
             json!({"error":{"code":"conflict"}})
         );
+    }
+    #[test]
+    fn allowlisted_domain_conflict_and_gone_codes_are_preserved_in_mcp() {
+        for code in [
+            "epoch_mismatch",
+            "memory_lineage_conflict",
+            "bank_archived",
+            "ingest_payload_mismatch",
+            "run_archived",
+            "recall_receipt_expired",
+        ] {
+            let result = structured_error(Error::Conflict(code.into()));
+            assert_eq!(result.is_error, Some(true));
+            assert_eq!(
+                result.structured_content.unwrap(),
+                json!({"error":{"code":code}})
+            );
+        }
     }
 }

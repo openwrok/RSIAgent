@@ -200,12 +200,13 @@ pub struct ArchivedPage {
 // The runs of one namespace that may be old enough and free. The capacity index
 // names the service runs that are not archived, so no other body is read.
 // ?1 namespace, ?2 latest created_at in seconds, ?3 now in milliseconds.
-fn candidates_query() -> String {
+fn candidates_where_clause() -> String {
     format!(
-        "SELECT o.id FROM (SELECT namespace,kind,id FROM objects INDEXED BY objects_capacity_run \
+        "FROM (SELECT namespace,kind,id FROM objects INDEXED BY objects_capacity_run \
            WHERE ({RUN_PREDICATE}) AND namespace=?1 AND kind='artifact') i \
          CROSS JOIN objects o ON o.namespace=i.namespace AND o.kind=i.kind AND o.id=i.id \
          WHERE json_extract(o.body,'$.schema_version') IS NULL \
+           AND typeof(json_extract(o.body,'$.created_at'))='integer' \
            AND json_extract(o.body,'$.created_at')<=?2 \
            AND NOT EXISTS(SELECT 1 FROM objects t \
              WHERE t.namespace=?1 AND t.kind='tombstone' AND t.id=o.id) \
@@ -213,8 +214,25 @@ fn candidates_query() -> String {
              CROSS JOIN memory_snapshots s ON s.bank_id=b.bank_id \
              WHERE b.namespace=?1 AND s.expires_at_ms>?3 AND s.anchor_run_id IS NOT NULL) \
            AND NOT EXISTS(SELECT 1 FROM revoke_cleanup_jobs j WHERE j.namespace=?1 \
-             AND j.source_kind='artifact' AND j.source_id=o.id AND j.state<>'complete') \
-         ORDER BY json_extract(o.body,'$.created_at'),o.id"
+             AND j.source_kind='artifact' AND j.source_id=o.id AND j.state<>'complete')"
+    )
+}
+
+fn candidates_first_query() -> String {
+    format!(
+        "SELECT o.id, CAST(json_extract(o.body,'$.created_at') AS INTEGER) AS created_at, o.body {} \
+         ORDER BY json_extract(o.body,'$.created_at') ASC, o.id ASC LIMIT ?4",
+        candidates_where_clause()
+    )
+}
+
+fn candidates_after_query() -> String {
+    format!(
+        "SELECT o.id, CAST(json_extract(o.body,'$.created_at') AS INTEGER) AS created_at, o.body {} \
+           AND (json_extract(o.body,'$.created_at')>?4 \
+                OR (json_extract(o.body,'$.created_at')=?4 AND o.id>?5)) \
+         ORDER BY json_extract(o.body,'$.created_at') ASC, o.id ASC LIMIT ?6",
+        candidates_where_clause()
     )
 }
 
@@ -254,6 +272,31 @@ fn archived_body(body: &str, value: &Value, now_ms: i64) -> Result<Value> {
 }
 
 impl Session {
+    /// Returns the strictly parsed [`ServiceRunArchive`] when `id` in
+    /// `ctx.namespace()` is a valid archived service run backed by its
+    /// `run -> snapshot` dependency edge (`plan2:AM-50`, `plan2:A1-17`).
+    pub async fn valid_archived_service_run(
+        &mut self,
+        ctx: &Context,
+        id: &str,
+    ) -> Result<Option<ServiceRunArchive>> {
+        let Some(row) = self.object_row(ctx, "artifact", id).await? else {
+            return Ok(None);
+        };
+        let Ok(value) = parse_strict_json(&row.body) else {
+            return Ok(None);
+        };
+        let Some(archived) = service_run_archive_body(&value) else {
+            return Ok(None);
+        };
+        if !crate::revocation::valid_service_run_source(&mut self.tx, ctx.namespace(), id, &value)
+            .await?
+        {
+            return Ok(None);
+        }
+        Ok(Some(archived))
+    }
+
     /// Places left for archived service runs in the whole instance.
     pub async fn archived_service_run_places(&mut self, ctx: &Context) -> Result<u64> {
         ctx.require(&[Role::Admin])?;
@@ -275,6 +318,25 @@ impl Session {
         after_days: u64,
         page: usize,
     ) -> Result<ArchivedPage> {
+        let (archived, _) = self
+            .archive_service_runs_from(ctx, now_ms, after_days, page, None)
+            .await?;
+        Ok(archived)
+    }
+
+    /// Bounded `(created_at, id)` keyset-paginated service-run archival.
+    /// Returns the page summary and, when `page.more` is `true`, the cursor
+    /// `(created_at, id)` immediately preceding the next unarchived eligible
+    /// run so subsequent pages continue without rescanning skipped rows
+    /// (`plan2:A1-17`, `plan2:D-84`). It does not commit.
+    pub async fn archive_service_runs_from(
+        &mut self,
+        ctx: &Context,
+        now_ms: i64,
+        after_days: u64,
+        page: usize,
+        after: Option<&(i64, String)>,
+    ) -> Result<(ArchivedPage, Option<(i64, String)>)> {
         ctx.require(&[Role::Admin])?;
         if after_days < MIN_ARCHIVE_AFTER_DAYS {
             return Err(Error::Invalid(
@@ -286,7 +348,7 @@ impl Session {
         }
         self.savepoint("SAVEPOINT memory_run_archive").await?;
         let outcome = self
-            .archive_run_page(ctx, now_ms, after_days, page.min(MAX_ARCHIVE_PAGE))
+            .archive_run_page(ctx, now_ms, after_days, page.min(MAX_ARCHIVE_PAGE), after)
             .await;
         if outcome.is_err() {
             self.savepoint("ROLLBACK TO memory_run_archive").await?;
@@ -301,60 +363,88 @@ impl Session {
         now_ms: i64,
         after_days: u64,
         page: usize,
-    ) -> Result<ArchivedPage> {
+        after: Option<&(i64, String)>,
+    ) -> Result<(ArchivedPage, Option<(i64, String)>)> {
         let places = self.archived_service_run_places(ctx).await?;
         let room = places.min(page as u64);
         let age_ms = i64::try_from(after_days.saturating_mul(DAY_MS)).unwrap_or(i64::MAX);
         let latest = now_ms.saturating_sub(age_ms).div_euclid(1000);
-        // Audited: built from constants of this crate alone.
-        let ids: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(candidates_query()))
-            .bind(ctx.namespace())
-            .bind(latest)
-            .bind(now_ms)
-            .fetch_all(&mut *self.tx)
-            .await
-            .map_err(internal)?;
+        let batch_limit = (room as usize)
+            .saturating_add(1)
+            .clamp(64, MAX_ARCHIVE_PAGE + 1);
+        let mut scan_cursor: Option<(i64, String)> = after.cloned();
+        let mut next_cursor: Option<(i64, String)> = after.cloned();
         let mut archived = Vec::new();
         let mut more = false;
-        for id in ids {
-            let body: String = sqlx::query_scalar(
-                "SELECT body FROM objects WHERE namespace=? AND kind='artifact' AND id=?",
-            )
-            .bind(ctx.namespace())
-            .bind(&id)
-            .fetch_one(&mut *self.tx)
-            .await
-            .map_err(internal)?;
-            let Ok(value) = parse_strict_json(&body) else {
-                continue;
-            };
-            if service_run_body(&value).is_none()
-                || !crate::revocation::valid_service_run_source(
-                    &mut self.tx,
-                    ctx.namespace(),
-                    &id,
-                    &value,
-                )
-                .await?
+        'batches: loop {
+            // Audited: built from constants of this crate alone.
+            let rows: Vec<(String, i64, String)> = if let Some((after_ts, after_id)) = &scan_cursor
             {
-                continue;
-            }
-            if archived.len() as u64 == room {
-                more = true;
+                sqlx::query_as(sqlx::AssertSqlSafe(candidates_after_query()))
+                    .bind(ctx.namespace())
+                    .bind(latest)
+                    .bind(now_ms)
+                    .bind(after_ts)
+                    .bind(after_id)
+                    .bind(batch_limit as i64)
+                    .fetch_all(&mut *self.tx)
+                    .await
+                    .map_err(internal)?
+            } else {
+                sqlx::query_as(sqlx::AssertSqlSafe(candidates_first_query()))
+                    .bind(ctx.namespace())
+                    .bind(latest)
+                    .bind(now_ms)
+                    .bind(batch_limit as i64)
+                    .fetch_all(&mut *self.tx)
+                    .await
+                    .map_err(internal)?
+            };
+            let fetched = rows.len();
+            if fetched == 0 {
                 break;
             }
-            sqlx::query(
-                "UPDATE objects SET body=?,revision=revision+1
-                 WHERE namespace=? AND kind='artifact' AND id=?",
-            )
-            .bind(archived_body(&body, &value, now_ms)?.to_string())
-            .bind(ctx.namespace())
-            .bind(&id)
-            .execute(&mut *self.tx)
-            .await
-            .map_err(internal)?;
-            self.redact_cache(ctx, &id).await?;
-            archived.push(id);
+            for (id, created_at, body) in rows {
+                let Ok(value) = parse_strict_json(&body) else {
+                    scan_cursor = Some((created_at, id));
+                    next_cursor = scan_cursor.clone();
+                    continue;
+                };
+                if service_run_body(&value).is_none()
+                    || !crate::revocation::valid_service_run_source(
+                        &mut self.tx,
+                        ctx.namespace(),
+                        &id,
+                        &value,
+                    )
+                    .await?
+                {
+                    scan_cursor = Some((created_at, id));
+                    next_cursor = scan_cursor.clone();
+                    continue;
+                }
+                if archived.len() as u64 == room {
+                    more = true;
+                    break 'batches;
+                }
+                sqlx::query(
+                    "UPDATE objects SET body=?,revision=revision+1
+                     WHERE namespace=? AND kind='artifact' AND id=?",
+                )
+                .bind(archived_body(&body, &value, now_ms)?.to_string())
+                .bind(ctx.namespace())
+                .bind(&id)
+                .execute(&mut *self.tx)
+                .await
+                .map_err(internal)?;
+                self.redact_cache(ctx, &id).await?;
+                archived.push(id.clone());
+                scan_cursor = Some((created_at, id));
+                next_cursor = scan_cursor.clone();
+            }
+            if fetched < batch_limit {
+                break;
+            }
         }
         let count = archived.len() as u64;
         if count > 0 {
@@ -365,11 +455,14 @@ impl Session {
             )
             .await?;
         }
-        Ok(ArchivedPage {
-            archived: count,
-            remaining_capacity: places - count,
-            more,
-        })
+        Ok((
+            ArchivedPage {
+                archived: count,
+                remaining_capacity: places - count,
+                more,
+            },
+            more.then_some(next_cursor).flatten(),
+        ))
     }
 }
 
@@ -383,29 +476,67 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = crate::Store::open(&dir.path().join("db")).await.unwrap();
         let mut session = store.session().await.unwrap();
-        let plan: Vec<String> = sqlx::query(sqlx::AssertSqlSafe(format!(
+        let first_plan: Vec<String> = sqlx::query(sqlx::AssertSqlSafe(format!(
             "EXPLAIN QUERY PLAN {}",
-            candidates_query()
+            candidates_first_query()
         )))
         .bind("n")
-        .bind(0)
-        .bind(0)
+        .bind(0_i64)
+        .bind(0_i64)
+        .bind(501_i64)
         .fetch_all(&mut *session.tx)
         .await
         .unwrap()
         .iter()
         .map(|row| row.get("detail"))
         .collect();
-        println!("{}", plan.join("\n"));
-        assert!(
-            plan.iter()
-                .any(|step| step.contains("objects_capacity_run (namespace=?)")),
-            "{plan:?}"
-        );
-        // Every other read of `objects` is by key.
-        for step in &plan {
-            assert!(!step.starts_with("SCAN objects"), "{plan:?}");
-            assert!(!step.starts_with("SCAN o"), "{plan:?}");
+        let after_plan: Vec<String> = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN QUERY PLAN {}",
+            candidates_after_query()
+        )))
+        .bind("n")
+        .bind(0_i64)
+        .bind(0_i64)
+        .bind(0_i64)
+        .bind("run-0")
+        .bind(501_i64)
+        .fetch_all(&mut *session.tx)
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| row.get("detail"))
+        .collect();
+        for (label, plan) in [("first", &first_plan), ("after", &after_plan)] {
+            assert!(
+                plan.iter()
+                    .any(|step| step.contains("objects_capacity_run (namespace=?)")),
+                "{label}: {plan:?}"
+            );
+            // Every other read of `objects` is by key.
+            for step in plan {
+                assert!(!step.starts_with("SCAN objects"), "{label}: {plan:?}");
+                assert!(!step.starts_with("SCAN o"), "{label}: {plan:?}");
+            }
         }
+    }
+
+    #[test]
+    fn service_run_archive_body_refuses_an_array_of_the_field_values() {
+        let array = json!([
+            SERVICE_RUN_ARCHIVE_SCHEMA,
+            "run-1",
+            "agent",
+            "snapshot-1",
+            1,
+            "a".repeat(64),
+            1000,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null
+        ]);
+        assert!(service_run_archive_body(&array).is_none());
     }
 }

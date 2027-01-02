@@ -252,6 +252,17 @@ async fn legacy(case: &str) -> LegacyFixture {
             LEGACY_CONTROL_AUDIT.len()
         );
     }
+    sqlx::query(
+        "INSERT OR IGNORE INTO revoke_watermark(namespace,seq,digest)
+         SELECT DISTINCT namespace, 0, ? FROM (
+             SELECT namespace FROM objects
+             UNION SELECT namespace FROM audit
+         )",
+    )
+    .bind(evo_storage::ZERO_WATERMARK_DIGEST)
+    .execute(&pool)
+    .await
+    .unwrap();
     pool.close().await;
     LegacyFixture {
         _dir: dir,
@@ -920,7 +931,9 @@ impl ModelTransport for Gate {
     ) -> Result<TransportCompletion> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         let output = match self.mode {
-            0 | 3 => fixture_suggestion(request)?,
+            0 | 3 => fixture_suggestion(request, LOSING_ORDER)?,
+            // As mode 0, with the order the control's task is graded by.
+            6 => fixture_suggestion(request, WINNING_ORDER)?,
             // Nothing to edit: the step ends without a candidate and succeeds.
             4 => "[]".into(),
             _ => "measured fixture work completed before link loss".into(),
@@ -965,7 +978,10 @@ impl ModelTransport for Gate {
         })
     }
 }
-fn fixture_suggestion(request: &ModelRequest) -> Result<String> {
+const LOSING_ORDER: &str = "config_precedence.v1: lowest_layer_first";
+const WINNING_ORDER: &str = "config_precedence.v1: highest_layer_first";
+
+fn fixture_suggestion(request: &ModelRequest, order: &str) -> Result<String> {
     let source = request
         .source_closure
         .first()
@@ -1013,14 +1029,18 @@ fn fixture_suggestion(request: &ModelRequest) -> Result<String> {
             expected_text_digest: hash(b""),
             exact_anchor: None,
             operation: TextEditOperation::Insert {
-                text: " [fixture]".into(),
+                text: if request.stage == ModelStage::ReflectFailure {
+                    order.into()
+                } else {
+                    " [fixture]".into()
+                },
             },
         },
     };
     Ok(crate::model_answer::model_answer(request, &[suggestion]))
 }
 struct PaidFixture {
-    _dir: tempfile::TempDir,
+    _dir: routed_world::WorldDir,
     path: PathBuf,
     store: Store,
     admin: Context,
@@ -1030,13 +1050,18 @@ struct PaidFixture {
 }
 async fn paid_fixture(mode: u8) -> PaidFixture {
     let PaidWorld {
-        _dir: dir,
+        _dir: mut dir,
         path,
         store,
         admin,
         journal,
         request,
+        ..
     } = paid_world("price-v1", 20, &["run-failure", "run-success"]).await;
+    // The modes whose reflection answers with an edit go on to evaluate it.
+    if matches!(mode, 0 | 3 | 6) {
+        dir.take_turn();
+    }
     let gate = Gate::new(mode);
     let broker = Arc::new(
         PersistentModelBroker::new(
@@ -1535,13 +1560,25 @@ async fn partial_with_unknown_pending_stays_draining_before_blocked() {
                 assert_eq!(fact.payload["reason"], "keep_incumbent_not_improved");
                 assert_eq!(
                     fact.payload["class"],
-                    json!({"class":"keep_incumbent_not_improved", "parent_total_micros":1_000_000, "candidate_total_micros":1_000_000})
+                    json!({"class":"keep_incumbent_not_improved", "parent_total_micros":0, "candidate_total_micros":0})
                 );
             }
         }
         session.commit().await.unwrap();
         let calls = call_rows(&healthy).await;
         assert!(!calls.is_empty());
+        // The two zero totals were evaluated: each side of the task was
+        // reserved and settled.
+        let evaluated: Vec<_> = calls
+            .iter()
+            .filter(|c| c.stage == BudgetStage::DevelopmentExecution)
+            .collect();
+        assert_eq!(evaluated.len(), 2);
+        assert!(
+            evaluated
+                .iter()
+                .all(|c| c.state == BudgetCallState::Finalized)
+        );
         assert!(
             calls
                 .iter()
@@ -1582,6 +1619,37 @@ async fn partial_with_unknown_pending_stays_draining_before_blocked() {
         assert_eq!(raw_record(&reopened, &healthy.admin, &id).await, original);
         assert_eq!(healthy.gate.calls.load(Ordering::SeqCst), count);
         assert_eq!(full_image(&healthy.path), image);
+    }
+    // The same world with a suggestion that scores reaches a candidate.
+    {
+        let scoring = paid_fixture(6).await;
+        let accepted = scoring
+            .dispatcher
+            .submit(&scoring.admin, "optimization.step", scoring.request.clone())
+            .await
+            .unwrap();
+        let id = accepted.identity().id.to_owned();
+        let done = paid_state(&scoring, &id, ManagementJobState::Succeeded).await;
+        let progress = done.optimization.as_ref().unwrap();
+        let completed = progress
+            .stages
+            .iter()
+            .find(|s| s.kind == "step_completed")
+            .unwrap();
+        let mut session = scoring.store.session().await.unwrap();
+        let fact: evo_engine::optimization::StageFact = session
+            .need(&scoring.admin, "artifact", &completed.artifact_id)
+            .await
+            .unwrap();
+        session.commit().await.unwrap();
+        assert_eq!(fact.payload["status"], "candidate");
+        assert_eq!(fact.payload["selection"]["parent_total_micros"], 0);
+        assert!(
+            fact.payload["selection"]["candidate_total_micros"]
+                .as_i64()
+                .unwrap()
+                > 0
+        );
     }
     let fx = paid_fixture(0).await;
     let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", fx.path.display()))
@@ -3342,7 +3410,7 @@ async fn an_ending_without_ledger_rows_writes_what_it_always_wrote() {
             Ending::RevokedInput => (
                 ManagementJobState::Failed,
                 "failed",
-                "conflict",
+                "source_revoked",
                 &["management.job.admission_failed"],
             ),
             Ending::BackgroundFailure => (
@@ -3404,7 +3472,8 @@ async fn shown_codes(fx: &PaidFixture, id: &str) -> Vec<String> {
 fn own_code(ending: Ending) -> &'static str {
     match ending {
         Ending::Cancel => "cancelled",
-        Ending::InvalidInput | Ending::RevokedInput | Ending::BackgroundFailure => "conflict",
+        Ending::InvalidInput | Ending::BackgroundFailure => "conflict",
+        Ending::RevokedInput => "source_revoked",
         Ending::Unconfigured => "optimization_backend_unconfigured",
     }
 }
@@ -4252,7 +4321,7 @@ impl RoutingTable {
 }
 
 struct Routed {
-    _dir: tempfile::TempDir,
+    _dir: routed_world::WorldDir,
     path: PathBuf,
     journal: Context,
     store: Store,
@@ -4372,6 +4441,7 @@ impl Routed {
     /// The step ran to its end: the fixture's candidate does not beat the
     /// incumbent, so the job is blocked with that class.
     async fn completed(&self) -> ManagementJobV2 {
+        let _turn = routed_world::WorkspaceTurn::take();
         let job = self
             .run(&self.dispatcher(), ManagementJobState::Blocked)
             .await;
@@ -4909,7 +4979,9 @@ async fn a_ranking_service_retired_after_reflection_gets_no_request() {
     // Without the retirement this step does ask the ranking service.
     let table = RoutingTable::new("wide", &ROUTED_SLOTS, 200);
     let fx = Routed::of(table, &runs, 8, &[], true).await;
+    let turn = routed_world::WorkspaceTurn::take();
     fx.run(&fx.dispatcher(), ManagementJobState::Blocked).await;
+    drop(turn);
     assert_eq!(fx.counts(), [2, 0, 1, 0]);
 
     let table = RoutingTable::new("wide", &ROUTED_SLOTS, 200);

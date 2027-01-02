@@ -2,6 +2,7 @@
 //! plan2:AM-07, plan2:D-84).
 use evo_core::capacity::{CapacityLimits, MAX_MEMORY_DIFF_EVENTS};
 use evo_core::clock::Clock;
+use evo_core::extraction_permit::ExtractionPermit;
 use evo_core::{Context, Error, Role};
 use evo_storage::Store;
 use evo_storage::memory::banks::{
@@ -63,9 +64,25 @@ async fn fixture() -> Fixture {
         .configure_memory_bank(&admin("n"), &configure)
         .await
         .unwrap();
-    let body = json!({"host_class": "claude"});
+    let body = json!({
+        "id": "run1",
+        "owner": "agent",
+        "goal": "g",
+        "snapshot_id": "snapshot",
+        "improver_version": "unavailable",
+        "capabilities": [],
+        "status": "prepared",
+        "source": "trusted_host_snapshot",
+        "created_at": 1,
+        "host_class": "claude",
+        "ingress": "http"
+    });
     session
         .put(&admin("n"), "artifact", "run1", "admin", &body)
+        .await
+        .unwrap();
+    session
+        .put_edge(&admin("n"), "artifact", "run1", "artifact", "snapshot")
         .await
         .unwrap();
     session.commit().await.unwrap();
@@ -186,7 +203,14 @@ async fn ingest(f: &Fixture, ingest_id: &str, summary: &str) -> (String, String,
         code_round: None,
     };
     let mut session = f.store.session().await.unwrap();
-    let out = session.ingest_memory_trace(&host(), &input).await.unwrap();
+    let out = session
+        .ingest_memory_trace(
+            ExtractionPermit::test_only_bypass_kill_switch(),
+            &host(),
+            &input,
+        )
+        .await
+        .unwrap();
     session.commit().await.unwrap();
     let record = out.records[0].clone();
     (record.record_id, record.lineage_id, record.supersedes)
@@ -757,6 +781,16 @@ async fn an_archived_bank_is_cleaned_but_its_records_are_not_archived() {
             other => panic!("{step:?}: {other:?}"),
         }
     }
+    for ids in [&["s1".to_owned()][..], &["missing-id".to_owned()][..]] {
+        let mut session = f.store.session().await.unwrap();
+        match session
+            .archive_memory_records(&admin("n"), &f.bank, ids)
+            .await
+        {
+            Err(MemoryError::Refused(refusal)) => assert_eq!(refusal.code, "bank_archived"),
+            other => panic!("archive_memory_records({ids:?}) on archived bank: {other:?}"),
+        }
+    }
     assert_eq!(state(&f).await, before);
 }
 
@@ -789,6 +823,25 @@ async fn only_an_admin_of_the_bank_namespace_cleans_it() {
     assert_eq!(state(&f).await, before);
 }
 
+#[tokio::test]
+async fn revoked_record_postings_are_deleted_even_under_a_live_snapshot() {
+    let f = fixture().await;
+    let (id, _, _) = ingest(&f, "i1", "secret token").await;
+    // Mark the record revoked while keeping residual postings and a live snapshot
+    // spanning its [commit_seq, ended_seq) window.
+    execute(
+        &f,
+        &format!(
+            "UPDATE memory_records SET state='revoked', ended_seq=commit_seq+5 WHERE record_id='{id}'"
+        ),
+    )
+    .await;
+    snapshots(&f, "live", 1, 2, NOW + DAY).await;
+    assert!(count(&f, "memory_token_postings").await > 0);
+    assert!(page(&f, Step::Postings).await > 0);
+    assert_eq!(count(&f, "memory_token_postings").await, 0);
+}
+
 /// The write lock must not be held while memory tables are counted.
 #[test]
 fn cleanup_storage_counts_no_table() {
@@ -806,22 +859,6 @@ async fn page_time_probe() {
     let f = fixture().await;
     let (bank, d) = (f.bank.clone(), digest());
     let old = NOW - 100 * DAY;
-    // The items table with the bank in its key, as the pages expect it.
-    let table = texts(
-        &f,
-        "SELECT sql FROM sqlite_master WHERE name='memory_recall_receipt_items'",
-    )
-    .await
-    .remove(0);
-    let keyed = table.replace(
-        "PRIMARY KEY(receipt_id, role, rank)",
-        "PRIMARY KEY(receipt_id, bank_id, role, rank)",
-    );
-    assert_ne!(keyed, table);
-    execute(&f, &format!(
-        "DROP TABLE memory_recall_receipt_items; {keyed}; CREATE INDEX memory_recall_receipt_items_record ON memory_recall_receipt_items(bank_id, record_id)"
-    ))
-    .await;
     // The newest of the records are active; the rest are superseded.
     records(&f, "gone", RECORDS, "project", old).await;
     execute(&f, "UPDATE memory_records SET state='superseded', ended_seq=commit_seq+1; UPDATE memory_banks SET active_count=0").await;
@@ -885,4 +922,215 @@ fn report(what: &str, mut times: Vec<Duration>) {
         times[times.len() / 2],
         times[times.len() - 1]
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn append_cleanup_receipts_refuses_non_0700_exports_dir_and_non_0600_export_file() {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+
+    let sample = |id: &str| DeletedReceipt {
+        receipt_id: id.into(),
+        bank_id: "b1".into(),
+        bank_epoch_id: "e1".into(),
+        snapshot_id: None,
+        actor: "agent".into(),
+        actor_host_class: "host-class".into(),
+        source_ingress: Some("http".into()),
+        request_key: format!("rk-{id}"),
+        request_payload_sha256: digest(),
+        run_id: "run1".into(),
+        read_watermark_seq: 1,
+        ns_revoke_seq: 0,
+        ns_revoke_digest: digest(),
+        memory_context_sha256: Some(digest()),
+        policy_digest: digest(),
+        offered_count: 0,
+        delivered_count: 0,
+        attached_status: "not_claimed".into(),
+        recorded_at_ms: NOW - 45 * DAY,
+        items: Vec::new(),
+    };
+
+    // 1. Pre-existing exports/ with mode != 0700 -> refused, no export file created, DB unchanged.
+    for bad_dir_mode in [0o755u32, 0o750, 0o1700] {
+        let f = fixture().await;
+        receipt(&f, "r-dir", NOW - 45 * DAY, &[]).await;
+        let exports_dir = f._dir.path().join("exports");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&exports_dir)
+            .unwrap();
+        std::fs::set_permissions(&exports_dir, std::fs::Permissions::from_mode(bad_dir_mode))
+            .unwrap();
+        let actual_mode = std::fs::symlink_metadata(&exports_dir).unwrap().mode() & 0o7777;
+        if actual_mode != bad_dir_mode {
+            continue;
+        }
+        let err = f
+            .store
+            .append_cleanup_receipts_jsonl(&admin("n"), "job_dir_bad", &[sample("r-dir")])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::Invalid(_)),
+            "dir mode {bad_dir_mode:#o}: expected Invalid, got {err:?}"
+        );
+        assert!(!exports_dir.join("cleanup-job_dir_bad.jsonl").exists());
+        assert_eq!(count(&f, "memory_recall_receipts").await, 1);
+    }
+
+    // 2. Pre-existing cleanup-<job_id>.jsonl with mode != 0600 -> refused, existing bytes untouched.
+    for bad_file_mode in [0o644u32, 0o640, 0o400, 0o1600] {
+        let f = fixture().await;
+        let exports_dir = f._dir.path().join("exports");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&exports_dir)
+            .unwrap();
+        let target = exports_dir.join("cleanup-job_file_bad.jsonl");
+        let existing = b"{\"existing\":1}\n";
+        std::fs::write(&target, existing).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(bad_file_mode)).unwrap();
+        let actual_mode = std::fs::symlink_metadata(&target).unwrap().mode() & 0o7777;
+        if actual_mode != bad_file_mode {
+            continue;
+        }
+        let err = f
+            .store
+            .append_cleanup_receipts_jsonl(&admin("n"), "job_file_bad", &[sample("r-file")])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::Invalid(_)),
+            "file mode {bad_file_mode:#o}: expected Invalid, got {err:?}"
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), existing);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn append_cleanup_receipts_prepends_newline_only_when_existing_file_lacks_trailing_newline() {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+    let f = fixture().await;
+    let exports_dir = f._dir.path().join("exports");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&exports_dir)
+        .unwrap();
+    let target = exports_dir.join("cleanup-job_tail.jsonl");
+    let unterminated = b"{\"truncated_tail\":";
+    std::fs::write(&target, unterminated).unwrap();
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let make = |id: &str| DeletedReceipt {
+        receipt_id: id.into(),
+        bank_id: f.bank.clone(),
+        bank_epoch_id: f.epoch.clone(),
+        snapshot_id: None,
+        actor: "agent".into(),
+        actor_host_class: "host-class".into(),
+        source_ingress: Some("http".into()),
+        request_key: format!("rk-{id}"),
+        request_payload_sha256: digest(),
+        run_id: "run1".into(),
+        read_watermark_seq: 1,
+        ns_revoke_seq: 0,
+        ns_revoke_digest: digest(),
+        memory_context_sha256: Some(digest()),
+        policy_digest: digest(),
+        offered_count: 0,
+        delivered_count: 0,
+        attached_status: "not_claimed".into(),
+        recorded_at_ms: NOW - 45 * DAY,
+        items: Vec::new(),
+    };
+
+    // Appending onto a non-empty file lacking a trailing '\n' must prepend '\n'.
+    f.store
+        .append_cleanup_receipts_jsonl(&admin("n"), "job_tail", &[make("r-after-tail")])
+        .await
+        .unwrap();
+    let after_first = std::fs::read_to_string(&target).unwrap();
+    assert!(after_first.ends_with('\n'));
+    let lines1: Vec<&str> = after_first.lines().collect();
+    assert_eq!(lines1.len(), 2, "raw={after_first:?}");
+    assert_eq!(lines1[0], "{\"truncated_tail\":");
+    let parsed1: DeletedReceipt = serde_json::from_str(lines1[1]).unwrap();
+    assert_eq!(parsed1.receipt_id, "r-after-tail");
+
+    // Appending onto a file that already ends with '\n' must NOT insert a blank line.
+    f.store
+        .append_cleanup_receipts_jsonl(&admin("n"), "job_tail", &[make("r-second")])
+        .await
+        .unwrap();
+    let after_second = std::fs::read_to_string(&target).unwrap();
+    assert!(!after_second.contains("\n\n"), "raw={after_second:?}");
+    let lines2: Vec<&str> = after_second.lines().collect();
+    assert_eq!(lines2.len(), 3, "raw={after_second:?}");
+    let parsed2: DeletedReceipt = serde_json::from_str(lines2[2]).unwrap();
+    assert_eq!(parsed2.receipt_id, "r-second");
+}
+
+#[tokio::test]
+async fn append_cleanup_receipts_truncates_back_to_orig_len_on_partial_write_failure() {
+    let f = fixture().await;
+    let make = |id: &str| DeletedReceipt {
+        receipt_id: id.into(),
+        bank_id: f.bank.clone(),
+        bank_epoch_id: f.epoch.clone(),
+        snapshot_id: None,
+        actor: "agent".into(),
+        actor_host_class: "host-class".into(),
+        source_ingress: Some("http".into()),
+        request_key: format!("rk-{id}"),
+        request_payload_sha256: digest(),
+        run_id: "run1".into(),
+        read_watermark_seq: 1,
+        ns_revoke_seq: 0,
+        ns_revoke_digest: digest(),
+        memory_context_sha256: Some(digest()),
+        policy_digest: digest(),
+        offered_count: 0,
+        delivered_count: 0,
+        attached_status: "not_claimed".into(),
+        recorded_at_ms: NOW - 45 * DAY,
+        items: Vec::new(),
+    };
+
+    // 1. Existing file with page 1: partial write failure on page 2 truncates back to orig_len.
+    let rel = f
+        .store
+        .append_cleanup_receipts_jsonl(&admin("n"), "job_trunc", &[make("r-page1")])
+        .await
+        .unwrap();
+    let path = f._dir.path().join(&rel);
+    let orig_bytes = std::fs::read(&path).unwrap();
+    assert!(!orig_bytes.is_empty());
+
+    f.store.fail_next_cleanup_export_after_bytes(23);
+    let err = f
+        .store
+        .append_cleanup_receipts_jsonl(&admin("n"), "job_trunc", &[make("r-page2")])
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::Internal), "got {err:?}");
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        orig_bytes,
+        "partial write failure must truncate file back to exact orig_len bytes"
+    );
+
+    // 2. Fresh file (orig_len == 0): partial write failure truncates back to 0 bytes.
+    f.store.fail_next_cleanup_export_after_bytes(17);
+    let err0 = f
+        .store
+        .append_cleanup_receipts_jsonl(&admin("n"), "job_trunc_fresh", &[make("r-fresh")])
+        .await
+        .unwrap_err();
+    assert!(matches!(err0, Error::Internal), "got {err0:?}");
+    let fresh_path = f._dir.path().join("exports/cleanup-job_trunc_fresh.jsonl");
+    assert_eq!(std::fs::read(&fresh_path).unwrap().len(), 0);
 }

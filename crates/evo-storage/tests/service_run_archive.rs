@@ -3,6 +3,7 @@
 //! plan2:D-84, plan2:D-104, plan2:AM-50, plan2:RV-61).
 use evo_core::capacity::{CapacityItem, CapacityLimits, MAX_ARCHIVED_SERVICE_RUNS};
 use evo_core::clock::Clock;
+use evo_core::extraction_permit::ExtractionPermit;
 use evo_core::{Context, Error, Role, hash};
 use evo_storage::Store;
 use evo_storage::lifecycle::{CleanupState, LifecycleStore, TypedObjectRef};
@@ -10,7 +11,10 @@ use evo_storage::memory::banks::{
     ArchiveBankRequest, ConfigureBankRequest, CreateBankRequest, DataUse, InstanceKind,
 };
 use evo_storage::memory::error::MemoryError;
-use evo_storage::memory::ingest::{CodeRoundInput, IngestCandidate, IngestInput, IngestStatus};
+use evo_storage::memory::ingest::{
+    CodeRoundInput, IngestCandidate, IngestInput, IngestPreflight, IngestPreflightRequest,
+    IngestStatus,
+};
 use evo_storage::memory::run_archive::{ArchivedPage, ServiceRunArchive};
 use evo_storage::sqlx::{self, Connection, SqliteConnection, sqlite::SqliteConnectOptions};
 use serde_json::{Value, json};
@@ -327,6 +331,15 @@ async fn only_an_old_free_run_is_archived() {
     ] {
         f.old_run(id, 31).await;
     }
+    // Archiving must not filter on `status`: old non-`prepared` runs archive too.
+    for (id, status) in [
+        ("feedback-old", "feedback_recorded"),
+        ("proposed-old", "proposed"),
+    ] {
+        let mut body = run_body(id, f.days_ago(31));
+        body["status"] = json!(status);
+        f.put(id, &body).await;
+    }
     f.old_run("young", 29).await;
     f.snapshot(&bank, &epoch, "anchored", 60_000).await;
     f.snapshot(&bank, &epoch, "expired", 0).await;
@@ -354,12 +367,12 @@ async fn only_an_old_free_run_is_archived() {
     assert_eq!(
         page,
         ArchivedPage {
-            archived: 3,
-            remaining_capacity: MAX_ARCHIVED_SERVICE_RUNS - 3,
+            archived: 5,
+            remaining_capacity: MAX_ARCHIVED_SERVICE_RUNS - 5,
             more: false,
         }
     );
-    for id in ["old", "expired", "done"] {
+    for id in ["old", "expired", "done", "feedback-old", "proposed-old"] {
         assert!(f.archived(id).await, "{id}");
         assert_eq!(f.goal_rows(id).await, (0, 0), "{id}");
     }
@@ -392,7 +405,7 @@ async fn only_an_old_free_run_is_archived() {
             "SELECT subject_id FROM idempotency WHERE redacted=1 AND response='null' ORDER BY 1"
         )
         .await,
-        ["done", "expired", "old"]
+        ["done", "expired", "feedback-old", "old", "proposed-old"]
     );
     assert_eq!(
         f.count("SELECT COUNT(*) FROM audit WHERE instr(payload,'archive_service_runs')>0")
@@ -447,16 +460,17 @@ async fn pages_go_oldest_first_over_one_namespace_and_end() {
 #[tokio::test]
 async fn a_page_holds_at_most_500_runs() {
     let f = fixture().await;
+    f.old_run("run-0", 31).await;
     let created = f.days_ago(31);
     f.sql(format!(
-        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<501)
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<500)
          INSERT INTO objects(namespace,kind,id,owner,body)
            SELECT 'n','artifact','run-'||i,'agent',json_object('id','run-'||i,'owner','agent',
              'goal','g','snapshot_id','{SNAPSHOT}','improver_version','unavailable',
              'capabilities',json_array(),'status','prepared',
              'source','trusted_host_snapshot','created_at',{created}) FROM n;
          INSERT INTO dependencies SELECT 'n','artifact',id,'artifact','{SNAPSHOT}'
-           FROM objects WHERE id LIKE 'run-%'"
+           FROM objects WHERE id LIKE 'run-%' AND id<>'run-0'"
     ))
     .await;
     let page = f.page_of(f.now_ms, usize::MAX).await;
@@ -617,7 +631,13 @@ fn ingest(b: &Bank, ingest_id: &str, run: &str) -> IngestInput {
 
 async fn ingested(f: &Fixture, input: &IngestInput) -> Result<bool, String> {
     let mut session = f.store.session().await.unwrap();
-    let outcome = session.ingest_memory_trace(&host(), input).await;
+    let outcome = session
+        .ingest_memory_trace(
+            ExtractionPermit::test_only_bypass_kill_switch(),
+            &host(),
+            input,
+        )
+        .await;
     session.commit().await.unwrap();
     match outcome {
         Ok(response) => {
@@ -655,6 +675,13 @@ async fn an_archived_run_takes_no_new_ingest_but_replays_the_first() {
         ingested(&f, &ingest(&b, "second", "run1")).await,
         refused("run_archived")
     );
+    // Cross-host caller against an archived run still gets 404 (not 410), zero writes.
+    let mut other_host = ingest(&b, "second", "run1");
+    other_host.actor_host_class = "codex".into();
+    assert_eq!(
+        ingested(&f, &other_host).await,
+        Err(Error::NotFound.to_string())
+    );
     let mut other_epoch = ingest(&b, "second", "run1");
     other_epoch.bank_epoch_id = "another".into();
     assert_eq!(ingested(&f, &other_epoch).await, refused("epoch_mismatch"));
@@ -680,6 +707,75 @@ async fn an_archived_run_takes_no_new_ingest_but_replays_the_first() {
         ingested(&f, &ingest(&b, "second", "run1")).await,
         refused("run_archived")
     );
+}
+
+#[tokio::test]
+async fn preflight_memory_ingest_on_archived_run_replays_first_and_refuses_new_with_run_archived() {
+    let f = fixture().await;
+    let b = written_then_archived(&f, "run1").await;
+    let before = f.everything().await;
+    let first = ingest(&b, "first", "run1");
+    let make_req = |input: &IngestInput| IngestPreflightRequest {
+        bank_id: input.bank_id.clone(),
+        bank_epoch_id: input.bank_epoch_id.clone(),
+        ingest_id: input.ingest_id.clone(),
+        run_id: input.run_id.clone(),
+        scope_id: input.scope_id.clone(),
+        payload_sha256: input.payload_sha256.clone(),
+        actor_host_class: input.actor_host_class.clone(),
+    };
+
+    // 1. Replay of an ingest committed before archival returns Replayed with replayed=true.
+    match f
+        .store
+        .preflight_memory_ingest(&host(), &make_req(&first))
+        .await
+    {
+        Ok(IngestPreflight::Replayed(resp)) => {
+            assert!(resp.replayed);
+            assert_eq!(resp.status, IngestStatus::Committed);
+        }
+        other => panic!("expected Replayed for pre-archive ingest, got {other:?}"),
+    }
+
+    // 2. New ingest on the archived run returns run_archived (410), not 404.
+    let second = ingest(&b, "second", "run1");
+    match f
+        .store
+        .preflight_memory_ingest(&host(), &make_req(&second))
+        .await
+    {
+        Err(MemoryError::Refused(refusal)) => assert_eq!(refusal.code, "run_archived"),
+        other => panic!("expected run_archived, got {other:?}"),
+    }
+
+    // 3. Cross-host caller against an archived run still returns 404 NotFound.
+    let mut other_host = make_req(&second);
+    other_host.actor_host_class = "codex".into();
+    assert!(matches!(
+        f.store.preflight_memory_ingest(&host(), &other_host).await,
+        Err(MemoryError::Store(Error::NotFound))
+    ));
+
+    // 4. Stale bank_epoch_id returns epoch_mismatch.
+    let mut other_epoch = make_req(&second);
+    other_epoch.bank_epoch_id = "another".into();
+    assert!(matches!(
+        f.store.preflight_memory_ingest(&host(), &other_epoch).await,
+        Err(MemoryError::Refused(ref r)) if r.code == "epoch_mismatch"
+    ));
+
+    // 5. Same ingest_id with mismatched payload digest returns ingest_payload_mismatch.
+    let mut other_payload = make_req(&first);
+    other_payload.payload_sha256 = "b".repeat(64);
+    assert!(matches!(
+        f.store
+            .preflight_memory_ingest(&host(), &other_payload)
+            .await,
+        Err(MemoryError::Refused(ref r)) if r.code == "ingest_payload_mismatch"
+    ));
+
+    assert_eq!(f.everything().await, before);
 }
 
 #[tokio::test]
@@ -742,6 +838,98 @@ async fn an_archived_run_below_a_revoked_record_loses_its_patches() {
 }
 
 #[tokio::test]
+async fn a_malformed_archive_below_a_revoked_record_keeps_patches_and_blocks_cleanup() {
+    let f = fixture().await;
+    let b = written_then_archived(&f, "run1").await;
+    let record = f.strings("SELECT record_id FROM memory_records").await;
+    f.old_run("run2", 31).await;
+    f.sql(format!(
+        "INSERT INTO dependencies VALUES('n','artifact','run2','memory_record','{}');
+         INSERT INTO code_threads(thread_id,bank_id,run_id,step_key,scope_id,state,created_at_ms)
+           SELECT 'thr_00000000000000000000000000000002',bank_id,'run2',step_key,scope_id,state,
+             created_at_ms FROM code_threads",
+        record[0]
+    ))
+    .await;
+    f.sql(format!(
+        "INSERT INTO code_rounds(thread_id,bank_id,round_seq,record_id,pre_tree_sha,post_tree_sha,
+           original_patch_sha256,patch_blob,exact_replayable,gap_reasons_json,recorded_at_ms)
+         SELECT 'thr_00000000000000000000000000000002','{}',round_seq,NULL,pre_tree_sha,
+           post_tree_sha,original_patch_sha256,patch_blob,exact_replayable,gap_reasons_json,
+           recorded_at_ms FROM code_rounds",
+        b.bank
+    ))
+    .await;
+    assert_eq!(f.page().await.archived, 1);
+    let mut forged: Value = serde_json::from_str(&f.body("run2").await).unwrap();
+    forged["extra"] = json!(1);
+    f.sql(format!(
+        "UPDATE objects SET body='{forged}' WHERE id='run2'"
+    ))
+    .await;
+    assert_eq!(
+        revoke(&f.store, "memory_record", &record[0]).await.unwrap(),
+        CleanupState::Failed
+    );
+    assert_eq!(
+        f.strings(
+            "SELECT thread_id FROM code_rounds WHERE patch_blob IS NOT NULL
+            AND thread_id='thr_00000000000000000000000000000002'"
+        )
+        .await,
+        vec!["thr_00000000000000000000000000000002".to_string()]
+    );
+}
+
+#[tokio::test]
+async fn an_archive_with_mismatched_body_id_keeps_patches_and_blocks_cleanup() {
+    let f = fixture().await;
+    let b = written_then_archived(&f, "run1").await;
+    let record = f.strings("SELECT record_id FROM memory_records").await;
+    f.old_run("run2", 31).await;
+    f.sql(format!(
+        "INSERT INTO dependencies VALUES('n','artifact','run2','memory_record','{}');
+         INSERT INTO code_threads(thread_id,bank_id,run_id,step_key,scope_id,state,created_at_ms)
+           SELECT 'thr_00000000000000000000000000000002',bank_id,'run2',step_key,scope_id,state,
+             created_at_ms FROM code_threads",
+        record[0]
+    ))
+    .await;
+    f.sql(format!(
+        "INSERT INTO code_rounds(thread_id,bank_id,round_seq,record_id,pre_tree_sha,post_tree_sha,
+           original_patch_sha256,patch_blob,exact_replayable,gap_reasons_json,recorded_at_ms)
+         SELECT 'thr_00000000000000000000000000000002','{}',round_seq,NULL,pre_tree_sha,
+           post_tree_sha,original_patch_sha256,patch_blob,exact_replayable,gap_reasons_json,
+           recorded_at_ms FROM code_rounds",
+        b.bank
+    ))
+    .await;
+    assert_eq!(f.page().await.archived, 1);
+    let mut forged: Value = serde_json::from_str(&f.body("run2").await).unwrap();
+    forged["id"] = json!("other-run");
+    // Bypass the SQLite CHECK(json_extract(body,'$.id') = id) to simulate a drifted row
+    // whose JSON body is a valid archive record for a different id.
+    f.sql(format!(
+        "PRAGMA ignore_check_constraints = ON;
+         UPDATE objects SET body='{forged}' WHERE id='run2';
+         PRAGMA ignore_check_constraints = OFF;"
+    ))
+    .await;
+    assert_eq!(
+        revoke(&f.store, "memory_record", &record[0]).await.unwrap(),
+        CleanupState::Failed
+    );
+    assert_eq!(
+        f.strings(
+            "SELECT thread_id FROM code_rounds WHERE patch_blob IS NOT NULL
+            AND thread_id='thr_00000000000000000000000000000002'"
+        )
+        .await,
+        vec!["thr_00000000000000000000000000000002".to_string()]
+    );
+}
+
+#[tokio::test]
 async fn an_archive_that_is_not_exact_is_not_a_source() {
     let f = fixture().await;
     f.old_run("run1", 31).await;
@@ -752,6 +940,7 @@ async fn an_archive_that_is_not_exact_is_not_a_source() {
         ("capabilities", json!([])),
         ("original_sha256", json!("ab")),
         ("original_sha256", json!("g".repeat(64))),
+        ("original_sha256", json!("A".repeat(64))),
         ("schema_version", json!("rsia.service_run_archive.v2")),
     ] {
         let mut body = good.clone();
@@ -766,6 +955,35 @@ async fn an_archive_that_is_not_exact_is_not_a_source() {
         );
         assert_eq!(f.everything().await, before, "{key}");
     }
+    // A 13-element JSON array matching ServiceRunArchive field order is never a valid object.
+    let array_body = json!([
+        "rsia.service_run_archive.v1",
+        "run1",
+        "agent",
+        SNAPSHOT,
+        f.days_ago(31),
+        "a".repeat(64),
+        f.now_ms,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+    ]);
+    f.sql(format!(
+        "PRAGMA ignore_check_constraints = ON;
+         UPDATE objects SET body='{array_body}' WHERE id='run1';
+         PRAGMA ignore_check_constraints = OFF;"
+    ))
+    .await;
+    let before = f.everything().await;
+    let refused = revoke(&f.store, "artifact", "run1").await;
+    assert!(
+        matches!(refused, Err(Error::Invalid(_))),
+        "array body: {refused:?}"
+    );
+    assert_eq!(f.everything().await, before, "array body");
     // Without its edge the exact form is no source either.
     f.sql(format!(
         "UPDATE objects SET body='{good}' WHERE id='run1';
@@ -824,12 +1042,14 @@ module.replay_delta(sys.argv[2],json.loads(sys.argv[3]))";
         .unwrap();
     assert!(output.status.success(), "{output:?}");
 
-    let restored = Store::open(&copy).await.unwrap();
+    assert!(Store::open(&copy).await.is_err());
+    let restored = Store::open_for_restore_scrub(&copy).await.unwrap();
     let report = evo_storage::memory::scrub::restore_scrub(&restored)
         .await
         .unwrap();
     assert_eq!(report.cleanup_jobs_run, 1);
     restored.close().await;
+    Store::open(&copy).await.unwrap().close().await;
     let mut connection = connect(&copy).await;
     for (sql, left) in [(LIVE_TEXT, 0i64), (PATCHES, 0)] {
         let count: i64 = sqlx::query_scalar(sql)
@@ -889,6 +1109,283 @@ async fn an_archived_run_is_a_protected_fact_of_a_restore() {
         .await
         .unwrap();
     assert!(facts.protected_objects.contains_key(&key));
+}
+
+#[tokio::test]
+async fn archiving_preserves_all_six_optional_fields_verbatim() {
+    let f = fixture().await;
+    let eval_arm = "e".repeat(64);
+    let original = json!({
+        "id": "run-six-fields",
+        "owner": "agent",
+        "goal": "goal-run-six-fields-marker",
+        "snapshot_id": SNAPSHOT,
+        "improver_version": "unavailable",
+        "capabilities": ["fs_read"],
+        "status": "prepared",
+        "source": "trusted_host_snapshot",
+        "created_at": f.days_ago(35),
+        "host_class": "host-class",
+        "ingress": "mcp_bridge",
+        "host_registration": "registered",
+        "session_id": "session-six-fields",
+        "host_model": "model-alpha-1",
+        "eval_arm_sha256": eval_arm,
+    });
+    f.put("run-six-fields", &original).await;
+
+    let page = f.page().await;
+    assert_eq!(page.archived, 1);
+
+    let archived: Value = serde_json::from_str(&f.body("run-six-fields").await).unwrap();
+    let parsed: ServiceRunArchive = serde_json::from_value(archived.clone()).unwrap();
+    assert_eq!(parsed.id, "run-six-fields");
+
+    for removed in [
+        "goal",
+        "capabilities",
+        "improver_version",
+        "status",
+        "source",
+    ] {
+        assert!(
+            archived.get(removed).is_none(),
+            "field {removed} must be removed on archive: {archived}"
+        );
+    }
+    for key in [
+        "host_class",
+        "ingress",
+        "host_registration",
+        "session_id",
+        "host_model",
+        "eval_arm_sha256",
+    ] {
+        assert_eq!(
+            archived.get(key),
+            original.get(key),
+            "optional field {key} must equal original value verbatim: {archived}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn archiving_omits_all_six_optional_keys_when_absent() {
+    let f = fixture().await;
+    let minimal = json!({
+        "id": "run-no-optional",
+        "owner": "agent",
+        "goal": "goal-run-no-optional-marker",
+        "snapshot_id": SNAPSHOT,
+        "improver_version": "unavailable",
+        "capabilities": ["fs_read"],
+        "status": "prepared",
+        "source": "trusted_host_snapshot",
+        "created_at": f.days_ago(35),
+    });
+    f.put("run-no-optional", &minimal).await;
+
+    let page = f.page().await;
+    assert_eq!(page.archived, 1);
+
+    let archived: Value = serde_json::from_str(&f.body("run-no-optional").await).unwrap();
+    let parsed: ServiceRunArchive = serde_json::from_value(archived.clone()).unwrap();
+    assert!(parsed.host_class.is_none());
+    assert!(parsed.ingress.is_none());
+    assert!(parsed.host_registration.is_none());
+    assert!(parsed.session_id.is_none());
+    assert!(parsed.host_model.is_none());
+    assert!(parsed.eval_arm_sha256.is_none());
+
+    let obj = archived.as_object().unwrap();
+    assert_eq!(
+        obj.len(),
+        7,
+        "expected only the 7 required keys: {archived}"
+    );
+    for key in [
+        "host_class",
+        "ingress",
+        "host_registration",
+        "session_id",
+        "host_model",
+        "eval_arm_sha256",
+    ] {
+        assert!(
+            !obj.contains_key(key),
+            "absent optional key {key} must not appear in archived body: {archived}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn tombstoned_run_is_not_archived() {
+    let f = fixture().await;
+    f.old_run("tombstoned-run", 35).await;
+    let before = f.body("tombstoned-run").await;
+    let tombstone = json!({
+        "schema_version": "rsia.revoke_tombstone.v1",
+        "id": "tombstoned-run",
+        "source_kind": "artifact",
+        "watermark_seq": 1,
+        "watermark_digest": "a".repeat(64),
+        "reason": "operator revoked run",
+        "created_at": f.days_ago(1),
+    });
+    f.sql(format!(
+        "INSERT INTO objects(namespace,kind,id,owner,body) VALUES('n','tombstone','tombstoned-run','admin','{tombstone}')"
+    ))
+    .await;
+
+    let page = f.page().await;
+    assert_eq!(page.archived, 0);
+    assert!(!f.archived("tombstoned-run").await);
+    assert_eq!(f.body("tombstoned-run").await, before);
+}
+
+#[tokio::test]
+async fn run_inside_another_revoked_source_cleanup_closure_is_archived() {
+    let f = fixture().await;
+    let b = written_then_archived(&f, "run1").await;
+    let record = f.strings("SELECT record_id FROM memory_records").await;
+    f.old_run("run-downstream", 35).await;
+    f.sql(format!(
+        "INSERT INTO dependencies VALUES('n','artifact','run-downstream','memory_record','{}');
+         INSERT INTO code_threads(thread_id,bank_id,run_id,step_key,scope_id,state,created_at_ms)
+           SELECT 'thr_00000000000000000000000000000009',bank_id,'run-downstream',step_key,scope_id,state,
+             created_at_ms FROM code_threads;
+         INSERT INTO code_rounds(thread_id,bank_id,round_seq,record_id,pre_tree_sha,post_tree_sha,
+           original_patch_sha256,patch_blob,exact_replayable,gap_reasons_json,recorded_at_ms)
+         SELECT 'thr_00000000000000000000000000000009','{}',round_seq,NULL,pre_tree_sha,
+           post_tree_sha,original_patch_sha256,patch_blob,exact_replayable,gap_reasons_json,
+           recorded_at_ms FROM code_rounds",
+        record[0], b.bank
+    ))
+    .await;
+
+    // Begin revocation of the upstream memory record without running cleanup steps yet,
+    // so run-downstream sits inside another source's pending cleanup closure.
+    let mut status = LifecycleStore::begin_revoke(
+        &admin(),
+        &f.store,
+        TypedObjectRef {
+            kind: "memory_record".into(),
+            id: record[0].clone(),
+        },
+        "revoke upstream record",
+        f.store.now().unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status.state, CleanupState::Pending);
+
+    // Archiving still archives run-downstream while preserving its dependency edge.
+    let page = f.page().await;
+    assert_eq!(page.archived, 1);
+    assert!(f.archived("run-downstream").await);
+    let archive_body = f.body("run-downstream").await;
+
+    for _ in 0..40 {
+        if matches!(status.state, CleanupState::Complete | CleanupState::Failed) {
+            break;
+        }
+        let now = f.store.now().unwrap();
+        status = LifecycleStore::cleanup_step(&admin(), &f.store, &status.job_id, 16, now)
+            .await
+            .unwrap();
+    }
+    assert_eq!(status.state, CleanupState::Complete);
+    assert_eq!(f.body("run-downstream").await, archive_body);
+    assert_eq!(
+        f.strings(
+            "SELECT thread_id FROM code_rounds WHERE patch_blob IS NOT NULL
+             AND thread_id='thr_00000000000000000000000000000009'"
+        )
+        .await,
+        Vec::<String>::new()
+    );
+}
+
+/// Bounded `(created_at, id)` keyset continuation must advance past > 500
+/// older skipped/malformed rows and archive > 500 valid runs across multiple
+/// pages, including `created_at` ties spanning a 500-row boundary
+/// (`plan2:A1-17`, `plan2:D-84`).
+#[tokio::test]
+async fn archive_service_runs_from_paginates_by_created_at_and_id_past_500_with_skipped_noise() {
+    let f = fixture().await;
+    // Initialize namespace `n`'s level-0 revocation watermark through a normal Session write.
+    let base_ts = f.days_ago(90);
+    let tie_ts = f.days_ago(45);
+    f.put("valid-0001", &run_body("valid-0001", tie_ts - 499))
+        .await;
+    let mut sql = String::from("BEGIN;\n");
+    // 550 older malformed artifact rows (missing dependency edge + extra key) sitting
+    // ahead of all valid runs in index order (`550 > MAX_ARCHIVE_PAGE`).
+    for i in 1..=550 {
+        let ts = base_ts + i;
+        sql.push_str(&format!(
+            "INSERT INTO objects(namespace,kind,id,owner,body) VALUES('n','artifact','noise-{i:04}','agent',\
+             '{{\"id\":\"noise-{i:04}\",\"owner\":\"agent\",\"goal\":\"skip\",\"snapshot_id\":\"{SNAPSHOT}\",\
+             \"improver_version\":\"unavailable\",\"capabilities\":[],\"status\":\"prepared\",\
+             \"source\":\"trusted_host_snapshot\",\"created_at\":{ts},\"extra_noise\":true}}');\n"
+        ));
+    }
+    // 1,204 more valid eligible old service runs (1,205 total), with a 25-run `created_at` tie
+    // spanning positions 490..514 across the first 500-row page boundary.
+    for i in 2..=1205 {
+        let ts = if (490..=514).contains(&i) {
+            tie_ts
+        } else if i < 490 {
+            tie_ts - (500 - i)
+        } else {
+            tie_ts + (i - 514)
+        };
+        let id = format!("valid-{i:04}");
+        let body = run_body(&id, ts).to_string();
+        sql.push_str(&format!(
+            "INSERT INTO objects(namespace,kind,id,owner,body) VALUES('n','artifact','{id}','agent','{body}');\n\
+             INSERT INTO dependencies(namespace,src_kind,src_id,dst_kind,dst_id) VALUES('n','artifact','{id}','artifact','{SNAPSHOT}');\n"
+        ));
+    }
+    sql.push_str("COMMIT;\n");
+    f.sql(sql).await;
+
+    let mut cursor: Option<(i64, String)> = None;
+    let mut page_counts = Vec::new();
+    let mut total_archived = 0u64;
+    for _ in 0..10 {
+        let mut session = f.store.session().await.unwrap();
+        let (page, next) = session
+            .archive_service_runs_from(&admin(), f.now_ms, 30, 500, cursor.as_ref())
+            .await
+            .unwrap();
+        session.commit().await.unwrap();
+        page_counts.push(page.archived);
+        total_archived += page.archived;
+        cursor = next;
+        if !page.more {
+            break;
+        }
+    }
+
+    assert_eq!(total_archived, 1_205, "pages={page_counts:?}");
+    assert_eq!(page_counts, vec![500, 500, 205]);
+    assert_eq!(
+        f.count(
+            "SELECT COUNT(*) FROM objects WHERE namespace='n' AND kind='artifact' \
+             AND json_extract(body,'$.schema_version')='rsia.service_run_archive.v1'"
+        )
+        .await,
+        1_205
+    );
+    assert_eq!(
+        f.count(
+            "SELECT COUNT(*) FROM objects WHERE namespace='n' AND kind='artifact' \
+             AND id LIKE 'noise-%' AND json_extract(body,'$.schema_version') IS NULL"
+        )
+        .await,
+        550
+    );
 }
 
 /// The cost of the instance count at the bound. Release build:

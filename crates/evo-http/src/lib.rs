@@ -6,8 +6,9 @@
 use axum::{
     Json, Router,
     body::Bytes,
-    extract::{ConnectInfo, FromRef, Path, State},
+    extract::{ConnectInfo, DefaultBodyLimit, FromRef, Path, Request, State},
     http::{Extensions, HeaderMap, StatusCode},
+    middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
@@ -16,7 +17,7 @@ use evo_core::{
 };
 use evo_engine::dispatch::{
     CommandError, CommandRefusal, ManagementOutcome, VIEW_REQUEST_MAX_BYTES, ViewContext,
-    authorize_command, command_refusal, is_view_wired,
+    command_refusal, is_view_wired,
 };
 use evo_engine::evidence::StoredTraceAuthority;
 use evo_engine::release_store::{AppliedRequestMaterial, TrustedHostExecutionEvidence};
@@ -39,6 +40,8 @@ use std::{
 use tower_http::limit::RequestBodyLimitLayer;
 
 mod identities;
+mod memory_ingest;
+mod reachability;
 pub use identities::{
     AuthCredential, AuthRole, GATEWAY_HOST_ACTOR, IDENTITIES_SCHEMA_V1, IdentitiesDocument,
     IdentityEntryRole, IdentityEntrySpec, IdentityError, IdentityErrorClass, IdentityIngress,
@@ -48,9 +51,20 @@ pub use identities::{
     load_serve_auth_registry_with_euid, parse_identities_document, parse_token_file_bytes,
     validate_admin_token_sha256, validate_token_str,
 };
+pub use reachability::{
+    CREDENTIAL_REACHABILITY_ENV, CREDENTIAL_REACHABILITY_SCHEMA_V1, CredentialReachability,
+    CredentialReachabilityDocument, LoadedReachability, MAX_REACHABILITY_FILE_BYTES,
+    MAX_REACHABILITY_RESULTS, PRESENCE_VERIFIED_PLATFORMS, REACHABILITY_MAX_AGE_SECONDS,
+    REACHABILITY_MAX_FUTURE_SECONDS, ReachabilityChannel, ReachabilityCredential,
+    ReachabilityPlatform, ReachabilityReasonClass, ReachabilityResultItem, ReachabilityState,
+    current_supported_platform, evaluate_freshness, evaluate_self_approval_prevented,
+    load_reachability_file_with_hooks, parse_reachability_bytes, parse_rfc3339_utc_seconds,
+    presence_item2_satisfied,
+};
 
 pub const DEFAULT_BIND: &str = "127.0.0.1:7788";
 pub const MAX_HTTP_BODY_BYTES: usize = 64 * 1024;
+pub const MAX_INGEST_BODY_BYTES: usize = 2 * 1024 * 1024;
 pub const GUARANTEE_TIER: &str = "default_local_single_tenant";
 pub const HOST_CLAIMS: &str = "none (reference_host_structural_only)";
 const IDENTITY_HEADERS: [&str; 3] = ["x-role", "x-namespace", "x-actor"];
@@ -193,9 +207,17 @@ impl AuthIdentity {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct AuthRegistry {
     identities: Arc<BTreeMap<String, AuthIdentity>>,
+}
+
+impl std::fmt::Debug for AuthRegistry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthRegistry")
+            .field("identities_count", &self.identities.len())
+            .finish()
+    }
 }
 
 impl AuthRegistry {
@@ -233,6 +255,41 @@ impl AuthRegistry {
             .values()
             .filter(|identity| identity.role.is_management())
             .map(AuthIdentity::context)
+            .collect()
+    }
+
+    /// Returns `true` when loaded from a multi-identity `rsia.identities.v1`
+    /// file (at least one entry carries a `host_class`, plan2:D-59).
+    #[must_use]
+    pub fn is_multi_identity(&self) -> bool {
+        self.identities
+            .values()
+            .any(|identity| identity.host_class.is_some())
+    }
+
+    /// Distinct `(host_class, ingress)` pairs declared on Agent identities
+    /// (plan2:D-59, plan2:MT-20).
+    #[must_use]
+    pub fn agent_host_ingress_pairs(&self) -> BTreeSet<(String, String)> {
+        self.identities
+            .values()
+            .filter(|identity| identity.role == AuthRole::Core(Role::Agent))
+            .filter_map(|identity| {
+                Some((
+                    identity.host_class.as_ref()?.clone(),
+                    identity.ingress.as_ref()?.clone(),
+                ))
+            })
+            .collect()
+    }
+
+    /// Distinct `host_class` labels declared across all identities in this
+    /// registry (plan2:AM-34, plan2:D-51).
+    #[must_use]
+    pub fn identity_host_classes(&self) -> BTreeSet<String> {
+        self.identities
+            .values()
+            .filter_map(|identity| identity.host_class.clone())
             .collect()
     }
 
@@ -274,17 +331,305 @@ pub struct HttpState {
     pub management: evo_engine::dispatch::ManagementDispatcher,
 }
 
+type PrepareConfigMap =
+    BTreeMap<(String, String), (CompleteHostPrepareConfig, evo_core::HostRegistration)>;
+
+/// Cached per-`(host_class, ingress)` prepare configurations computed once at
+/// startup and refreshed only when a new host surface is registered, so the
+/// `prepare` hot path never scans the `audit` table (plan2:D-59, plan2:MT-20,
+/// plan2:MT-21).
+#[derive(Clone, Default)]
+pub struct PrepareConfigTable {
+    entries: Arc<std::sync::RwLock<PrepareConfigMap>>,
+}
+
+impl PrepareConfigTable {
+    fn infer_registration(config: &CompleteHostPrepareConfig) -> evo_core::HostRegistration {
+        if config.host_surface_id == evo_engine::hosts::HTTP_GATEWAY_SURFACE_ID
+            || config.host_surface_id == evo_engine::hosts::MCP_GATEWAY_SURFACE_ID
+        {
+            evo_core::HostRegistration::Unregistered
+        } else {
+            evo_core::HostRegistration::Registered
+        }
+    }
+
+    /// Builds a validated table from pre-constructed `(host_class, ingress)`
+    /// prepare configurations. Every entry must satisfy plan2:D-59/MT-20 invariants
+    /// (`ToolOnly`, `{fs_read}`, `model_id = "disabled"`, no `uncertified-` prefix).
+    pub fn from_map(
+        entries: BTreeMap<(String, String), CompleteHostPrepareConfig>,
+    ) -> evo_core::Result<Self> {
+        let mut with_reg = BTreeMap::new();
+        for ((host_class, ingress), config) in entries {
+            if !is_valid_host_class(&host_class)
+                || !matches!(ingress.as_str(), "http" | "mcp_bridge")
+            {
+                return Err(Error::Invalid(
+                    "invalid (host_class, ingress) key in prepare config table".into(),
+                ));
+            }
+            evo_engine::hosts::validate_v2_prepare_config(&config)?;
+            let reg = Self::infer_registration(&config);
+            with_reg.insert((host_class, ingress), (config, reg));
+        }
+        Ok(Self {
+            entries: Arc::new(std::sync::RwLock::new(with_reg)),
+        })
+    }
+
+    /// Resolves and caches a [`CompleteHostPrepareConfig`] for every
+    /// `(host_class, ingress)` pair from live storage in a single pass
+    /// (plan2:D-59, plan2:MT-20, plan2:MT-21).
+    pub async fn build_from_store(
+        admin: &Context,
+        store: &evo_storage::Store,
+        base_profile_id: &str,
+        pairs: &BTreeSet<(String, String)>,
+    ) -> evo_core::Result<Self> {
+        let map = Self::compute_entries(admin, store, base_profile_id, pairs).await?;
+        for ((host_class, ingress), (config, _)) in &map {
+            if !is_valid_host_class(host_class)
+                || !matches!(ingress.as_str(), "http" | "mcp_bridge")
+            {
+                return Err(Error::Invalid(
+                    "invalid (host_class, ingress) key in prepare config table".into(),
+                ));
+            }
+            evo_engine::hosts::validate_v2_prepare_config(config)?;
+        }
+        Ok(Self {
+            entries: Arc::new(std::sync::RwLock::new(map)),
+        })
+    }
+
+    /// Recomputes and atomically swaps the cached table after a
+    /// `host_surface.register` event (plan2:D-59).
+    pub async fn refresh_from_store(
+        &self,
+        admin: &Context,
+        store: &evo_storage::Store,
+        base_profile_id: &str,
+        pairs: &BTreeSet<(String, String)>,
+    ) -> evo_core::Result<()> {
+        let map = Self::compute_entries(admin, store, base_profile_id, pairs).await?;
+        for (config, _) in map.values() {
+            evo_engine::hosts::validate_v2_prepare_config(config)?;
+        }
+        let mut guard = self.entries.write().expect("prepare config lock poisoned");
+        *guard = map;
+        Ok(())
+    }
+
+    /// Recomputes the cached table, synchronizes delivery surface records, and
+    /// updates `/v2/health`'s `delivery_mismatch` cache after a
+    /// `host_surface.register` event (plan2:D-59, plan2:MT-10).
+    pub async fn refresh_and_sync_delivery_surfaces(
+        &self,
+        admin: &Context,
+        store: &evo_storage::Store,
+        base_profile_id: &str,
+        pairs: &BTreeSet<(String, String)>,
+        health: &HealthControl,
+    ) -> evo_core::Result<evo_engine::delivery_surface::DeliverySurfaceSyncOutcome> {
+        self.refresh_from_store(admin, store, base_profile_id, pairs)
+            .await?;
+        let configs: Vec<CompleteHostPrepareConfig> =
+            self.entries_snapshot().into_values().collect();
+        let sync = evo_engine::delivery_surface::sync_delivery_surfaces_for_configs(
+            admin, store, &configs,
+        )
+        .await?;
+        let mismatches = evo_engine::delivery_surface::compute_delivery_mismatches(
+            admin,
+            store,
+            &sync.current_digests,
+        )
+        .await?;
+        health.set_delivery_mismatches(mismatches);
+        Ok(sync)
+    }
+
+    async fn compute_entries(
+        admin: &Context,
+        store: &evo_storage::Store,
+        base_profile_id: &str,
+        pairs: &BTreeSet<(String, String)>,
+    ) -> evo_core::Result<
+        BTreeMap<(String, String), (CompleteHostPrepareConfig, evo_core::HostRegistration)>,
+    > {
+        let host_classes: BTreeSet<String> = pairs.iter().map(|(hc, _)| hc.clone()).collect();
+        let now = store.now()?;
+        let certifications_by_class =
+            evo_engine::hosts::collect_certified_surface_ranks_for_classes(
+                admin,
+                store,
+                &host_classes,
+                now,
+            )
+            .await?;
+        let resolved = evo_engine::hosts::resolve_host_surfaces_for_classes(
+            admin,
+            store,
+            &host_classes,
+            &certifications_by_class,
+            now,
+        )
+        .await?;
+        let http_source = typed_route_tool_source()?;
+        let mcp_source = evo_mcp::mcp_tool_source()?;
+        let mut map = BTreeMap::new();
+        for (host_class, ingress) in pairs {
+            let selected = resolved
+                .get(host_class)
+                .ok_or_else(|| Error::Conflict("unresolved host class surface".into()))?;
+            let host_registration = match selected {
+                evo_engine::hosts::SelectedHostSurface::Registered(_) => {
+                    evo_core::HostRegistration::Registered
+                }
+                evo_engine::hosts::SelectedHostSurface::UnregisteredGateway => {
+                    evo_core::HostRegistration::Unregistered
+                }
+            };
+            let tool_source = match ingress.as_str() {
+                "http" => http_source.clone(),
+                "mcp_bridge" => mcp_source.clone(),
+                _ => {
+                    return Err(Error::Invalid(
+                        "unsupported ingress for prepare config".into(),
+                    ));
+                }
+            };
+            let config = evo_engine::hosts::build_host_prepare_config_for_ingress(
+                base_profile_id,
+                host_class,
+                ingress,
+                selected,
+                tool_source,
+            )?;
+            map.insert(
+                (host_class.clone(), ingress.clone()),
+                (config, host_registration),
+            );
+        }
+        Ok(map)
+    }
+
+    /// Pure in-memory lookup used on the `prepare` hot path (zero DB/audit I/O).
+    #[must_use]
+    pub fn get(&self, host_class: &str, ingress: &str) -> Option<CompleteHostPrepareConfig> {
+        self.get_entry(host_class, ingress).map(|(cfg, _)| cfg)
+    }
+
+    /// Pure in-memory lookup returning both the cached config and whether the
+    /// selected surface is registered or an unregistered gateway (plan2:ER-12).
+    #[must_use]
+    pub fn get_entry(
+        &self,
+        host_class: &str,
+        ingress: &str,
+    ) -> Option<(CompleteHostPrepareConfig, evo_core::HostRegistration)> {
+        let guard = self.entries.read().expect("prepare config lock poisoned");
+        guard
+            .get(&(host_class.to_string(), ingress.to_string()))
+            .cloned()
+    }
+
+    /// Number of cached `(host_class, ingress)` configurations.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries
+            .read()
+            .expect("prepare config lock poisoned")
+            .len()
+    }
+
+    /// Whether the cached table contains no entries.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Returns a cloned snapshot of all cached configurations.
+    #[must_use]
+    pub fn entries_snapshot(&self) -> BTreeMap<(String, String), CompleteHostPrepareConfig> {
+        self.entries
+            .read()
+            .expect("prepare config lock poisoned")
+            .iter()
+            .map(|(k, (cfg, _))| (k.clone(), cfg.clone()))
+            .collect()
+    }
+}
+
 /// Process-lifetime shutdown signal exposed to `GET /healthz` so loopback
 /// probes observe `503 {"error":{"code":"shutting_down"}}` during graceful
 /// drain without changing `HttpState`'s public fields (plan2:A0A-08).
 #[derive(Debug, Clone, Default)]
 pub struct HealthControl {
     shutting_down: Arc<AtomicBool>,
+    reachability: Option<ReachabilityState>,
+    delivery_mismatches:
+        Arc<std::sync::RwLock<Option<Vec<evo_engine::delivery_surface::DeliveryMismatchEntry>>>>,
 }
 
 impl HealthControl {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates a [`HealthControl`] carrying startup-loaded credential
+    /// reachability state evaluated live on each `/v2/health` request
+    /// (plan2:AM-34, plan2:MT-11, plan2:RV-118).
+    #[must_use]
+    pub fn with_reachability(reachability: ReachabilityState) -> Self {
+        Self {
+            shutting_down: Arc::new(AtomicBool::new(false)),
+            reachability: Some(reachability),
+            delivery_mismatches: Arc::new(std::sync::RwLock::new(None)),
+        }
+    }
+
+    /// Creates a [`HealthControl`] carrying both startup reachability state and
+    /// cached delivery mismatch entries reported to Admin, Evaluator, and
+    /// Observer callers on `/v2/health` (plan2:AM-34, plan2:MT-10).
+    #[must_use]
+    pub fn with_reachability_and_delivery_mismatches(
+        reachability: ReachabilityState,
+        mismatches: Vec<evo_engine::delivery_surface::DeliveryMismatchEntry>,
+    ) -> Self {
+        Self {
+            shutting_down: Arc::new(AtomicBool::new(false)),
+            reachability: Some(reachability),
+            delivery_mismatches: Arc::new(std::sync::RwLock::new(Some(mismatches))),
+        }
+    }
+
+    /// Atomically updates the cached delivery mismatch list served on
+    /// `GET /v2/health` (plan2:MT-10).
+    pub fn set_delivery_mismatches(
+        &self,
+        mismatches: Vec<evo_engine::delivery_surface::DeliveryMismatchEntry>,
+    ) {
+        let mut guard = self
+            .delivery_mismatches
+            .write()
+            .expect("delivery mismatch lock poisoned");
+        *guard = Some(mismatches);
+    }
+
+    pub(crate) fn delivery_mismatches_for_role(
+        &self,
+        role: AuthRole,
+    ) -> Option<Vec<evo_engine::delivery_surface::DeliveryMismatchEntry>> {
+        match role {
+            AuthRole::Core(Role::Admin | Role::Evaluator) | AuthRole::Observer => self
+                .delivery_mismatches
+                .read()
+                .expect("delivery mismatch lock poisoned")
+                .clone(),
+            AuthRole::Core(Role::Agent | Role::Host | Role::Worker) => None,
+        }
     }
 
     pub fn start_shutdown(&self) {
@@ -293,6 +638,16 @@ impl HealthControl {
 
     pub fn is_shutting_down(&self) -> bool {
         self.shutting_down.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn evaluate_reachability(
+        &self,
+        identity_host_classes: &BTreeSet<String>,
+    ) -> (CredentialReachability, bool) {
+        match &self.reachability {
+            Some(state) => state.evaluate(identity_host_classes),
+            None => (CredentialReachability::Unmeasured, false),
+        }
     }
 }
 
@@ -331,11 +686,11 @@ pub struct HealthResponseV1 {
     pub enabled_capabilities: Vec<String>,
 }
 
-/// `GET /v2/health` response payload (plan2:A0A-08): the eight keys of
-/// [`HealthResponseV1`] and seven more, every one serialized, `null` when there
-/// is no value. The measurements behind the seven are later work; until then
-/// each reports the value that claims nothing.
-#[derive(Debug, Clone, Serialize)]
+/// `GET /v2/health` response payload (plan2:A0A-08, plan2:AM-34, plan2:MT-11):
+/// the eight keys of [`HealthResponseV1`] and seven more, every one explicitly
+/// serialized (never using `skip_serializing_if`) and strictly deserialized.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HealthResponseV2 {
     pub version: String,
     pub git_sha: String,
@@ -351,11 +706,12 @@ pub struct HealthResponseV2 {
     pub credential_reachability: CredentialReachability,
     pub eval_arm_sha256: Option<String>,
     pub memory_banks: Option<Vec<Value>>,
-    pub delivery_mismatch: Option<Vec<Value>>,
+    pub delivery_mismatch: Option<Vec<evo_engine::delivery_surface::DeliveryMismatchEntry>>,
 }
 
 /// The authenticated caller as `GET /v2/health` reports it.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HealthCaller {
     pub actor: String,
     pub role: AuthRole,
@@ -363,16 +719,244 @@ pub struct HealthCaller {
     pub ingress: Option<String>,
 }
 
-/// Whether a credential reachability measurement is loaded.
-#[derive(Debug, Clone, Serialize)]
-pub struct CredentialReachability {
-    pub status: String,
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RefreshDbWriteFault {
+    ErrorBefore,
+    ErrorAfter,
+    PanicBefore,
+    PanicAfter,
+}
+
+#[cfg(test)]
+type RefreshStepHook = Arc<
+    dyn Fn(String) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync,
+>;
+
+#[derive(Clone)]
+struct HostSurfaceDeliverySync {
+    http: HttpState,
+    health: HealthControl,
+    prepare_configs: Option<PrepareConfigTable>,
+    refresh_lock: Arc<tokio::sync::Mutex<()>>,
+    #[cfg(test)]
+    inject_fault: Arc<std::sync::Mutex<Option<RefreshDbWriteFault>>>,
+    #[cfg(test)]
+    before_lock_hook: Arc<std::sync::Mutex<Option<RefreshStepHook>>>,
+    #[cfg(test)]
+    after_read_config_hook: Arc<std::sync::Mutex<Option<RefreshStepHook>>>,
+}
+
+impl HostSurfaceDeliverySync {
+    fn new(
+        http: HttpState,
+        health: HealthControl,
+        prepare_configs: Option<PrepareConfigTable>,
+    ) -> Self {
+        Self {
+            http,
+            health,
+            prepare_configs,
+            refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
+            #[cfg(test)]
+            inject_fault: Arc::new(std::sync::Mutex::new(None)),
+            #[cfg(test)]
+            before_lock_hook: Arc::new(std::sync::Mutex::new(None)),
+            #[cfg(test)]
+            after_read_config_hook: Arc::new(std::sync::Mutex::new(None)),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_failure_hook(
+        http: HttpState,
+        health: HealthControl,
+        prepare_configs: Option<PrepareConfigTable>,
+        inject_fault: Arc<std::sync::Mutex<Option<RefreshDbWriteFault>>>,
+    ) -> Self {
+        Self {
+            http,
+            health,
+            prepare_configs,
+            refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
+            inject_fault,
+            before_lock_hook: Arc::new(std::sync::Mutex::new(None)),
+            after_read_config_hook: Arc::new(std::sync::Mutex::new(None)),
+        }
+    }
+
+    #[cfg(test)]
+    fn set_before_lock_hook<F, Fut>(&self, hook: F)
+    where
+        F: Fn(String) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let wrapped: RefreshStepHook = Arc::new(move |job_id| Box::pin(hook(job_id)));
+        *self
+            .before_lock_hook
+            .lock()
+            .expect("before lock refresh hook lock poisoned") = Some(wrapped);
+    }
+
+    #[cfg(test)]
+    fn set_after_read_config_hook<F, Fut>(&self, hook: F)
+    where
+        F: Fn(String) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let wrapped: RefreshStepHook = Arc::new(move |job_id| Box::pin(hook(job_id)));
+        *self
+            .after_read_config_hook
+            .lock()
+            .expect("after read config refresh hook lock poisoned") = Some(wrapped);
+    }
+
+    #[cfg(test)]
+    async fn run_test_hook(slot: &Arc<std::sync::Mutex<Option<RefreshStepHook>>>, job_id: &str) {
+        let hook = slot
+            .lock()
+            .expect("refresh test hook lock poisoned")
+            .clone();
+        if let Some(hook) = hook {
+            hook(job_id.to_owned()).await;
+        }
+    }
+
+    #[cfg(test)]
+    fn maybe_inject_fault_before_db_write(&self) -> evo_core::Result<()> {
+        let fault = {
+            let mut guard = self
+                .inject_fault
+                .lock()
+                .expect("refresh fault hook lock poisoned");
+            match *guard {
+                Some(f @ (RefreshDbWriteFault::ErrorBefore | RefreshDbWriteFault::PanicBefore)) => {
+                    *guard = None;
+                    Some(f)
+                }
+                _ => None,
+            }
+        };
+        match fault {
+            Some(RefreshDbWriteFault::ErrorBefore) => Err(Error::Conflict(
+                "injected refresh failure BeforeDbWrite".into(),
+            )),
+            Some(RefreshDbWriteFault::PanicBefore) => {
+                panic!("injected refresh panic BeforeDbWrite")
+            }
+            _ => Ok(()),
+        }
+    }
+
+    #[cfg(test)]
+    fn maybe_inject_fault_after_db_write(&self) -> evo_core::Result<()> {
+        let fault = {
+            let mut guard = self
+                .inject_fault
+                .lock()
+                .expect("refresh fault hook lock poisoned");
+            match *guard {
+                Some(f @ (RefreshDbWriteFault::ErrorAfter | RefreshDbWriteFault::PanicAfter)) => {
+                    *guard = None;
+                    Some(f)
+                }
+                _ => None,
+            }
+        };
+        match fault {
+            Some(RefreshDbWriteFault::ErrorAfter) => Err(Error::Conflict(
+                "injected refresh failure AfterDbWrite".into(),
+            )),
+            Some(RefreshDbWriteFault::PanicAfter) => {
+                panic!("injected refresh panic AfterDbWrite")
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Serializes prepare-table refresh, delivery-surface persistence,
+    /// `/v2/health` mismatch computation, live-digest gate update, and health
+    /// state update under a single `tokio::sync::Mutex` when an in-process
+    /// `host_surface.register` job commits in `Succeeded` state (plan2:D-59,
+    /// plan2:MT-10). Marks the live gate unavailable immediately upon entering
+    /// the mutex and re-opens it only after the entire refresh succeeds, so any
+    /// mid-refresh error or panic leaves ticket issuance closed.
+    async fn refresh_after_register(&self, caller: &Context, job_id: &str) {
+        if caller.role() != Role::Admin {
+            return;
+        }
+        #[cfg(test)]
+        Self::run_test_hook(&self.before_lock_hook, job_id).await;
+
+        let _refresh_guard = self.refresh_lock.lock().await;
+        self.http
+            .management
+            .mark_live_delivery_digests_unavailable();
+
+        let result: evo_core::Result<()> = async {
+            let configs = if let Some(table) = &self.prepare_configs {
+                let pairs = self.http.auth.agent_host_ingress_pairs();
+                table
+                    .refresh_from_store(
+                        caller,
+                        self.http.service.store(),
+                        &self.http.prepare_config.profile_id,
+                        &pairs,
+                    )
+                    .await?;
+                table
+                    .entries_snapshot()
+                    .into_values()
+                    .collect::<Vec<CompleteHostPrepareConfig>>()
+            } else {
+                vec![self.http.prepare_config.clone()]
+            };
+            #[cfg(test)]
+            Self::run_test_hook(&self.after_read_config_hook, job_id).await;
+            #[cfg(test)]
+            self.maybe_inject_fault_before_db_write()?;
+            let sync = evo_engine::delivery_surface::sync_delivery_surfaces_for_configs(
+                caller,
+                self.http.service.store(),
+                &configs,
+            )
+            .await?;
+            #[cfg(test)]
+            self.maybe_inject_fault_after_db_write()?;
+            let mismatches = evo_engine::delivery_surface::compute_delivery_mismatches(
+                caller,
+                self.http.service.store(),
+                &sync.current_digests,
+            )
+            .await?;
+            self.http
+                .management
+                .set_live_delivery_digests(sync.current_digests);
+            self.health.set_delivery_mismatches(mismatches);
+            Ok(())
+        }
+        .await;
+        if let Err(error) = result {
+            self.http
+                .management
+                .mark_live_delivery_digests_unavailable();
+            eprintln!("delivery_surface_sync_error job_id={job_id} error={error}");
+        }
+    }
 }
 
 #[derive(Clone)]
 struct AppState {
     http: HttpState,
     health: HealthControl,
+}
+
+#[derive(Clone)]
+struct ToolRouteContext {
+    typed_routes_match: bool,
+    http_tool_source: Option<evo_core::contract::ToolSourceV1>,
+    mcp_tool_source: Option<evo_core::contract::ToolSourceV1>,
+    prepare_configs: Option<PrepareConfigTable>,
 }
 
 impl FromRef<AppState> for HttpState {
@@ -392,20 +976,62 @@ pub fn router(state: HttpState) -> Router {
 }
 
 pub fn router_with_health(state: HttpState, health: HealthControl) -> Router {
+    router_with_health_and_prepare_configs(state, health, None)
+}
+
+/// Builds the HTTP router with optional multi-identity cached per-`(host_class,
+/// ingress)` prepare configurations (plan2:D-59, plan2:MT-20, plan2:MT-21).
+pub fn router_with_health_and_prepare_configs(
+    state: HttpState,
+    health: HealthControl,
+    prepare_configs: Option<PrepareConfigTable>,
+) -> Router {
+    let host_surface_sync =
+        HostSurfaceDeliverySync::new(state.clone(), health.clone(), prepare_configs.clone());
+    build_router_with_sync(state, health, prepare_configs, host_surface_sync)
+}
+
+fn build_router_with_sync(
+    state: HttpState,
+    health: HealthControl,
+    prepare_configs: Option<PrepareConfigTable>,
+    host_surface_sync: HostSurfaceDeliverySync,
+) -> Router {
     // The typed routes and this state's configuration are fixed once the
     // server is built, so their complete sources are compared once here.
-    let typed_routes_match = typed_route_tool_source()
-        .is_ok_and(|source| source == state.prepare_config.system_snapshot.tool_source);
+    let http_tool_source = typed_route_tool_source().ok();
+    let mcp_tool_source = evo_mcp::mcp_tool_source().ok();
+    let typed_routes_match = http_tool_source
+        .as_ref()
+        .is_some_and(|source| *source == state.prepare_config.system_snapshot.tool_source);
+    let tool_ctx = Arc::new(ToolRouteContext {
+        typed_routes_match,
+        http_tool_source,
+        mcp_tool_source,
+        prepare_configs,
+    });
     let router = Router::new();
     let router = register_health_routes(router);
     let router = register_health_v2_routes(router);
-    let router = register_tool_routes(router, typed_routes_match);
+    let router = register_tool_routes(router, tool_ctx);
     let router = register_host_routes(router);
     let router = register_host_memory_routes(router);
     let router = register_management_routes(router);
-    let router = router.layer(RequestBodyLimitLayer::new(MAX_HTTP_BODY_BYTES));
-    // Registered after the shared body limit: this group sets its own.
+    // Apply the 64 KiB body cap only to matched routes so unknown paths still
+    // answer 404 before body limits; register the 2 MiB memory ingest route
+    // after the shared limit and normalize every 413 to normative JSON
+    // `{"error":{"code":"payload_too_large"}}` (`plan2:A0A-08`, `plan2:A1-15`).
+    let router = router.route_layer(RequestBodyLimitLayer::new(MAX_HTTP_BODY_BYTES));
     let router = register_memory_ingest_routes(router);
+    let router = router.layer(middleware::from_fn(normalize_payload_too_large));
+    state
+        .management
+        .set_on_host_surface_registered(move |ctx, job_id| {
+            let sync = host_surface_sync.clone();
+            async move {
+                sync.refresh_after_register(&ctx, &job_id).await;
+            }
+        });
     router.with_state(AppState {
         http: state,
         health,
@@ -422,13 +1048,17 @@ fn register_health_v2_routes(router: Router<AppState>) -> Router<AppState> {
     router.route("/v2/health", get(v2_health))
 }
 
-fn register_tool_routes(router: Router<AppState>, typed_routes_match: bool) -> Router<AppState> {
+fn register_tool_routes(
+    router: Router<AppState>,
+    tool_ctx: Arc<ToolRouteContext>,
+) -> Router<AppState> {
     router
         .route(
             TOOL_ROUTE_PATHS[0],
             post(
                 move |state: State<HttpState>, headers: HeaderMap, body: Bytes| {
-                    prepare(state, headers, body, typed_routes_match)
+                    let tool_ctx = Arc::clone(&tool_ctx);
+                    prepare(state, headers, body, tool_ctx)
                 },
             ),
         )
@@ -463,9 +1093,20 @@ fn register_management_routes(router: Router<AppState>) -> Router<AppState> {
         .route("/v1/manage/jobs/{job_id}/cancel", post(management_cancel))
 }
 
-/// Trace ingest route group, outside the shared body limit; no route yet.
+/// Trace ingest route group, outside the shared 64 KiB route-level body limit (plan2:A1-15).
 fn register_memory_ingest_routes(router: Router<AppState>) -> Router<AppState> {
-    router
+    router.route(
+        "/v1/host/memory/ingest_trace",
+        post(memory_ingest::ingest_trace).layer(DefaultBodyLimit::max(MAX_INGEST_BODY_BYTES)),
+    )
+}
+
+async fn normalize_payload_too_large(request: Request, next: Next) -> Response {
+    let response = next.run(request).await;
+    if response.status() == StatusCode::PAYLOAD_TOO_LARGE {
+        return HttpError::new(StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large").into_response();
+    }
+    response
 }
 
 fn reject_identity_headers(headers: &HeaderMap) -> std::result::Result<(), HttpError> {
@@ -550,11 +1191,16 @@ async fn v1_health(
 
 async fn v2_health(
     State(state): State<HttpState>,
+    State(health): State<HealthControl>,
     headers: HeaderMap,
     body: Bytes,
 ) -> std::result::Result<Json<HealthResponseV2>, HttpError> {
     let caller = health_caller(&state, &headers, &body)?;
     let v1 = health_v1(&state, caller.namespace()).await?;
+    let identity_host_classes = state.auth.identity_host_classes();
+    let (credential_reachability, _item2_ok) = health.evaluate_reachability(&identity_host_classes);
+    let self_approval_prevented = state.management.current_approval_presence()
+        == evo_engine::host_certification::ApprovalPresence::Enforced;
     Ok(Json(HealthResponseV2 {
         version: v1.version,
         git_sha: v1.git_sha,
@@ -571,13 +1217,11 @@ async fn v2_health(
             ingress: caller.ingress().map(str::to_owned),
         }),
         credential_isolation: "attribution_only".to_string(),
-        self_approval_prevented: false,
-        credential_reachability: CredentialReachability {
-            status: "unmeasured".to_string(),
-        },
+        self_approval_prevented,
+        credential_reachability,
         eval_arm_sha256: None,
         memory_banks: None,
-        delivery_mismatch: None,
+        delivery_mismatch: health.delivery_mismatches_for_role(caller.role()),
     }))
 }
 
@@ -633,11 +1277,74 @@ async fn prepare(
     State(state): State<HttpState>,
     headers: HeaderMap,
     body: Bytes,
-    typed_routes_match: bool,
+    tool_ctx: Arc<ToolRouteContext>,
 ) -> std::result::Result<Json<Value>, HttpError> {
-    let caller = state.auth.authenticate(&headers)?;
+    let caller_identity = state.auth.authenticate_identity(&headers)?;
+    let caller = caller_identity.context()?;
     let request: Prepare = strict_typed(&body, "invalid_prepare_payload")?;
-    if !typed_routes_match {
+
+    if let Some(table) = &tool_ctx.prepare_configs {
+        caller.require(&[Role::Agent])?;
+        if caller.namespace() != state.service.trusted_namespace() {
+            return Err(Error::Forbidden.into());
+        }
+        request.validate()?;
+        let (Some(host_class), Some(ingress)) =
+            (caller_identity.host_class(), caller_identity.ingress())
+        else {
+            return Err(Error::Conflict(
+                "missing host_class or ingress on multi-identity caller".into(),
+            )
+            .into());
+        };
+        let (config, host_registration) =
+            table.get_entry(host_class, ingress).ok_or_else(|| {
+                Error::Conflict("missing prepare config for caller host_class and ingress".into())
+            })?;
+        evo_engine::hosts::validate_v2_prepare_config(&config)?;
+        let (expected_source, run_ingress) = match ingress {
+            "http" => (
+                tool_ctx.http_tool_source.as_ref(),
+                evo_core::ServiceRunIngress::Http,
+            ),
+            "mcp_bridge" => (
+                tool_ctx.mcp_tool_source.as_ref(),
+                evo_core::ServiceRunIngress::McpBridge,
+            ),
+            _ => {
+                return Err(Error::Conflict(
+                    "complete source differs from actual ingress routes".into(),
+                )
+                .into());
+            }
+        };
+        if expected_source != Some(&config.system_snapshot.tool_source) {
+            return Err(Error::Conflict(
+                "complete source differs from actual ingress routes".into(),
+            )
+            .into());
+        }
+        let result = state
+            .service
+            .prepare_complete_with_meta(
+                &caller,
+                request,
+                &config,
+                evo_engine::service::ServiceRunMeta {
+                    host_class: Some(host_class.to_string()),
+                    ingress: Some(run_ingress),
+                    host_registration: Some(host_registration),
+                    session_id: None,
+                    host_model: None,
+                    eval_arm_sha256: None,
+                },
+            )
+            .await
+            .map_err(|error| prepare_error_to_http(error, PrepareProtocolVersion::V1))?;
+        return to_json(result);
+    }
+
+    if !tool_ctx.typed_routes_match {
         // The service is never reached; refuse with its caller/request/config
         // priority before reporting the differing actual route source.
         caller.require(&[Role::Agent])?;
@@ -651,10 +1358,38 @@ async fn prepare(
         )
         .into());
     }
-    let result = state
-        .service
-        .prepare_complete(&caller, request, &state.prepare_config)
-        .await?;
+    let result = if let Some(host_class) = caller_identity.host_class() {
+        let run_ingress = match caller_identity.ingress() {
+            Some("http") => Some(evo_core::ServiceRunIngress::Http),
+            Some("mcp_bridge") => Some(evo_core::ServiceRunIngress::McpBridge),
+            _ => None,
+        };
+        state
+            .service
+            .prepare_complete_with_meta(
+                &caller,
+                request,
+                &state.prepare_config,
+                evo_engine::service::ServiceRunMeta {
+                    host_class: Some(host_class.to_string()),
+                    ingress: run_ingress,
+                    host_registration: Some(PrepareConfigTable::infer_registration(
+                        &state.prepare_config,
+                    )),
+                    session_id: None,
+                    host_model: None,
+                    eval_arm_sha256: None,
+                },
+            )
+            .await
+            .map_err(|error| prepare_error_to_http(error, PrepareProtocolVersion::V1))?
+    } else {
+        state
+            .service
+            .prepare_complete(&caller, request, &state.prepare_config)
+            .await
+            .map_err(|error| prepare_error_to_http(error, PrepareProtocolVersion::V1))?
+    };
     to_json(result)
 }
 
@@ -683,9 +1418,18 @@ async fn inspect(
     headers: HeaderMap,
     body: Bytes,
 ) -> std::result::Result<Json<Value>, HttpError> {
-    let caller = state.auth.authenticate(&headers)?;
+    let caller_identity = state.auth.authenticate_identity(&headers)?;
+    let caller = caller_identity.context()?;
     let request: Inspect = strict_typed(&body, "invalid_inspect_payload")?;
-    Ok(Json(state.service.inspect(&caller, request).await?))
+    let host_class = (caller.role() == Role::Host)
+        .then(|| caller_identity.host_class())
+        .flatten();
+    Ok(Json(
+        state
+            .service
+            .inspect_with_host_class(&caller, request, host_class)
+            .await?,
+    ))
 }
 
 async fn review(
@@ -744,8 +1488,17 @@ async fn read_snapshot(
     headers: HeaderMap,
     body: Bytes,
 ) -> std::result::Result<Json<Value>, HttpError> {
-    let caller = state.auth.authenticate(&headers)?;
+    let caller_identity = state.auth.authenticate_identity(&headers)?;
+    let caller = caller_identity.context()?;
     let input: HostSnapshotInput = strict_typed(&body, "invalid_snapshot_payload")?;
+    caller.require(&[Role::Host])?;
+    identifier(&input.run_id)?;
+    if let Some(host_class) = caller_identity.host_class() {
+        let scope = state.service.run_host_scope(&caller, &input.run_id).await?;
+        if scope.host_class.as_deref() != Some(host_class) {
+            return Err(Error::NotFound.into());
+        }
+    }
     to_json(
         state
             .service
@@ -759,9 +1512,28 @@ async fn record_trace(
     headers: HeaderMap,
     body: Bytes,
 ) -> std::result::Result<Json<Value>, HttpError> {
-    let caller = state.auth.authenticate(&headers)?;
+    let caller_identity = state.auth.authenticate_identity(&headers)?;
+    let caller = caller_identity.context()?;
     let authority: StoredTraceAuthority = strict_typed(&body, "invalid_trace_payload")?;
-    state.service.record_trace(&caller, &authority).await?;
+    let attribution = caller_identity
+        .host_class()
+        .map(|host_class| evo_core::HostAttribution {
+            actor_host: caller_identity.actor().to_string(),
+            actor_host_class: host_class.to_string(),
+            source_ingress: Some(evo_core::ServiceRunIngress::Http),
+        });
+    state
+        .service
+        .record_trace_with_attribution(&caller, &authority, attribution.as_ref())
+        .await
+        .map_err(|error| match error {
+            Error::Invalid(ref msg) if msg.starts_with("record.body:") => HttpError {
+                status: StatusCode::BAD_REQUEST,
+                code: "invalid_input",
+                details: Some(json!({"field": "record.body"})),
+            },
+            other => HttpError::from(other),
+        })?;
     Ok(Json(json!({"id":authority.record.id,"stored":true})))
 }
 
@@ -770,12 +1542,27 @@ async fn record_application(
     headers: HeaderMap,
     body: Bytes,
 ) -> std::result::Result<Json<Value>, HttpError> {
-    let caller = state.auth.authenticate(&headers)?;
+    let caller_identity = state.auth.authenticate_identity(&headers)?;
+    let caller = caller_identity.context()?;
     let input: HostApplicationInput = strict_typed(&body, "invalid_application_payload")?;
+    caller.require(&[Role::Host])?;
     identifier(&input.run_id)?;
+    let attribution = if let Some(host_class) = caller_identity.host_class() {
+        let scope = state.service.run_host_scope(&caller, &input.run_id).await?;
+        if scope.host_class.as_deref() != Some(host_class) {
+            return Err(Error::NotFound.into());
+        }
+        Some(evo_core::HostAttribution {
+            actor_host: caller_identity.actor().to_string(),
+            actor_host_class: host_class.to_string(),
+            source_ingress: scope.ingress,
+        })
+    } else {
+        None
+    };
     let result = state
         .service
-        .record_application(
+        .record_application_with_attribution(
             &caller,
             &input.run_id,
             TrustedHostExecutionEvidence {
@@ -789,6 +1576,7 @@ async fn record_application(
                 execution_receipt_id: input.execution_receipt_id,
                 truncated: input.truncated,
             },
+            attribution.as_ref(),
         )
         .await?;
     to_json(result)
@@ -809,21 +1597,45 @@ async fn management(
         return management_view(&state, identity, entry.name, body).await;
     }
     let caller = identity.context()?;
-    if matches!(
-        operation.as_str(),
-        "backup.create"
-            | "budget.root.authorize"
-            | "budget.stage_plan.bind"
-            | "budget.calls.list_open"
-            | "budget.call.reconcile"
-    ) {
-        caller.require(&[Role::Admin])?;
-    }
-    authorize_command(&caller, &operation)?;
+    authorize_management_operation(&caller, &operation)?;
     let body = parse_unique_value(&body, "invalid_management_payload")?;
     reject_body_identity(&body)?;
     let outcome = state.management.execute(&caller, &operation, body).await;
     management_response(&operation, outcome)
+}
+
+/// Enforces the catalog-declared role for every Dispatch-plane management
+/// operation before JSON body parsing or wiring lookup (`plan2:AM-27`,
+/// `plan2:H1-02`). Non-Dispatch planes and unknown names fall through so their
+/// existing `management_operation_plane_mismatch` /
+/// `unknown_management_operation` order is preserved.
+fn authorize_management_operation(
+    caller: &Context,
+    operation: &str,
+) -> std::result::Result<(), HttpError> {
+    let Some(entry) = evo_core::management_registry::lookup(operation) else {
+        return Ok(());
+    };
+    if entry.plane != evo_core::management_registry::Plane::Dispatch {
+        return Ok(());
+    }
+    use evo_core::management_registry::RoleRequirement;
+    match entry.role {
+        RoleRequirement::Admin
+        | RoleRequirement::AdminNotExecutorOrGrader
+        | RoleRequirement::AdminWithApprovalSubjectSeparation
+        | RoleRequirement::TrustedGatewayAdmin => caller.require(&[Role::Admin])?,
+        RoleRequirement::Evaluator => caller.require(&[Role::Evaluator])?,
+        RoleRequirement::HostOrAdmin => caller.require(&[Role::Host, Role::Admin])?,
+        RoleRequirement::ViewReader => caller.require(&[Role::Admin, Role::Evaluator])?,
+        RoleRequirement::JobOwner => {}
+        RoleRequirement::FixedFormalHost
+        | RoleRequirement::FixedFormalEvaluator
+        | RoleRequirement::OperatingSystemOperator
+        | RoleRequirement::HealthReader
+        | RoleRequirement::FormalPeer => return Err(Error::Forbidden.into()),
+    }
+    Ok(())
 }
 
 async fn management_view(
@@ -898,6 +1710,31 @@ fn management_response(
         Err(Error::Invalid(message)) if message == "management_operation_not_wired" => {
             HttpError::new(StatusCode::BAD_REQUEST, "management_operation_not_wired")
         }
+        Err(Error::Conflict(code))
+            if operation == "memory.records.archive" && code == "bank_archived" =>
+        {
+            HttpError::new(StatusCode::CONFLICT, "bank_archived")
+        }
+        Err(Error::Invalid(message))
+            if operation == "service.register" && message == "credential_kind_forbidden" =>
+        {
+            HttpError::new(StatusCode::BAD_REQUEST, "credential_kind_forbidden")
+        }
+        Err(Error::Conflict(message))
+            if operation == "host_surface.register"
+                && matches!(
+                    message.as_str(),
+                    evo_engine::host_certification::HOST_SURFACE_REJECTED
+                        | evo_engine::host_certification::HOST_CERTIFICATION_INVALID
+                ) =>
+        {
+            let code = if message == evo_engine::host_certification::HOST_SURFACE_REJECTED {
+                evo_engine::host_certification::HOST_SURFACE_REJECTED
+            } else {
+                evo_engine::host_certification::HOST_CERTIFICATION_INVALID
+            };
+            HttpError::new(StatusCode::CONFLICT, code)
+        }
         Err(error) => error.into(),
     })?;
     match outcome {
@@ -910,9 +1747,16 @@ async fn management_status(
     State(state): State<HttpState>,
     Path(job_id): Path<String>,
     headers: HeaderMap,
+    _body: Bytes,
 ) -> std::result::Result<Json<Value>, HttpError> {
     let caller = state.auth.authenticate(&headers)?;
-    to_json(state.management.status_view(&caller, &job_id).await?)
+    let view = state.management.status_view(&caller, &job_id).await?;
+    if view.operation == "host_surface.register"
+        && view.state == evo_engine::dispatch::ManagementJobState::Succeeded
+    {
+        state.management.wait_for_host_surface_sync(&view.id).await;
+    }
+    to_json(view)
 }
 
 async fn management_cancel(
@@ -955,7 +1799,10 @@ where
     serde_json::from_slice(body).map_err(|_| HttpError::new(StatusCode::BAD_REQUEST, code))
 }
 
-fn parse_unique_value(body: &[u8], code: &'static str) -> std::result::Result<Value, HttpError> {
+pub(crate) fn parse_unique_value(
+    body: &[u8],
+    code: &'static str,
+) -> std::result::Result<Value, HttpError> {
     let mut deserializer = serde_json::Deserializer::from_slice(body);
     let value = UniqueValue::deserialize(&mut deserializer)
         .map_err(|_| HttpError::new(StatusCode::BAD_REQUEST, code))?;
@@ -1059,15 +1906,54 @@ fn to_json<T: Serialize>(value: T) -> std::result::Result<Json<Value>, HttpError
         .map_err(|_| HttpError::from(Error::Internal))
 }
 
+/// Prepare request protocol version used to keep v1 `409 conflict` frozen
+/// while exposing `409 delivery_environment_mismatch` for v2 prepare
+/// (plan2:MT-10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrepareProtocolVersion {
+    V1,
+    V2,
+}
+
+/// Returns `(status, error_code)` for a prepare error under `version`
+/// (plan2:MT-10).
+#[must_use]
+pub fn prepare_error_status_and_code(
+    error: Error,
+    version: PrepareProtocolVersion,
+) -> (StatusCode, &'static str) {
+    let mapped = prepare_error_to_http(error, version);
+    (mapped.status, mapped.code)
+}
+
+pub(crate) fn prepare_error_to_http(error: Error, version: PrepareProtocolVersion) -> HttpError {
+    match (version, &error) {
+        (PrepareProtocolVersion::V1, Error::Conflict(message))
+            if message == evo_engine::delivery_surface::DELIVERY_ENVIRONMENT_MISMATCH_CODE =>
+        {
+            HttpError::new(StatusCode::CONFLICT, "conflict")
+        }
+        (PrepareProtocolVersion::V2, Error::Conflict(message))
+            if message == evo_engine::delivery_surface::DELIVERY_ENVIRONMENT_MISMATCH_CODE =>
+        {
+            HttpError::new(
+                StatusCode::CONFLICT,
+                evo_engine::delivery_surface::DELIVERY_ENVIRONMENT_MISMATCH_CODE,
+            )
+        }
+        _ => HttpError::from(error),
+    }
+}
+
 #[derive(Debug)]
-struct HttpError {
-    status: StatusCode,
-    code: &'static str,
-    details: Option<Value>,
+pub(crate) struct HttpError {
+    pub(crate) status: StatusCode,
+    pub(crate) code: &'static str,
+    pub(crate) details: Option<Value>,
 }
 
 impl HttpError {
-    fn new(status: StatusCode, code: &'static str) -> Self {
+    pub(crate) fn new(status: StatusCode, code: &'static str) -> Self {
         Self {
             status,
             code,
@@ -1082,7 +1968,16 @@ impl From<Error> for HttpError {
             Error::Invalid(_) => Self::new(StatusCode::BAD_REQUEST, "invalid_input"),
             Error::Forbidden => Self::new(StatusCode::FORBIDDEN, "forbidden"),
             Error::NotFound => Self::new(StatusCode::NOT_FOUND, "not_found"),
-            Error::Conflict(_) => Self::new(StatusCode::CONFLICT, "conflict"),
+            Error::Conflict(message) => {
+                match evo_core::error_codes::classify_conflict_message(&message) {
+                    evo_core::error_codes::ConflictClassification::Conflict(code) => {
+                        Self::new(StatusCode::CONFLICT, code)
+                    }
+                    evo_core::error_codes::ConflictClassification::Gone(code) => {
+                        Self::new(StatusCode::GONE, code)
+                    }
+                }
+            }
             Error::Capacity(details) => Self {
                 status: StatusCode::CONFLICT,
                 code: "conflict",
@@ -1121,6 +2016,9 @@ impl IntoResponse for HttpError {
 }
 
 #[cfg(test)]
+mod delivery_refresh_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1128,10 +2026,15 @@ mod tests {
     fn registry_hashes_tokens_and_rejects_short_secrets() {
         let identity = AuthIdentity::new("n", "a", Role::Agent).unwrap();
         assert!(AuthRegistry::from_plaintext(vec![("short".into(), identity.clone())]).is_err());
-        let registry =
-            AuthRegistry::from_plaintext(vec![("0123456789abcdef".into(), identity)]).unwrap();
+        let token = "0123456789abcdef";
+        let digest = hash(token.as_bytes());
+        let registry = AuthRegistry::from_plaintext(vec![(token.into(), identity)]).unwrap();
         assert!(registry.is_configured());
-        assert!(!registry.identities.contains_key("0123456789abcdef"));
+        assert!(!registry.identities.contains_key(token));
+        let rendered = format!("{registry:?}");
+        assert!(!rendered.contains(token));
+        assert!(!rendered.contains(&digest));
+        assert!(rendered.contains("identities_count: 1"));
     }
 
     #[test]
@@ -1261,5 +2164,46 @@ mod tests {
                 (status, json!({"error": {"code": code}}))
             );
         }
+    }
+
+    #[tokio::test]
+    async fn http_error_preserves_registered_409_and_410_domain_codes() {
+        for (code, expected_status) in [
+            ("epoch_mismatch", 409u16),
+            ("memory_lineage_conflict", 409),
+            ("bank_archived", 409),
+            ("ingest_payload_mismatch", 409),
+            ("extraction_disabled", 409),
+            ("session_scope_unavailable", 409),
+            ("run_archived", 410),
+            ("recall_receipt_expired", 410),
+        ] {
+            assert_eq!(
+                answered(HttpError::from(Error::Conflict(code.into()))).await,
+                (expected_status, json!({"error": {"code": code}}))
+            );
+        }
+        assert_eq!(
+            answered(memory_ingest::ingest_error_to_http(
+                evo_engine::memory_ingest::IngestError::BudgetExceeded
+            ))
+            .await,
+            (
+                503,
+                json!({"error": {"code": "extraction_budget_exceeded"}})
+            )
+        );
+        assert_eq!(
+            answered(memory_ingest::ingest_error_to_http(
+                evo_engine::memory_ingest::IngestError::Refused(
+                    evo_storage::memory::error::MemoryRefusal {
+                        code: "run_archived",
+                        details: None,
+                    }
+                )
+            ))
+            .await,
+            (410, json!({"error": {"code": "run_archived"}}))
+        );
     }
 }

@@ -52,6 +52,15 @@ SUCCESSOR_MARKER_SCHEMA = "rsia.dispatch_successor.v1"
 WAL_HEADER_SCHEMA = "rsia.dispatch_wal.v1"
 INIT_SENTINEL_NAME = ".dispatch-init-in-progress.json"
 INIT_SENTINEL_SCHEMA = "rsia.dispatch_init.v1"
+LEDGER_INIT_MARKER_NAME = "ledger-init.json"
+LEDGER_INIT_MARKER_SCHEMA = "rsia.ledger_init.v1"
+
+# Persistent non-loopback fixed roots and isolated loopback roots (plan2:P0-5, plan2:D-79).
+# Run configs, CLI flags, and environment variables MUST NOT override these constants.
+FIXED_LEDGER_ROOT: Path = Path("/var/lib/rsia-eval-ledger")
+FIXED_LEDGER_INIT_ROOT: Path = Path("/var/lib/rsia-eval-ledger-init")
+LOOPBACK_EVAL_ROOT: Path = Path("/var/tmp/rsia-eval-loopback")
+LOOPBACK_LEDGER_ROOT: Path = Path("/var/tmp/rsia-eval-loopback/ledger")
 _STOP_MARKER_NAME_RE = re.compile(r"\A\.dispatch-stopped-s([1-9][0-9]*)\.json\Z")
 _SUCCESSOR_MARKER_NAME_RE = re.compile(r"\A\.dispatch-successor-s([1-9][0-9]*)\.json\Z")
 _DISPATCH_TMP_NAME_RE = re.compile(r"\A\.dispatch-.*\.[0-9a-f]{8}\.tmp\Z")
@@ -623,6 +632,92 @@ class LedgerLockError(LedgerError):
 
 class LedgerStateError(LedgerError):
     """Raised when an operation is forbidden in the current ledger state."""
+
+
+def _fixed_root_setup_hint() -> str:
+    return (
+        "create persistent fixed roots once with: "
+        f"sudo install -d -m 0700 -o <user> -g <user> {FIXED_LEDGER_ROOT} {FIXED_LEDGER_INIT_ROOT}"
+    )
+
+
+def verify_fixed_root_ownership(root: Path) -> None:
+    """Verify a fixed root directory exists, is canonical 0700 owned by euid, with safe ancestors.
+
+    Checks all five startup invariants without ever creating ``root``:
+      1. ``lstat(root)`` is a real directory and not a symlink;
+      2. ``root.resolve() == root``;
+      3. ``st_uid == os.geteuid()``;
+      4. ``(st_mode & 0o077) == 0``;
+      5. every ancestor from ``/`` to ``root.parent`` is a real non-symlink directory
+         owned by ``root`` (uid 0) or ``os.geteuid()`` with ``(st_mode & 0o022) == 0``.
+
+    Raises ``LedgerStateError`` with the operator ``install -d -m 0700`` command on any failure.
+    """
+    hint = _fixed_root_setup_hint()
+    if (
+        not isinstance(root, Path)
+        or not root.is_absolute()
+        or root == Path("/")
+        or ".." in root.parts
+    ):
+        raise LedgerStateError(
+            f"fixed root must be a canonical non-root absolute Path ({root!r}); {hint}"
+        )
+    try:
+        st = os.lstat(root)
+    except FileNotFoundError as exc:
+        raise LedgerStateError(
+            f"fixed root directory does not exist: {root}; {hint}"
+        ) from exc
+    except OSError as exc:
+        raise LedgerStateError(
+            f"cannot stat fixed root directory {root}: {exc}; {hint}"
+        ) from exc
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        raise LedgerStateError(
+            f"fixed root must be a real directory and not a symlink: {root}; {hint}"
+        )
+    try:
+        resolved = root.resolve()
+    except (OSError, RuntimeError) as exc:
+        raise LedgerStateError(
+            f"cannot resolve fixed root directory {root}: {exc}; {hint}"
+        ) from exc
+    if resolved != root:
+        raise LedgerStateError(
+            f"fixed root must equal its resolved canonical path ({root} != {resolved}); {hint}"
+        )
+    euid = os.geteuid()
+    if st.st_uid != euid:
+        raise LedgerStateError(
+            f"fixed root {root} owner uid ({st.st_uid}) does not match current euid ({euid}); {hint}"
+        )
+    mode = stat.S_IMODE(st.st_mode)
+    if (mode & 0o077) != 0:
+        raise LedgerStateError(
+            f"fixed root {root} mode {oct(mode)} must restrict group/other access (0700 required); {hint}"
+        )
+    for parent in reversed(root.parents):
+        try:
+            pst = os.lstat(parent)
+        except OSError as exc:
+            raise LedgerStateError(
+                f"cannot stat ancestor {parent} of fixed root {root}: {exc}; {hint}"
+            ) from exc
+        if stat.S_ISLNK(pst.st_mode) or not stat.S_ISDIR(pst.st_mode):
+            raise LedgerStateError(
+                f"ancestor {parent} of fixed root {root} must be a real non-symlink directory; {hint}"
+            )
+        if pst.st_uid not in (0, euid):
+            raise LedgerStateError(
+                f"ancestor {parent} of fixed root {root} owner uid ({pst.st_uid}) must be 0 or {euid}; {hint}"
+            )
+        pmode = stat.S_IMODE(pst.st_mode)
+        if (pmode & 0o022) != 0:
+            raise LedgerStateError(
+                f"ancestor {parent} of fixed root {root} mode {oct(pmode)} must not be group/world-writable; {hint}"
+            )
 
 
 class LedgerDamagedError(LedgerStateError):

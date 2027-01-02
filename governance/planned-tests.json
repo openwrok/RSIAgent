@@ -10,7 +10,7 @@
       "asserts": [
         "with the count one below 100, one more write succeeds"
       ],
-      "state": "planned",
+      "state": "present",
       "stage": "A-1"
     },
     {
@@ -23,7 +23,7 @@
         "details.limit_name is bank_count",
         "no row is written"
       ],
-      "state": "planned",
+      "state": "present",
       "stage": "A-1"
     },
     {
@@ -34,7 +34,7 @@
       "asserts": [
         "at 1999 active records a new signal is written"
       ],
-      "state": "planned",
+      "state": "present",
       "stage": "A-1"
     },
     {
@@ -46,7 +46,7 @@
         "at 2000 a superseding candidate is written and a new signal is skipped as active_capacity_skipped",
         "if only new signals remain: 409 memory_capacity_exceeded, limit_name active_records_shared, zero writes"
       ],
-      "state": "planned",
+      "state": "present",
       "stage": "A-1"
     },
     {
@@ -58,7 +58,7 @@
         "at 2000, new signals together with candidates left unwritten for another reason (byte-identical to the old version), nothing written in total: 409 memory_capacity_exceeded, limit_name active_records_shared",
         "zero writes"
       ],
-      "state": "planned",
+      "state": "present",
       "stage": "A-1"
     },
     {
@@ -69,7 +69,7 @@
       "asserts": [
         "with the count one below 1000, one more write succeeds"
       ],
-      "state": "planned",
+      "state": "present",
       "stage": "A-1"
     },
     {
@@ -82,7 +82,7 @@
         "if only new signals remain: 409 memory_capacity_exceeded, limit_name active_records_session, zero writes",
         "a project-layer write still succeeds"
       ],
-      "state": "planned",
+      "state": "present",
       "stage": "A-1"
     },
     {
@@ -93,7 +93,7 @@
       "asserts": [
         "with the count one below 500000, one more write succeeds"
       ],
-      "state": "planned",
+      "state": "present",
       "stage": "A-1"
     },
     {
@@ -106,7 +106,7 @@
         "details.limit_name is records_total",
         "no row is written"
       ],
-      "state": "planned",
+      "state": "present",
       "stage": "A-1"
     },
     {
@@ -117,7 +117,7 @@
       "asserts": [
         "with the count one below 1000000, one more write succeeds"
       ],
-      "state": "planned",
+      "state": "present",
       "stage": "A-1"
     },
     {
@@ -128,7 +128,7 @@
       "asserts": [
         "at 1000000 an ingest answers 409 memory_capacity_exceeded, limit_name diff_events, zero writes"
       ],
-      "state": "planned",
+      "state": "present",
       "stage": "A-1"
     },
     {
@@ -140,7 +140,7 @@
         "at 1000000 events memory.records.archive and memory.cleanup.run still complete",
         "their events, revocation cleanup events included, are written and counted"
       ],
-      "state": "planned",
+      "state": "present",
       "stage": "A-1"
     },
     {
@@ -151,7 +151,7 @@
       "asserts": [
         "a successor whose closure is within 9000 nodes inherits the old version"
       ],
-      "state": "planned",
+      "state": "present",
       "stage": "A-1"
     },
     {
@@ -163,7 +163,7 @@
         "over 9000 nodes ingest_trace writes the record without inheriting the old version",
         "gap_reasons records lineage_restarted"
       ],
-      "state": "planned",
+      "state": "present",
       "stage": "A-1"
     },
     {
@@ -247,7 +247,7 @@
         "10000 expired snapshots still cited by memory_recall_receipts.snapshot_id are all deleted by memory.cleanup.run",
         "no foreign key error"
       ],
-      "state": "planned",
+      "state": "present",
       "stage": "A-1"
     },
     {
@@ -293,7 +293,7 @@
       "asserts": [
         "with the count one below 50000, one more write succeeds"
       ],
-      "state": "planned",
+      "state": "present",
       "stage": "A-1"
     },
     {
@@ -306,7 +306,7 @@
         "details.limit_name is ingests",
         "no row is written"
       ],
-      "state": "planned",
+      "state": "present",
       "stage": "A-1"
     },
     {
@@ -317,7 +317,7 @@
       "asserts": [
         "spans of 16384 bytes are stored whole"
       ],
-      "state": "planned",
+      "state": "present",
       "stage": "A-1"
     },
     {
@@ -328,7 +328,7 @@
       "asserts": [
         "longer spans are truncated deterministically and echo_spans_truncated is 1"
       ],
-      "state": "planned",
+      "state": "present",
       "stage": "A-1"
     },
     {
@@ -339,7 +339,7 @@
       "asserts": [
         "with the count one below 20000, one more write succeeds"
       ],
-      "state": "planned",
+      "state": "present",
       "stage": "A-1"
     },
     {
@@ -350,7 +350,7 @@
       "asserts": [
         "at 20000 the write succeeds, no patch is stored and code_round_skipped is reported"
       ],
-      "state": "planned",
+      "state": "present",
       "stage": "A-1"
     },
     {
@@ -361,7 +361,7 @@
       "asserts": [
         "with the count one below 20000, one more write succeeds"
       ],
-      "state": "planned",
+      "state": "present",
       "stage": "A-1"
     },
     {
@@ -372,7 +372,7 @@
       "asserts": [
         "at 20000 the write succeeds, no patch is stored and code_round_skipped is reported"
       ],
-      "state": "planned",
+      "state": "present",
       "stage": "A-1"
     },
     {
@@ -383,7 +383,7 @@
       "asserts": [
         "a patch of 1048576 bytes is stored"
       ],
-      "state": "planned",
+      "state": "present",
       "stage": "A-1"
     },
     {
@@ -394,7 +394,7 @@
       "asserts": [
         "a patch one byte longer is not stored"
       ],
-      "state": "planned",
+      "state": "present",
       "stage": "A-1"
     },
     {
@@ -452,7 +452,7 @@
         "maximal fields yield at most 5712 posting rows",
         "there is no separate refusal"
       ],
-      "state": "planned",
+      "state": "present",
       "stage": "A-1"
     },
     {
@@ -464,7 +464,7 @@
         "before and after each A-1 case the three counter columns of memory_banks equal the actual row counts",
         "the query log shows no COUNT(*) on memory tables inside the write transaction"
       ],
-      "state": "planned",
+      "state": "present",
       "stage": "A-1"
     },
     {
@@ -487,7 +487,7 @@
       "asserts": [
         "rows of the new memory and routing tables are removed only by the three deletion paths and postings upkeep"
       ],
-      "state": "planned",
+      "state": "present",
       "stage": "A-1"
     },
     {
@@ -496,7 +496,7 @@
       "file": "crates/evo-engine/tests/service.rs",
       "function": "prepare_refuses_the_run_past_mvp_capacity_and_writes_nothing",
       "asserts": [
-        "at the present bound of 1000 the last run is admitted",
+        "at the registered bound of 10000 the last run is admitted",
         "the next one is refused with zero writes"
       ],
       "state": "present",
@@ -511,7 +511,7 @@
         "on a throwaway instance with 9999 runs a new key prepares",
         "a replayed key still succeeds at the bound"
       ],
-      "state": "planned",
+      "state": "present",
       "stage": "A-1"
     },
     {
@@ -523,7 +523,7 @@
         "run 10001 answers 409 conflict",
         "nothing is written"
       ],
-      "state": "planned",
+      "state": "present",
       "stage": "A-1"
     },
     {
@@ -546,7 +546,7 @@
       "asserts": [
         "with the count one below 200000, one more write succeeds"
       ],
-      "state": "planned",
+      "state": "present",
       "stage": "A-1"
     },
     {
@@ -558,7 +558,7 @@
         "at 200000 the submit answers 409 service_run_archive_capacity_exceeded with zero writes",
         "a job reaching the bound midway archives only the remaining room and ends blocked"
       ],
-      "state": "planned",
+      "state": "present",
       "stage": "A-1"
     },
     {
@@ -637,7 +637,7 @@
       "asserts": [
         "with the count one below 10000, one more write succeeds"
       ],
-      "state": "planned"
+      "state": "present"
     },
     {
       "clause": "plan2:AM-07",
@@ -648,7 +648,7 @@
         "with 10000 records stored, 9990 of them outside the present candidate set, the 10001st acknowledgement succeeds",
         "the same write transaction first deletes those 9990 and keeps the rest"
       ],
-      "state": "planned"
+      "state": "present"
     },
     {
       "clause": "plan2:AM-07",
@@ -659,7 +659,7 @@
         "with the bound set to 8 by the test constructor and 8 records all in the present candidate set, one more answers 409 finding_ack_capacity_exceeded",
         "zero writes"
       ],
-      "state": "planned"
+      "state": "present"
     },
     {
       "clause": "plan2:AM-07",
@@ -770,7 +770,7 @@
       "asserts": [
         "with the count one below 10000, one more write succeeds"
       ],
-      "state": "planned"
+      "state": "present"
     },
     {
       "clause": "plan2:AM-07",
@@ -781,7 +781,7 @@
         "at 10000 serve starts and host_surface.register succeeds while nothing new is written",
         "a pointer whose content already has a record is unaffected"
       ],
-      "state": "planned"
+      "state": "present"
     },
     {
       "clause": "plan2:AM-07",
@@ -791,7 +791,7 @@
       "asserts": [
         "a pointer gets its selection"
       ],
-      "state": "planned"
+      "state": "present"
     },
     {
       "clause": "plan2:AM-07",
@@ -801,7 +801,7 @@
       "asserts": [
         "a changed surface replaces the selection instead of adding one"
       ],
-      "state": "planned"
+      "state": "present"
     },
     {
       "clause": "plan2:AM-07",
@@ -897,7 +897,7 @@
       "asserts": [
         "with the count one below 100, one more write succeeds"
       ],
-      "state": "planned"
+      "state": "present"
     },
     {
       "clause": "plan2:AM-07",
@@ -908,7 +908,7 @@
         "at 100, one more write answers 409 conflict (capacity)",
         "no row is written"
       ],
-      "state": "planned"
+      "state": "present"
     },
     {
       "clause": "plan2:AM-07",
@@ -1208,7 +1208,7 @@
       "asserts": [
         "an Admin call to memory.bank.create takes effect and writes one audit row"
       ],
-      "state": "planned"
+      "state": "present"
     },
     {
       "clause": "plan2:AM-16",
@@ -1218,7 +1218,7 @@
       "asserts": [
         "a wrong role or a bad request to memory.bank.create is refused with its error code and writes nothing"
       ],
-      "state": "planned"
+      "state": "present"
     },
     {
       "clause": "plan2:AM-16",
@@ -1228,7 +1228,7 @@
       "asserts": [
         "an Admin call to memory.bank.configure takes effect and writes one audit row"
       ],
-      "state": "planned"
+      "state": "present"
     },
     {
       "clause": "plan2:AM-16",
@@ -1238,7 +1238,7 @@
       "asserts": [
         "a wrong role or a bad request to memory.bank.configure is refused with its error code and writes nothing"
       ],
-      "state": "planned"
+      "state": "present"
     },
     {
       "clause": "plan2:AM-16",
@@ -1248,7 +1248,7 @@
       "asserts": [
         "an Admin call to memory.bank.archive takes effect and writes one audit row"
       ],
-      "state": "planned"
+      "state": "present"
     },
     {
       "clause": "plan2:AM-16",
@@ -1258,7 +1258,7 @@
       "asserts": [
         "a wrong role or a bad request to memory.bank.archive is refused with its error code and writes nothing"
       ],
-      "state": "planned"
+      "state": "present"
     },
     {
       "clause": "plan2:AM-16",
@@ -1268,7 +1268,7 @@
       "asserts": [
         "an Admin call to memory.records.archive takes effect and writes one audit row"
       ],
-      "state": "planned"
+      "state": "present"
     },
     {
       "clause": "plan2:AM-16",
@@ -1278,7 +1278,7 @@
       "asserts": [
         "a wrong role or a bad request to memory.records.archive is refused with its error code and writes nothing"
       ],
-      "state": "planned"
+      "state": "present"
     },
     {
       "clause": "plan2:AM-16",
@@ -1288,7 +1288,7 @@
       "asserts": [
         "an Admin call to memory.cleanup.run takes effect and writes one audit row"
       ],
-      "state": "planned"
+      "state": "present"
     },
     {
       "clause": "plan2:AM-16",
@@ -1298,7 +1298,7 @@
       "asserts": [
         "a wrong role or a bad request to memory.cleanup.run is refused with its error code and writes nothing"
       ],
-      "state": "planned"
+      "state": "present"
     },
     {
       "clause": "plan2:AM-16",
@@ -1578,7 +1578,7 @@
         "a run past the age is rewritten in place and its goal is gone",
         "younger, anchored or cleanup-pending runs are untouched"
       ],
-      "state": "planned"
+      "state": "present"
     },
     {
       "clause": "plan2:AM-50",
@@ -1589,7 +1589,7 @@
         "new work answers 410 run_archived with zero writes",
         "an earlier ingest replays its first result"
       ],
-      "state": "planned"
+      "state": "present"
     },
     {
       "clause": "plan2:AM-50",
@@ -1599,7 +1599,7 @@
       "asserts": [
         "revoking an archived run cleans its records"
       ],
-      "state": "planned"
+      "state": "present"
     },
     {
       "clause": "plan2:AM-50",
@@ -1610,7 +1610,7 @@
         "after archiving one more run is admitted",
         "an unarchived run still counts"
       ],
-      "state": "planned",
+      "state": "present",
       "stage": "A-1"
     }
   ]

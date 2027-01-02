@@ -14,10 +14,16 @@ CHAR_START = re.compile("'(?:\\\\(?:u\\{[0-9a-fA-F]+\\}|x[0-9a-fA-F]{2}|.)|[^'\\
 
 SITES = {
     ("apps/rsia/src/main.rs", "bootstrap"): 1,
+    ("apps/rsia/src/main.rs", "upgrade_snapshot"): 1,
+    ("apps/rsia/src/main.rs", "restore_scrub"): 1,
     ("crates/evo-engine/src/bin/formal_local_host.rs", "run"): 1,
     ("crates/evo-engine/src/formal_authority.rs", "serve_owned"): 1,
     # The benchmark's own temporary database, never a data directory.
     ("apps/rsia-bench/src/capacity.rs", "fresh_store"): 1,
+}
+
+NON_MIGRATING_OPENERS = {
+    ("crates/evo-storage/src/upgrade_snapshot.rs", "open_upgrade_database"),
 }
 
 
@@ -194,18 +200,83 @@ def check_tree(root: Path) -> list[str]:
             names.update(re.findall(r"\b" + name + r"\s+as\s+([A-Za-z_]\w*)", joined))
             names.update(re.findall(r"\btype\s+([A-Za-z_]\w*)\s*=\s*(?:[A-Za-z_]\w*\s*::\s*)*" + name + r"\s*;", joined))
         if names == previous: break
-    regex = r"\b(" + "|".join(sorted(names)) + r")\s*(?:>\s*)?::\s*open\b"
+    regex = r"\b(" + "|".join(sorted(names)) + r")\s*(?:>\s*)?::\s*(open|open_for_restore_scrub)\b"
+    non_mig_names = {"open_upgrade_database"}
+    while True:
+        previous = set(non_mig_names)
+        for name in previous:
+            non_mig_names.update(re.findall(r"\b" + name + r"\s+as\s+([A-Za-z_]\w*)", joined))
+        if non_mig_names == previous: break
+    non_mig_regex = r"\b(" + "|".join(sorted(non_mig_names)) + r")\b"
+    non_mig_defs = []
     for relative, code in contents.items():
         spans = functions(code)
+        for name, start, end in spans:
+            if name in non_mig_names:
+                non_mig_defs.append((relative, name, code[start:end]))
+        for match in re.finditer(non_mig_regex, code):
+            # Ignore `use ...::open_upgrade_database` import paths and the single definition header.
+            line_start = code.rfind("\n", 0, match.start()) + 1
+            line_prefix = code[line_start:match.start()]
+            if re.search(r"\b(?:pub\s+)?use\b", line_prefix) or re.search(r"\bfn\s+$", line_prefix):
+                continue
+            owners = [(name, start, end) for name, start, end in spans if start < match.start() < end]
+            owner = min(owners, key=lambda x: x[2]-x[1]) if owners else ("<outside function>", 0, len(code))
+            key = (relative, owner[0])
+            if match.group(1) != "open_upgrade_database" or key != ("apps/rsia/src/main.rs", "upgrade_snapshot") or key not in SITES or not re.match(r"\s*\(", code[match.end():]):
+                errors.append(f"{relative}:{owner[0]}: unregistered or aliased open_upgrade_database")
+                continue
+            counts[key] += 1
+            body = code[owner[1]:owner[2]]
+            offset = match.start() - owner[1]
+            gate = re.search(r"\bmount_gate\s*\(\s*&db_path\s*,\s*None\s*\)", body)
+            if gate is None or gate.start() >= offset:
+                errors.append(f"{relative}:{owner[0]}: open_upgrade_database precedes shared mount_gate")
+            if len(re.findall(r"\b_data_lock\b", body)) != 1:
+                errors.append(f"{relative}:{owner[0]}: _data_lock must remain held to function return")
+            if gate is not None and body[:gate.start()].count("{") - body[:gate.start()].count("}") != 1:
+                errors.append(f"{relative}:{owner[0]}: _data_lock must be owned by the function scope")
+            if not re.search(r"\bhandle\s*\.\s*close\s*\(\s*\)\s*\.\s*await", body[offset:]):
+                errors.append(f"{relative}:{owner[0]}: missing handle.close().await before guard release")
         for match in re.finditer(regex, code):
             owners = [(name, start, end) for name, start, end in spans if start < match.start() < end]
             owner = min(owners, key=lambda x: x[2]-x[1]) if owners else ("<outside function>",0,len(code))
             key = (relative, owner[0])
+            method = match.group(2)
             if match.group(1) != "Store" or key not in SITES or not re.match(r"\s*\(", code[match.end():]):
-                errors.append(f"{relative}:{owner[0]}: unregistered or aliased Store::open"); continue
+                errors.append(f"{relative}:{owner[0]}: unregistered or aliased Store::{method}"); continue
+            if method == "open_for_restore_scrub" and key != ("apps/rsia/src/main.rs", "restore_scrub"):
+                errors.append(f"{relative}:{owner[0]}: Store::open_for_restore_scrub is reserved exclusively for rsia restore_scrub"); continue
+            if method != "open_for_restore_scrub" and key == ("apps/rsia/src/main.rs", "restore_scrub"):
+                errors.append(f"{relative}:{owner[0]}: restore_scrub must use Store::open_for_restore_scrub"); continue
             counts[key] += 1
             body = code[owner[1]:owner[2]]
             offset = match.start() - owner[1]
+            if relative == "apps/rsia/src/main.rs" and owner[0] == "restore_scrub":
+                gate = re.search(r"\bmount_gate_for_restore_scrub\s*\(", body)
+                if gate is None or gate.start() >= offset:
+                    errors.append(f"{relative}:{owner[0]}: open precedes shared restore-scrub gate/lock")
+                normalized = re.sub(r"\s+", "", body)
+                guarded = "let(_data_lock,gate)=mount_gate_for_restore_scrub(&data,trusted_revocations_db).await?;"
+                facts = "evo_storage::lifecycle::read_control_plane_facts(&data).await"
+                opening = "letstore=Store::open_for_restore_scrub(&data).await?;"
+                close = "store.close().await;"
+                if guarded not in normalized or opening not in normalized:
+                    errors.append(f"{relative}:{owner[0]}: gate and open must use the same database")
+                gate_idx = normalized.find(guarded)
+                open_idx = normalized.find(opening)
+                facts_under_lock = normalized.find(facts, gate_idx + len(guarded)) if gate_idx >= 0 else -1
+                if facts_under_lock < 0 or (open_idx >= 0 and facts_under_lock >= open_idx):
+                    errors.append(f"{relative}:{owner[0]}: migration-set check must run under lock before Store::open_for_restore_scrub")
+                if len(re.findall(r"\b_data_lock\b", body)) != 1:
+                    errors.append(f"{relative}:{owner[0]}: guard must remain held to function return")
+                if gate is not None and body[:gate.start()].count("{") - body[:gate.start()].count("}") != 1:
+                    errors.append(f"{relative}:{owner[0]}: guard must be owned by the function scope")
+                close_idx = normalized.find(close, open_idx + len(opening)) if open_idx >= 0 else -1
+                if close_idx < 0:
+                    errors.append(f"{relative}:{owner[0]}: missing close before guard release")
+                elif "return" in normalized[open_idx + len(opening):close_idx] or "?" in normalized[open_idx + len(opening):close_idx]:
+                    errors.append(f"{relative}:{owner[0]}: restore_scrub open can escape close before guard release")
             if relative == "apps/rsia-bench/src/capacity.rs":
                 uncommented = strip_comments(text_of(root / relative))
                 normalized_code = re.sub(r"\s+", "", code)
@@ -284,6 +355,8 @@ def check_tree(root: Path) -> list[str]:
     if len(mounts) != 2: errors.append("CLI serve/stdio must both mount before bootstrap")
     if len(re.findall(r"\bbootstrap\s*\(", cli)) != 3:
         errors.append("CLI bootstrap must have only the two registered callers and its definition")
+    if len(re.findall(r"(?<!::)\brestore_scrub\s*\(", cli)) != 2:
+        errors.append("CLI restore_scrub must have only its single registered caller and its definition")
     if "evo_engine::data_directory_lock::mount_gate" not in cli:
         errors.append("CLI must use the shared mount gate")
     shared = contents.get("crates/evo-engine/src/data_directory_lock.rs", "")
@@ -292,8 +365,23 @@ def check_tree(root: Path) -> list[str]:
     if any(token not in normalized for token in required): errors.append("shared admission/lock contract is absent")
     if normalized.find("gate.evaluate().await?") >= normalized.find("DataDirectoryLock::acquire(data)") or normalized.find("DataDirectoryLock::acquire(data)") >= normalized.find("letdecision=gate.evaluate().await?"):
         errors.append("shared preflight/lock/recheck order differs")
+    # Privileged restore-scrub gate bypasses may exist only in data_directory_lock, startup_gate, and rsia::restore_scrub.
+    for relative, code in contents.items():
+        if relative != "crates/evo-engine/src/data_directory_lock.rs" and relative != "apps/rsia/src/main.rs":
+            if re.search(r"\bmount_gate_for_restore_scrub\b", code):
+                errors.append(f"{relative}: unauthorized mount_gate_for_restore_scrub reference")
+        if relative not in ("crates/evo-engine/src/startup_gate.rs", "crates/evo-engine/src/data_directory_lock.rs"):
+            if re.search(r"\bnew_for_restore_scrub\b", code):
+                errors.append(f"{relative}: unauthorized StartupGate::new_for_restore_scrub reference")
+    lock_fns = {name: shared[start:end] for name, start, end in functions(shared)}
+    mount_scrub_body = lock_fns.get("mount_gate_for_restore_scrub", "")
+    if len(re.findall(r"\bnew_for_restore_scrub\b", shared)) != 1 or len(re.findall(r"\bnew_for_restore_scrub\b", mount_scrub_body)) != 1:
+        errors.append("data_directory_lock.rs may call StartupGate::new_for_restore_scrub only once, inside mount_gate_for_restore_scrub")
+    if len(re.findall(r"\bmount_gate_for_restore_scrub\s*\(", cli)) != 3:
+        errors.append("CLI mount_gate_for_restore_scrub must have only its wrapper, call into engine, and single restore_scrub caller")
     storage = contents.get("crates/evo-storage/src/lib.rs", "")
     open_bodies = [storage[start:end] for name, start, end in functions(storage) if name == "open"]
+    scrub_open_bodies = [storage[start:end] for name, start, end in functions(storage) if name == "open_for_restore_scrub"]
     closing = "ifletErr(error)=sqlx::migrate!().run(&pool).await{pool.close().await;returnErr(internal(error));}"
     if len(open_bodies) != 1:
         errors.append("storage must have one reviewed Store::open implementation")
@@ -301,6 +389,18 @@ def check_tree(root: Path) -> list[str]:
         body = re.sub(r"\s+", "", open_bodies[0])
         if ".connect_lazy_with(opts)" not in body or closing not in body:
             errors.append("Store::open must await pool close on connection or migration error")
+    if len(scrub_open_bodies) != 1:
+        errors.append("storage must have one reviewed Store::open_for_restore_scrub implementation")
+    else:
+        body = re.sub(r"\s+", "", scrub_open_bodies[0])
+        if ".connect_lazy_with(opts)" not in body or closing not in body:
+            errors.append("Store::open_for_restore_scrub must await pool close on connection or migration error")
+    if len(non_mig_defs) != 1 or (non_mig_defs[0][0], non_mig_defs[0][1]) not in NON_MIGRATING_OPENERS:
+        errors.append("storage must have one reviewed open_upgrade_database implementation")
+    else:
+        nm_body = re.sub(r"\s+", "", non_mig_defs[0][2])
+        if ".create_if_missing(false)" not in nm_body or ".read_only(true)" not in nm_body or "migrate!" in nm_body:
+            errors.append("open_upgrade_database must be read-only, non-creating, and non-migrating")
     return errors
 
 
@@ -311,7 +411,7 @@ def main() -> int:
     errors = check_tree(args.repo_root)
     for error in errors: print(error)
     if errors: return 1
-    print("PRODUCTION_STORE_OPEN_OK sites=3 shared_lock=true")
+    print(f"PRODUCTION_STORE_OPEN_OK sites={len(SITES)} shared_lock=true")
     return 0
 
 if __name__ == "__main__": raise SystemExit(main())

@@ -1130,7 +1130,9 @@ async fn restore_replays_strict_e16_import_source_revocation_from_current_anchor
     .unwrap();
     let restored = dir.path().join("e16-restored");
     assert_eq!(restore(&backup, &restored, &delta), 0);
-    let restored_store = Store::open(&restored.join("rsia.sqlite3")).await.unwrap();
+    let restored_store = Store::open_for_restore_scrub(&restored.join("rsia.sqlite3"))
+        .await
+        .unwrap();
     let mut restored_session = restored_store.session().await.unwrap();
     let restored_tombstone: evo_storage::lifecycle::RevokeTombstone = restored_session
         .need(&admin, "tombstone", "restore-import-source")
@@ -1151,7 +1153,7 @@ async fn backup_manifest_and_restore_reject_incomplete_old_or_overwrite_cases() 
         serde_json::from_slice(&std::fs::read(backup.join("backup-manifest.json")).unwrap())
             .unwrap();
     assert!(manifest.complete);
-    assert_eq!(manifest.schema_version, "rsia.backup.v2");
+    assert_eq!(manifest.schema_version, "rsia.backup.v3");
     assert!(manifest.blobs.iter().any(|entry| entry.sha256 == blob));
     let delta = exact_delta(&backup);
     let restored = dir.path().join("restored");
@@ -1167,6 +1169,13 @@ async fn backup_manifest_and_restore_reject_incomplete_old_or_overwrite_cases() 
     );
     assert!(receipt["trusted_anchor"]["verified_at"].is_string());
     assert!(receipt["trusted_anchor"]["watermarks"]["n"]["seq"].is_number());
+    {
+        let s = Store::open_for_restore_scrub(&restored.join("rsia.sqlite3"))
+            .await
+            .unwrap();
+        evo_storage::memory::scrub::restore_scrub(&s).await.unwrap();
+        s.close().await;
+    }
     let opened = Store::open(&restored.join("rsia.sqlite3")).await.unwrap();
     assert_eq!(opened.integrity().await.unwrap(), "ok");
 
@@ -1233,7 +1242,9 @@ async fn backup_manifest_and_restore_reject_incomplete_old_or_overwrite_cases() 
     );
     let replayed = dir.path().join("replayed");
     assert_eq!(restore(&backup, &replayed, &newer_delta), 0);
-    let replayed_store = Store::open(&replayed.join("rsia.sqlite3")).await.unwrap();
+    let replayed_store = Store::open_for_restore_scrub(&replayed.join("rsia.sqlite3"))
+        .await
+        .unwrap();
     let mut replayed_session = replayed_store.session().await.unwrap();
     assert!(
         replayed_session
@@ -1467,6 +1478,7 @@ fn restore_anchor(
     if let Some(anchor) = anchor {
         command.arg("--trusted-revocations-db").arg(anchor);
     }
+    command.arg("--defer-scrub");
     command.status().unwrap().code().unwrap()
 }
 

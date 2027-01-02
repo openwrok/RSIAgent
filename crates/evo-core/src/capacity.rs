@@ -78,10 +78,12 @@ pub enum CapacityItem {
     TraceExport,
     #[serde(rename = "improver_releases")]
     ImproverRelease,
+    #[serde(rename = "formal_registration_versions")]
+    FormalRegistrationVersion,
 }
 
 impl CapacityItem {
-    pub const ALL: [Self; 32] = [
+    pub const ALL: [Self; 33] = [
         Self::Run,
         Self::Event,
         Self::Skill,
@@ -114,6 +116,7 @@ impl CapacityItem {
         Self::DirectionHint,
         Self::TraceExport,
         Self::ImproverRelease,
+        Self::FormalRegistrationVersion,
     ];
 
     pub const fn label(self) -> &'static str {
@@ -150,12 +153,13 @@ impl CapacityItem {
             Self::DirectionHint => "direction_hints",
             Self::TraceExport => "trace_exports",
             Self::ImproverRelease => "improver_releases",
+            Self::FormalRegistrationVersion => "formal_registration_versions",
         }
     }
 
     pub const fn limit(self) -> u64 {
         match self {
-            Self::Run => 1000,
+            Self::Run => 10000,
             Self::Event => 10000,
             Self::Skill => 1000,
             Self::InflightPrepare => 5,
@@ -187,6 +191,7 @@ impl CapacityItem {
             Self::DirectionHint => 100,
             Self::TraceExport => 1000,
             Self::ImproverRelease => 100,
+            Self::FormalRegistrationVersion => 1000,
         }
     }
 
@@ -224,6 +229,7 @@ impl CapacityItem {
             Self::DirectionHint => CapacityScope::Instance,
             Self::TraceExport => CapacityScope::Instance,
             Self::ImproverRelease => CapacityScope::Instance,
+            Self::FormalRegistrationVersion => CapacityScope::Instance,
         }
     }
 
@@ -298,15 +304,20 @@ pub const MAX_MEMORY_ACCEPTANCES: u64 = 50_000;
 pub const MAX_MEMORY_POLICY_ENABLEMENTS: u64 = 1_000;
 pub const MAX_DEV_CHANNEL_ENABLEMENTS: u64 = 1_000;
 pub const MAX_FINDING_ACKS: u64 = 10_000;
+/// Registered capacity bound name for `rsia.finding_ack.v1` (`plan2:H3-04`, `plan2:D-81`).
+pub const FINDING_ACKS_LIMIT_NAME: &str = "finding_acks";
 /// Each development compiler profile, empty root and profile selection record.
 pub const MAX_DEV_PROFILE_RECORDS_PER_NAMESPACE: u64 = 1;
 pub const MAX_DEV_PARENT_SELECTIONS: u64 = 1_200;
 pub const MAX_INSTANCE_KIND_RECORDS: u64 = 1;
 pub const MAX_DELIVERY_SURFACE_RECORDS: u64 = 10_000;
 pub const MAX_DELIVERY_SURFACE_SELECTIONS_PER_POINTER: u64 = 1;
+pub const DELIVERY_SURFACE_RECORDS_CAPACITY_NAME: &str = "delivery_surface_records";
+pub const DELIVERY_SURFACE_SELECTIONS_CAPACITY_NAME: &str = "delivery_surface_selections";
 pub const MAX_FORMAL_REGISTRATION_VERSIONS: u64 = 1_000;
 pub const MAX_META_HOLDOUTS: u64 = 10;
 pub const MAX_HOST_CERTIFICATIONS: u64 = 100;
+pub const HOST_CERTIFICATIONS_CAPACITY_NAME: &str = "host_certifications";
 pub const MAX_ROUTING_POLICIES: u64 = 1_000;
 pub const MAX_ROUTING_BINDINGS: u64 = 10_000;
 pub const MAX_ACTIVE_MODEL_SERVICES: u64 = 1_000;

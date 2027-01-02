@@ -7,7 +7,7 @@ use evo_core::{Context, Error, Result, Role, fingerprint, identifier};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::{ConnectOptions, Connection, Row, sqlite::SqliteConnectOptions};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc,
@@ -19,7 +19,49 @@ use tokio::sync::OwnedRwLockWriteGuard;
 
 pub const REVOKE_TOMBSTONE_SCHEMA: &str = "rsia.revoke_tombstone.v1";
 pub const MAX_CLEANUP_EDGE_PAGE: usize = 1_000;
-pub const BACKUP_SCHEMA: &str = "rsia.backup.v2";
+pub const BACKUP_SCHEMA: &str = "rsia.backup.v3";
+pub const BACKUP_SCHEMA_V2: &str = "rsia.backup.v2";
+pub const CURRENT_BACKUP_MIGRATIONS: [i64; 9] = [1, 2, 4, 5, 6, 7, 8, 9, 10];
+pub const V2_BACKUP_MIGRATIONS: [i64; 7] = [1, 2, 4, 5, 6, 7, 8];
+pub const V2_MIN_BACKUP_MIGRATION: i64 = 5;
+pub const V2_MAX_BACKUP_MIGRATION: i64 = 8;
+
+/// Selects the manifest `schema_version` from a database's migration ledger
+/// (`plan2:A1-03`, `plan2:AM-59`): highest version `<= 0008` writes
+/// `rsia.backup.v2`; otherwise `rsia.backup.v3`. Shared by `Store::backup`
+/// and `rsia upgrade-snapshot`.
+pub fn backup_schema_for_migrations(migrations: &[BackupMigrationEntry]) -> &'static str {
+    let max_version = migrations
+        .iter()
+        .map(|entry| entry.version)
+        .max()
+        .unwrap_or(0);
+    if max_version <= V2_MAX_BACKUP_MIGRATION {
+        BACKUP_SCHEMA_V2
+    } else {
+        BACKUP_SCHEMA
+    }
+}
+
+/// Whether `(schema_version, versions)` is an accepted backup manifest pair
+/// (`plan2:A1-03`), matching `scripts/restore_backup.py::valid_backup_schema_for_versions`:
+/// - `versions` must be a non-empty contiguous prefix of [`CURRENT_BACKUP_MIGRATIONS`];
+/// - `rsia.backup.v2` accepts `0001..N` with `5 <= N <= 8`;
+/// - `rsia.backup.v3` accepts any contiguous prefix of the current set containing `0009`.
+pub fn valid_backup_schema_for_versions(schema_version: &str, versions: &[i64]) -> bool {
+    if versions.is_empty()
+        || versions.len() > CURRENT_BACKUP_MIGRATIONS.len()
+        || versions != &CURRENT_BACKUP_MIGRATIONS[..versions.len()]
+    {
+        return false;
+    }
+    let last = *versions.last().expect("non-empty versions");
+    match schema_version {
+        BACKUP_SCHEMA_V2 => (V2_MIN_BACKUP_MIGRATION..=V2_MAX_BACKUP_MIGRATION).contains(&last),
+        BACKUP_SCHEMA => last >= 9,
+        _ => false,
+    }
+}
 
 /// A single validated component beneath this Store's fixed backup root.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -70,7 +112,7 @@ pub enum BackupDurability {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct BackupPhysicalIdentity {
+pub(crate) struct BackupPhysicalIdentity {
     device: u64,
     inode: u64,
     uid: u32,
@@ -216,8 +258,9 @@ impl BackupPreparation {
         lease_token: Option<String>,
     ) -> Result<PreparingBackup> {
         let guard = self.store.blob_lock.clone().write_owned().await;
-        // A successful pool borrow precedes even the first filesystem operation.
-        let connection = self.store.pool.acquire().await.map_err(internal)?;
+        // A successful pool borrow and pending-scrub check precede even the first filesystem operation.
+        let mut connection = self.store.pool.acquire().await.map_err(internal)?;
+        crate::check_restore_scrub_marker_conn(&mut connection, false).await?;
         if !cfg!(any(target_os = "linux", target_os = "macos")) {
             return Err(Error::Invalid("backup unsupported platform".into()));
         }
@@ -453,6 +496,7 @@ impl PreparingBackup {
 
     async fn snapshot(&mut self, deadline: Instant, stopped: Arc<AtomicBool>) -> Result<()> {
         let mut connection = self.store.pool.acquire().await.map_err(internal)?;
+        crate::check_restore_scrub_marker_conn(&mut connection, false).await?;
         if backup_identity(&self.root, true)? != self.progress.source
             || backup_identity(&self.parent, true)? != self.progress.parent
             || backup_identity(&self.temp, true)? != self.progress.temporary
@@ -502,7 +546,7 @@ impl PreparingBackup {
         let mut blobs = copy_backup_blobs(&self.store, &self.temp).await?;
         blobs.sort_by(|left, right| left.path.cmp(&right.path));
         let manifest = BackupManifest {
-            schema_version: BACKUP_SCHEMA.into(),
+            schema_version: backup_schema_for_migrations(&migrations).into(),
             complete: true,
             database,
             blobs,
@@ -631,7 +675,7 @@ fn backup_source_root(store: &Store) -> Result<PathBuf> {
     Ok(root)
 }
 
-fn backup_identity(path: &Path, directory: bool) -> Result<BackupPhysicalIdentity> {
+pub(crate) fn backup_identity(path: &Path, directory: bool) -> Result<BackupPhysicalIdentity> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -658,7 +702,7 @@ fn backup_identity(path: &Path, directory: bool) -> Result<BackupPhysicalIdentit
     }
 }
 
-fn check_backup_ancestors(path: &Path) -> Result<()> {
+pub(crate) fn check_backup_ancestors(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -682,7 +726,7 @@ fn check_backup_ancestors(path: &Path) -> Result<()> {
     }
 }
 
-fn create_backup_dir(path: &Path) -> Result<()> {
+pub(crate) fn create_backup_dir(path: &Path) -> Result<()> {
     let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
     {
@@ -692,7 +736,7 @@ fn create_backup_dir(path: &Path) -> Result<()> {
     builder.create(path).map_err(internal)
 }
 
-async fn write_backup_member(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) async fn write_backup_member(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut options = tokio::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -704,8 +748,24 @@ async fn write_backup_member(path: &Path, bytes: &[u8]) -> Result<()> {
     file.sync_all().await.map_err(internal)
 }
 
-async fn verify_backup_members(root: &Path, manifest: &BackupManifest) -> Result<()> {
-    if manifest.schema_version != BACKUP_SCHEMA
+/// Whether a backup manifest carries a supported schema version paired with
+/// an allowed migration ledger (`plan2:A1-03`):
+/// - every entry must have `success == true`;
+/// - `(schema_version, versions)` must satisfy [`valid_backup_schema_for_versions`].
+pub fn valid_backup_manifest_schema(manifest: &BackupManifest) -> bool {
+    if !manifest.migrations.iter().all(|entry| entry.success) {
+        return false;
+    }
+    let versions: Vec<i64> = manifest
+        .migrations
+        .iter()
+        .map(|entry| entry.version)
+        .collect();
+    valid_backup_schema_for_versions(&manifest.schema_version, &versions)
+}
+
+pub(crate) async fn verify_backup_members(root: &Path, manifest: &BackupManifest) -> Result<()> {
+    if !valid_backup_manifest_schema(manifest)
         || !manifest.complete
         || manifest.database.path != "rsia.sqlite3"
     {
@@ -1088,14 +1148,13 @@ impl LifecycleStore {
         session
             .put(ctx, "tombstone", &source.id, ctx.actor(), &tombstone)
             .await?;
-        let job_hash = fingerprint(&(
+        let job_id = revoke_cleanup_job_id(
             ctx.namespace(),
             &source.kind,
             &source.id,
             watermark_seq,
             &watermark_digest,
-        ))?;
-        let job_id = format!("revoke-{}", &job_hash[..32]);
+        )?;
         sqlx::query(
             "INSERT INTO revoke_cleanup_jobs(
                namespace,job_id,source_kind,source_id,watermark_seq,watermark_digest,
@@ -1841,7 +1900,7 @@ fn registered_execution_source_ids(request: &serde_json::Value) -> Option<Vec<St
         .collect()
 }
 
-fn publish_backup_directory(source: &Path, destination: &Path) -> Result<()> {
+pub(crate) fn publish_backup_directory(source: &Path, destination: &Path) -> Result<()> {
     #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
     {
         use rustix::fs::{CWD, RenameFlags, renameat_with};
@@ -2057,7 +2116,7 @@ async fn copy_backup_blobs(store: &Store, temp: &Path) -> Result<Vec<BackupFileE
     Ok(entries)
 }
 
-async fn file_entry(path: &Path, relative: &str) -> Result<BackupFileEntry> {
+pub(crate) async fn file_entry(path: &Path, relative: &str) -> Result<BackupFileEntry> {
     let bytes = tokio::fs::read(path).await.map_err(internal)?;
     Ok(BackupFileEntry {
         path: relative.into(),
@@ -2066,7 +2125,7 @@ async fn file_entry(path: &Path, relative: &str) -> Result<BackupFileEntry> {
     })
 }
 
-async fn sync_file(path: &Path) -> Result<()> {
+pub(crate) async fn sync_file(path: &Path) -> Result<()> {
     let file = tokio::fs::OpenOptions::new()
         .read(true)
         .open(path)
@@ -2075,14 +2134,14 @@ async fn sync_file(path: &Path) -> Result<()> {
     file.sync_all().await.map_err(internal)
 }
 
-async fn sync_directory(path: PathBuf) -> Result<()> {
+pub(crate) async fn sync_directory(path: PathBuf) -> Result<()> {
     tokio::task::spawn_blocking(move || std::fs::File::open(path)?.sync_all())
         .await
         .map_err(internal)?
         .map_err(internal)
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
@@ -4281,6 +4340,7 @@ async fn cleanup_node_content(
             | "execution_receipt_v2"
             | "independent_grader_receipt_v2"
             | "formal_evaluation_v2"
+            // Covers "rsia.model_projection_control.v1" and "rsia.development_step_control.v1" stored inside typed envelopes.
             | "development_control_v1"
             | "development_execution_receipt_v1"
             | "development_grader_receipt_v1"
@@ -4289,6 +4349,9 @@ async fn cleanup_node_content(
         ("release", "rsia.persistent_release.v1", _)
         | ("pointer", "rsia.profile_pointer.v1", _)
         | ("tombstone", "rsia.revoke_tombstone.v1", _) => true,
+        // Delivery surface records and current-pointer selections record serve
+        // configuration identity, not source-derived content; keep across revocations.
+        ("artifact", "rsia.delivery_surface.v1" | "rsia.delivery_surface_selection.v1", _) => true,
         // Monitoring facts that are scope management, accounting or results: the
         // consolidation scope index, the terminal run record (outcome and the
         // budget call ids it reconciles) and an environment-drift invalidation
@@ -4297,7 +4360,8 @@ async fn cleanup_node_content(
             "artifact",
             "rsia.monitoring.consolidation_scope.v1"
             | "rsia.monitoring.consolidation_run.v1"
-            | "rsia.monitoring.environment_drift.v1",
+            | "rsia.monitoring.environment_drift.v1"
+            | "rsia.finding_ack.v1",
             _,
         ) => true,
         // E12 curriculum facts that are control registration, scheduling or quota:
@@ -4369,9 +4433,22 @@ async fn cleanup_node_content(
         }
         (
             "artifact",
-            "rsia.registered_formal_host.v3" | "rsia.formal_principal_set_observation.v2",
+            "rsia.registered_formal_host.v3"
+            | "rsia.formal_principal_set_observation.v2"
+            | "rsia.formal_registration_version.v1",
             _,
         ) => true,
+        // Host certification records (`rsia.host_certification.v1`, plan2:AM-41)
+        // carry `schema` rather than `schema_version` and hold only fixed
+        // attestation digests/metadata (no source-derived text), so revocation
+        // preserves them instead of isolating cleanup as unknown scope.
+        ("artifact", "", _)
+            if value.get("schema").and_then(|v| v.as_str())
+                == Some("rsia.host_certification.v1")
+                && value.get("schema_version").is_none() =>
+        {
+            true
+        }
         _ => false,
     };
     let redact = match schema {
@@ -4381,8 +4458,16 @@ async fn cleanup_node_content(
                 value["original_schema"].as_str(),
                 Some("rsia.release_candidate.v1" | "rsia.release_candidate.v2")
             ) {
+                crate::projection::mark_candidate_projection_revoked(tx, ctx.namespace(), &node.id)
+                    .await?;
                 let digest = value["metadata"]["bundle_digest"].as_str();
                 Box::pin(redact_candidate_bundle(tx, ctx, job_id, digest, now)).await?;
+            } else if value["original_schema"].as_str() == Some("rsia.typed_artifact_envelope.v1")
+                && value["metadata"]["record_kind"].as_str() == Some("formal_evaluation_v2")
+                && let Some(report_id) = value["metadata"]["report_id"].as_str()
+            {
+                crate::projection::mark_report_projection_revoked(tx, ctx.namespace(), report_id)
+                    .await?;
             }
             return Ok(());
         }
@@ -4410,6 +4495,12 @@ async fn cleanup_node_content(
             json!({"kind":node.kind}),
         )
         .await?;
+        if schema == "rsia.typed_artifact_envelope.v1"
+            && let Some(report_id) = crate::projection::report_id_from_envelope(record_kind, &value)
+        {
+            crate::projection::mark_report_projection_revoked(tx, ctx.namespace(), &report_id)
+                .await?;
+        }
         return Ok(());
     }
     let redacted = redacted_object_body(&node.kind, &node.id, &value, &body);
@@ -4441,6 +4532,7 @@ async fn cleanup_node_content(
         schema,
         "rsia.release_candidate.v1" | "rsia.release_candidate.v2"
     ) {
+        crate::projection::mark_candidate_projection_revoked(tx, ctx.namespace(), &node.id).await?;
         let digest = value["bundle_digest"].as_str();
         Box::pin(redact_candidate_bundle(tx, ctx, job_id, digest, now)).await?;
     }
@@ -4501,7 +4593,8 @@ pub(crate) async fn clears_run_content(
             value["schema_version"] == "rsia.redacted.v1"
                 || redacts_content(node, &value)
                 // Archiving cleared the body; the patches of its rounds remain.
-                || (node.kind == "artifact" && service_run_archive_body(&value).is_some())
+                || (node.kind == "artifact"
+                    && service_run_archive_body(&value).is_some_and(|run| run.id == node.id))
         }))
 }
 
@@ -5285,11 +5378,76 @@ fn is_protected_schema(schema: &str) -> bool {
         || PROTECTED_ARCHIVE_SCHEMA_VERSIONS.contains(&schema)
 }
 
+/// Deterministic cleanup job identifier shared by `begin_revoke_in_session`,
+/// `scripts/restore_backup.py::replay_delta`, and `startup_gate::compare_facts`.
+pub fn revoke_cleanup_job_id(
+    namespace: &str,
+    source_kind: &str,
+    source_id: &str,
+    watermark_seq: u64,
+    watermark_digest: &str,
+) -> Result<String> {
+    let job_hash = fingerprint(&(
+        namespace,
+        source_kind,
+        source_id,
+        watermark_seq,
+        watermark_digest,
+    ))?;
+    Ok(format!("revoke-{}", &job_hash[..32]))
+}
+
 /// The exact table selector `restore_backup.py::protected_facts` uses. SQLite
 /// `LIKE` treats `_` as a single-character wildcard; the same quirk is kept so
 /// both implementations select the same tables.
 pub const ROOT_BUDGET_TABLE_QUERY: &str =
     "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'root_budget%'";
+
+/// Immutable identity and digest columns of the 0009 read-only projection
+/// tables (`view_candidate_index`, `view_report_index`) compared before scrub;
+/// mutable `state` is verified post-scrub (`plan2:AM-47`, `plan2:A1-03`).
+pub const PROJECTION_IMMUTABLE_TABLES: [(&str, &[&str]); 2] = [
+    (
+        "view_candidate_index",
+        &[
+            "namespace",
+            "seq",
+            "candidate_id",
+            "parent_digest",
+            "bundle_digest",
+            "edit_manifest_digest",
+            "report_id",
+            "report_digest",
+            "profile_id",
+            "proposer_actor",
+            "created_at_ms",
+        ],
+    ),
+    (
+        "view_report_index",
+        &[
+            "namespace",
+            "seq",
+            "report_id",
+            "report_digest",
+            "record_kind",
+            "report_kind",
+            "verdict",
+            "grader_isolation",
+            "applicable_config_json",
+            "model_unverified",
+            "created_at_ms",
+        ],
+    ),
+];
+
+/// The three 0010 routing and service registration tables included in
+/// [`ControlPlaneFacts`] (`plan2:A1-03`).
+pub const ROUTING_TABLES: [&str; 3] = [
+    "model_routing_policies",
+    "model_routing_bindings",
+    "model_service_registrations",
+];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WatermarkFact {
@@ -5298,8 +5456,11 @@ pub struct WatermarkFact {
 }
 
 /// One database's recovery-relevant facts, read through a read-only connection.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Eq)]
 pub struct ControlPlaneFacts {
+    /// Every namespace present in `revoke_watermark`, `objects`, or `audit`
+    /// (`restore_backup.py::database_namespaces`; plan2:D-119).
+    pub namespaces: BTreeSet<String>,
     /// `revoke_watermark` rows by namespace.
     pub watermarks: BTreeMap<String, WatermarkFact>,
     /// `kind = 'tombstone'` objects by `(namespace, id)` with the parsed body.
@@ -5307,15 +5468,39 @@ pub struct ControlPlaneFacts {
     /// replays tombstones under `owner = 'restore'`.
     pub tombstones: BTreeMap<(String, String), serde_json::Value>,
     /// Consumed-accounting objects by `(namespace, kind, id)` with the parsed
-    /// body, selected like `restore_backup.py::protected_facts`: only namespaces
-    /// that have a revoke watermark, and only [`PROTECTED_OBJECT_KINDS`] or a
-    /// body whose `schema_version` is in [`PROTECTED_SCHEMA_VERSIONS`] or
+    /// body, selected across all namespaces in the database
+    /// (`restore_backup.py::protected_facts` over the namespace union;
+    /// plan2:D-119): [`PROTECTED_OBJECT_KINDS`] or a body whose
+    /// `schema_version` is in [`PROTECTED_SCHEMA_VERSIONS`] or
     /// [`PROTECTED_ACTION_SCHEMA_VERSIONS`].
     pub protected_objects: BTreeMap<(String, String, String), serde_json::Value>,
     /// Every `root_budget%` table: sorted canonical rows. Each row is the
     /// comma-joined SQLite `quote()` of its columns, so value types are part of
     /// the fact (integer 1 and text '1' differ).
     pub root_budget_tables: BTreeMap<String, Vec<String>>,
+    /// Immutable columns of the 0009 projection tables (`view_candidate_index`,
+    /// `view_report_index`), sorted canonical rows (`quote()`-joined).
+    pub projection_tables: BTreeMap<String, Vec<String>>,
+    /// All columns of the three 0010 routing/service tables, sorted canonical
+    /// rows (`quote()`-joined).
+    pub routing_tables: BTreeMap<String, Vec<String>>,
+    /// `(namespace, source_id)` of tombstones stored under `owner = 'restore'`.
+    /// Read in the same transaction as the facts above so the startup gate can
+    /// bind exempted `source.revoke` jobs without TOCTOU; deliberately excluded
+    /// from [`PartialEq`] because tombstone owner differs on replayed rows.
+    pub restore_owned_tombstones: BTreeSet<(String, String)>,
+}
+
+impl PartialEq for ControlPlaneFacts {
+    fn eq(&self, other: &Self) -> bool {
+        self.namespaces == other.namespaces
+            && self.watermarks == other.watermarks
+            && self.tombstones == other.tombstones
+            && self.protected_objects == other.protected_objects
+            && self.root_budget_tables == other.root_budget_tables
+            && self.projection_tables == other.projection_tables
+            && self.routing_tables == other.routing_tables
+    }
 }
 
 /// Read the recovery facts of `path` without `Store::open`.
@@ -5364,7 +5549,7 @@ async fn read_facts_at(path: &Path, role: LedgerRole) -> Result<ControlPlaneFact
 
 /// A database file whose header says WAL mode (file format write/read version
 /// bytes 18 and 19 are both 2) while neither `<path>-wal` nor `<path>-shm` exists.
-fn is_unopened_wal_database(path: &Path) -> bool {
+pub(crate) fn is_unopened_wal_database(path: &Path) -> bool {
     use std::io::Read;
     let mut header = [0u8; 20];
     let header_says_wal = std::fs::File::open(path)
@@ -5445,10 +5630,22 @@ async fn read_facts_from(
         );
     }
 
+    let namespace_rows: Vec<String> = sqlx::query_scalar(
+        "SELECT namespace FROM revoke_watermark
+         UNION SELECT namespace FROM objects
+         UNION SELECT namespace FROM audit
+         ORDER BY namespace",
+    )
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(unreadable("database namespaces unreadable"))?;
+    let namespaces: BTreeSet<String> = namespace_rows.into_iter().collect();
+
     let mut tombstones = BTreeMap::new();
+    let mut restore_owned_tombstones = BTreeSet::new();
     let mut protected_objects = BTreeMap::new();
     let rows = sqlx::query(
-        "SELECT namespace,kind,id,body,
+        "SELECT namespace,kind,id,owner,body,
          CASE WHEN objects.kind='artifact' AND json_valid(objects.body)
          THEN EXISTS (
              SELECT 1 FROM json_each(objects.body) AS member
@@ -5466,10 +5663,7 @@ async fn read_facts_from(
             .map_err(unreadable("object namespace"))?;
         let kind: String = row.try_get("kind").map_err(unreadable("object kind"))?;
         let id: String = row.try_get("id").map_err(unreadable("object id"))?;
-        let in_scope = watermarks.contains_key(&namespace);
-        if !in_scope && kind != "tombstone" {
-            continue;
-        }
+        let owner: String = row.try_get("owner").map_err(unreadable("object owner"))?;
         let body: String = row.try_get("body").map_err(unreadable("object body"))?;
         let current_host_surface: i64 = row
             .try_get("current_host_surface")
@@ -5510,12 +5704,14 @@ async fn read_facts_from(
             }
         }
         if kind == "tombstone" {
+            if owner == "restore" {
+                restore_owned_tombstones.insert((namespace.clone(), id.clone()));
+            }
             tombstones.insert((namespace.clone(), id.clone()), value.clone());
         }
-        if in_scope
-            && (PROTECTED_OBJECT_KINDS.contains(&kind.as_str())
-                || schema.as_deref().is_some_and(is_protected_schema)
-                || (kind == "artifact" && crate::is_trace_export_record(&id, &value)?))
+        if PROTECTED_OBJECT_KINDS.contains(&kind.as_str())
+            || schema.as_deref().is_some_and(is_protected_schema)
+            || (kind == "artifact" && crate::is_trace_export_record(&id, &value)?)
         {
             protected_objects.insert((namespace, kind, id), value);
         }
@@ -5556,14 +5752,85 @@ async fn read_facts_from(
         rows.sort();
         root_budget_tables.insert(table, rows);
     }
+
+    let mut projection_tables = BTreeMap::new();
+    for (table, columns) in PROJECTION_IMMUTABLE_TABLES {
+        let existing: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM pragma_table_info(?) ORDER BY cid")
+                .bind(table)
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(unreadable("projection table columns unreadable"))?;
+        if existing.is_empty()
+            || columns
+                .iter()
+                .any(|column| !existing.iter().any(|name| name == column))
+        {
+            return Err(Error::Invalid(format!(
+                "projection table {table} is missing expected immutable columns"
+            )));
+        }
+        let quoted = columns
+            .iter()
+            .map(|column| format!("quote({})", quote_identifier(column)))
+            .collect::<Vec<_>>()
+            .join("||','||");
+        // Audited: table and column names come from compiled constants and are
+        // quoted as SQL identifiers.
+        let mut rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT {quoted} FROM {}",
+            quote_identifier(table)
+        )))
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(unreadable("projection table rows unreadable"))?;
+        rows.sort();
+        projection_tables.insert(table.to_owned(), rows);
+    }
+
+    let mut routing_tables = BTreeMap::new();
+    for table in ROUTING_TABLES {
+        let columns: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM pragma_table_info(?) ORDER BY cid")
+                .bind(table)
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(unreadable("model routing table columns unreadable"))?;
+        if columns.is_empty() {
+            return Err(Error::Invalid(format!(
+                "model routing table {table} has no columns"
+            )));
+        }
+        let quoted = columns
+            .iter()
+            .map(|column| format!("quote({})", quote_identifier(column)))
+            .collect::<Vec<_>>()
+            .join("||','||");
+        // Audited: table name comes from a compiled constant and column names
+        // come from pragma_table_info, each quoted as an SQL identifier.
+        let mut rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT {quoted} FROM {}",
+            quote_identifier(table)
+        )))
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(unreadable("model routing table rows unreadable"))?;
+        rows.sort();
+        routing_tables.insert(table.to_owned(), rows);
+    }
+
     tx.rollback()
         .await
         .map_err(unreadable("cannot end read transaction"))?;
     Ok(ControlPlaneFacts {
+        namespaces,
         watermarks,
         tombstones,
         protected_objects,
         root_budget_tables,
+        projection_tables,
+        routing_tables,
+        restore_owned_tombstones,
     })
 }
 
@@ -6731,7 +6998,13 @@ async fn redact_formal_judgment_derived(
         now,
         json!({"known_inner_schema":"rsia.formal_judgment.v1","historical_facts_preserved":true}),
     )
-    .await
+    .await?;
+    if let Some(report_id) =
+        crate::projection::report_id_from_envelope("formal_evaluation_v2", value)
+    {
+        crate::projection::mark_report_projection_revoked(tx, ctx.namespace(), &report_id).await?;
+    }
+    Ok(())
 }
 
 // AG163 R6: mirror only the existing Serde shapes of the two optional Common

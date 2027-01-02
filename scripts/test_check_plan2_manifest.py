@@ -516,5 +516,181 @@ class IndependentLevelTest(Base):
         self.assertNotIn("PLAN2_MANIFEST_OK", text)
 
 
+class PublicCommentClausePrefixTest(unittest.TestCase):
+    """Public code comments cite decision clauses with the `plan2:` prefix (plan2:A0A-09)."""
+
+    BARE_DECISION_RE = __import__("re").compile(r"(?<!plan2:)(?<![A-Za-z0-9_])" r"D-[0-9]+\b")
+    PUBLIC_ROOTS = ("crates/", "apps/", "scripts/", "frontend/")
+    SCANNED_SUFFIXES = (".rs", ".py", ".js", ".mjs", ".css")
+
+    @classmethod
+    def _python_comment_spans(cls, text: str) -> list[tuple[int, str]]:
+        import ast
+        import tokenize
+
+        spans: list[tuple[int, str]] = []
+        for token in tokenize.generate_tokens(io.StringIO(text).readline):
+            if token.type == tokenize.COMMENT:
+                spans.append((token.start[0], token.string))
+        tree = ast.parse(text)
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+                doc = ast.get_docstring(node, clean=False)
+                if doc is not None and node.body:
+                    spans.append((node.body[0].lineno, doc))
+        spans.sort(key=lambda item: item[0])
+        return spans
+
+    @classmethod
+    def _c_style_comment_spans(cls, text: str, *, rust: bool, css: bool) -> list[tuple[int, str]]:
+        spans: list[tuple[int, str]] = []
+        i = 0
+        n = len(text)
+        line = 1
+        while i < n:
+            ch = text[i]
+            if ch == "\n":
+                line += 1
+                i += 1
+                continue
+            if not css and ch == "/" and i + 1 < n and text[i + 1] == "/":
+                end = text.find("\n", i)
+                if end == -1:
+                    end = n
+                spans.append((line, text[i:end]))
+                i = end
+                continue
+            if ch == "/" and i + 1 < n and text[i + 1] == "*":
+                start_line = line
+                start = i
+                i += 2
+                depth = 1
+                while i < n and depth > 0:
+                    if rust and text[i] == "/" and i + 1 < n and text[i + 1] == "*":
+                        depth += 1
+                        i += 2
+                    elif text[i] == "*" and i + 1 < n and text[i + 1] == "/":
+                        depth -= 1
+                        i += 2
+                    else:
+                        if text[i] == "\n":
+                            line += 1
+                        i += 1
+                spans.append((start_line, text[start:i]))
+                continue
+            if rust and ch in ("r", "b"):
+                # Rust raw string r#"..."# or br#"..."#
+                j = i + 1
+                if ch == "b" and j < n and text[j] == "r":
+                    j += 1
+                if ch == "r" or j > i + 1:
+                    hashes = 0
+                    while j < n and text[j] == "#":
+                        hashes += 1
+                        j += 1
+                    if j < n and text[j] == '"':
+                        i = j + 1
+                        closing = '"' + ("#" * hashes)
+                        end = text.find(closing, i)
+                        if end == -1:
+                            line += text[i:].count("\n")
+                            break
+                        line += text[i:end].count("\n")
+                        i = end + len(closing)
+                        continue
+            if ch == '"' or (not rust and ch in ("'", "`")):
+                quote = ch
+                i += 1
+                while i < n:
+                    if text[i] == "\\" and i + 1 < n:
+                        if text[i + 1] == "\n":
+                            line += 1
+                        i += 2
+                    elif text[i] == quote:
+                        i += 1
+                        break
+                    else:
+                        if text[i] == "\n":
+                            line += 1
+                        i += 1
+                continue
+            if rust and ch == "'":
+                # Skip Rust char literals like '"' or '\'' without misreading lifetimes like 'a.
+                if i + 2 < n and text[i + 1] != "\\" and text[i + 2] == "'":
+                    i += 3
+                    continue
+                if i + 3 < n and text[i + 1] == "\\" and text[i + 3] == "'":
+                    i += 4
+                    continue
+            i += 1
+        return spans
+
+    @classmethod
+    def find_bare_decision_comments(cls, rel_path: str, text: str) -> list[str]:
+        if rel_path.endswith(".py"):
+            spans = cls._python_comment_spans(text)
+        elif rel_path.endswith(".rs"):
+            spans = cls._c_style_comment_spans(text, rust=True, css=False)
+        elif rel_path.endswith(".css"):
+            spans = cls._c_style_comment_spans(text, rust=False, css=True)
+        else:
+            spans = cls._c_style_comment_spans(text, rust=False, css=False)
+        hits: list[str] = []
+        for lineno, content in spans:
+            for offset, part in enumerate(content.splitlines()):
+                for match in cls.BARE_DECISION_RE.finditer(part):
+                    hits.append(f"{rel_path}:{lineno + offset}: {match.group(0)}")
+        return hits
+
+    def test_bare_decision_id_scanner_rejects_comments_and_ignores_literals(self):
+        bare = "D" + "-62"
+        other = "D" + "-101"
+        py_src = (
+            f'"""Module doc ({bare})."""\n'
+            f'MSG = "{bare} volume lost"\n'
+            f"# prefixed plan2:{bare} is fine\n"
+            f"# bare {other} is refused\n"
+        )
+        self.assertEqual(
+            self.find_bare_decision_comments("scripts/example.py", py_src),
+            [f"scripts/example.py:1: {bare}", f"scripts/example.py:4: {other}"],
+        )
+        rs_src = (
+            f"/// plan2:{bare}: prefixed ok\n"
+            f"/// {bare}: bare refused\n"
+            f'const LIT: &str = "{bare}";\n'
+            f'const RAW: &str = r#"{bare} // {other}"#;\n'
+            f"fn lifetime<'a>(_x: &'a str) {{ /* nested /* {other} */ */ let _q = '\"'; }}\n"
+        )
+        self.assertEqual(
+            self.find_bare_decision_comments("crates/example.rs", rs_src),
+            [f"crates/example.rs:2: {bare}", f"crates/example.rs:5: {other}"],
+        )
+
+    def test_tracked_public_comments_use_plan2_prefix_for_decision_ids(self):
+        import subprocess
+
+        repo_root = Path(__file__).resolve().parents[1]
+        listing = subprocess.run(
+            ["git", "-C", str(repo_root), "ls-files", "-z"],
+            check=True,
+            capture_output=True,
+        ).stdout.decode("utf-8")
+        hits: list[str] = []
+        for rel_path in listing.split("\0"):
+            if (
+                not rel_path
+                or not rel_path.startswith(self.PUBLIC_ROOTS)
+                or not rel_path.endswith(self.SCANNED_SUFFIXES)
+            ):
+                continue
+            path = repo_root / rel_path
+            if path.is_symlink() or not path.is_file():
+                continue
+            text = path.read_text(encoding="utf-8")
+            hits.extend(self.find_bare_decision_comments(rel_path, text))
+        self.assertEqual(hits, [], "bare decision IDs in public comments:\n" + "\n".join(hits))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,6 +1,7 @@
 //! Removal of text this system injected and a host echoed back, so that it is
 //! never extracted as memory again (plan2:AM-32). Pure functions; offsets and
 //! lengths are bytes of the original UTF-8.
+use evo_core::capacity::MAX_ECHO_SPANS_BYTES;
 use evo_core::{Error, Result, hash};
 use evo_storage::memory::signal::nfkc_folded;
 use serde::{Deserialize, Serialize};
@@ -8,7 +9,6 @@ use std::ops::Range;
 
 const NAMES: [&str; 3] = ["rsia_memory_context", "rsia_skill_context", "rsia_notice"];
 const DIGEST_ATTRIBUTE: &str = " watermark=\"rsia-derived:";
-const SPANS_MAX_BYTES: usize = 16_384;
 const FILE_HEADER: &str = "diff --git ";
 
 /// An event's string keys, declared in byte order of their names.
@@ -90,7 +90,7 @@ pub fn echo_spans_json(spans: &[EchoSpan]) -> Result<(String, bool)> {
     for span in spans {
         let element = serde_json::to_string(span).map_err(|_| Error::Internal)?;
         let comma = usize::from(out.len() > 1);
-        if out.len() + comma + element.len() + 1 > SPANS_MAX_BYTES {
+        if out.len() + comma + element.len() + 1 > MAX_ECHO_SPANS_BYTES {
             truncated = true;
             break;
         }
@@ -151,6 +151,12 @@ pub(crate) fn diff_removed(diff: &str) -> Vec<Range<usize>> {
 /// would be injected again with the record.
 pub fn correction_body_has_wrapper(body: &str) -> bool {
     angle_brackets(body).any(|at| after_prefix(&body[at..]).is_some())
+}
+
+/// Whether `text` contains any forbidden wrapper opening or closing tag after
+/// NFKC normalization and case folding (plan2:AM-32, plan2:D-97).
+pub fn contains_wrapper_tag(text: &str) -> bool {
+    first_tag(text).is_some()
 }
 
 /// Where `<` can come from after NFKC. It composes with nothing before it, so the

@@ -3685,6 +3685,39 @@ pub fn exploration_world_storage_id(world_id: &str) -> Result<String> {
     storage_id(WORLD_RECORD_KIND, world_id)
 }
 
+/// Reads the persisted `ExplorationWorldV1` inside the caller's reservation
+/// transaction and returns its canonical sorted run dependencies (plan2:D-123).
+pub(crate) async fn world_run_dependencies_in_session(
+    session: &mut Session,
+    ctx: &Context,
+    world_id: &str,
+) -> Result<Vec<String>> {
+    identifier(world_id)?;
+    let world: ExplorationWorldV1 =
+        match get_record(session, ctx, WORLD_RECORD_KIND, world_id).await {
+            Ok(Some(world)) => world,
+            Ok(None) | Err(Error::Invalid(_)) | Err(Error::Conflict(_)) | Err(Error::Forbidden) => {
+                return Err(Error::Conflict(
+                    "improver world registration is missing or corrupt".into(),
+                ));
+            }
+            Err(error) => return Err(error),
+        };
+    if world.validate().is_err() || world.id != world_id {
+        return Err(Error::Conflict(
+            "improver world registration is missing or corrupt".into(),
+        ));
+    }
+    let mut runs = BTreeSet::new();
+    for dep in &world.dependencies {
+        if dep.kind == "run" {
+            identifier(&dep.id)?;
+            runs.insert(dep.id.clone());
+        }
+    }
+    Ok(runs.into_iter().collect())
+}
+
 impl PersistentCoordinator {
     /// Reads one registered world through its live source closure. The stored
     /// world must validate and carry the id it is stored under, and its source

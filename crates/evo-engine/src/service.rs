@@ -5,7 +5,7 @@
 //! host identity and one namespace at startup; request payloads cannot change
 //! either value.
 
-use crate::evidence::{StoredTraceAuthority, load_stored_source, store_trace_authority};
+use crate::evidence::{StoredTraceAuthority, load_stored_source, store_trace_authority_in_session};
 use crate::release_store::{
     CompletePrepareRunRequest, HostApplicationRecord,
     LoadedRunApplicationSnapshot as RunApplicationSnapshot, PersistentRelease, PrepareRunRequest,
@@ -29,6 +29,74 @@ use tokio::sync::Mutex;
 // therefore live in the existing generic artifact kind and are linked to the
 // separately frozen RunApplicationSnapshot.
 const SERVICE_RUN_KIND: &str = "artifact";
+const CAPTURE_PARENT_FAMILY: &str = "rsia-capture-sessions";
+const CAPTURE_SOURCE_HEADER_SCHEMA: &str = "rsia.capture_source_header.v1";
+const CAPTURE_HEADER_TOOLS: [&str; 8] = [
+    "claude-code",
+    "codex",
+    "gemini-cli",
+    "opencode",
+    "antigravity",
+    "cursor",
+    "pi",
+    "generic",
+];
+
+/// Persisted host scoping metadata read from a stored service [`Run`] object
+/// body (plan2:AM-24, plan2:AM-42, plan2:MT-14, plan2:RV-87).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunHostScope {
+    pub host_class: Option<String>,
+    pub ingress: Option<evo_core::ServiceRunIngress>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CaptureSourceHeaderV1 {
+    batch: u64,
+    project_scope: String,
+    run_id: String,
+    schema: String,
+    session_id: String,
+    tool: String,
+}
+
+fn parse_capture_source_header(authority: &StoredTraceAuthority) -> Result<CaptureSourceHeaderV1> {
+    let bad = || Error::Invalid("record.body: invalid capture source header".into());
+    let header_bytes = authority
+        .record
+        .body
+        .get(..authority.excerpt_start)
+        .ok_or_else(bad)?;
+    let line_bytes = header_bytes.strip_suffix(b"\n").ok_or_else(bad)?;
+    if line_bytes.is_empty() || line_bytes.contains(&b'\n') {
+        return Err(bad());
+    }
+    let line = std::str::from_utf8(line_bytes).map_err(|_| bad())?;
+    let value = evo_storage::lifecycle::parse_strict_json(line).map_err(|_| bad())?;
+    let header: CaptureSourceHeaderV1 = serde_json::from_value(value).map_err(|_| bad())?;
+    if header.schema != CAPTURE_SOURCE_HEADER_SCHEMA
+        || header.batch < 1
+        || header.project_scope.is_empty()
+        || header.project_scope.len() > 128
+        || header.project_scope.starts_with("sess:")
+        || header.project_scope == "@session"
+        || header
+            .project_scope
+            .bytes()
+            .any(|b| b == 0 || b == b'\n' || b == b'\r')
+        || identifier(&header.run_id).is_err()
+        || header.session_id.len() != 32
+        || !header
+            .session_id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        || !CAPTURE_HEADER_TOOLS.contains(&header.tool.as_str())
+    {
+        return Err(bad());
+    }
+    Ok(header)
+}
 
 #[derive(Clone)]
 pub struct HostService {
@@ -40,6 +108,19 @@ pub struct HostService {
 /// Store-owned RAII slot shared by all services of this deployment instance.
 pub use evo_storage::capacity::InflightPrepareGuard;
 
+/// Optional phase-2 metadata recorded on a prepared [`Run`] (plan2:ER-12,
+/// plan2:D-59, plan2:MT-20, plan2:MT-21). All fields default to `None` so
+/// single-identity v1 prepares emit the exact 9-key baseline `Run` object.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ServiceRunMeta {
+    pub host_class: Option<String>,
+    pub ingress: Option<evo_core::ServiceRunIngress>,
+    pub host_registration: Option<evo_core::HostRegistration>,
+    pub session_id: Option<String>,
+    pub host_model: Option<String>,
+    pub eval_arm_sha256: Option<String>,
+}
+
 impl HostService {
     pub fn new(store: Store, trusted_host: Context) -> Result<Self> {
         trusted_host.require(&[Role::Host])?;
@@ -48,6 +129,31 @@ impl HostService {
             trusted_host,
             application_lock: Arc::new(Mutex::new(())),
         })
+    }
+
+    /// Walks every active profile pointer's formal registration version chain
+    /// once at startup with zero writes and records failing `profile_id`s on
+    /// the process-local `Store` so their active releases are refused across
+    /// every runtime entrypoint until repaired and restarted
+    /// (plan2:RV-180, plan2:UV-38).
+    pub async fn validate_startup_pointer_registration_chains(
+        self,
+        ctx: &Context,
+    ) -> Result<(Self, crate::formal_authority::StartupPointerChainReport)> {
+        ctx.require(&[Role::Admin, Role::Host])?;
+        if ctx.namespace() != self.trusted_host.namespace() {
+            return Err(Error::Forbidden);
+        }
+        let report =
+            crate::formal_authority::validate_startup_pointer_registration_chains(&self.store, ctx)
+                .await?;
+        Ok((self, report))
+    }
+
+    pub fn is_release_profile_blocked(&self, profile_id: &str) -> bool {
+        self.store
+            .is_release_profile_blocked(self.trusted_host.namespace(), profile_id)
+            .unwrap_or(true)
     }
 
     pub fn store(&self) -> &Store {
@@ -100,6 +206,35 @@ impl HostService {
         self.trusted_host.namespace()
     }
 
+    pub fn trusted_host_actor(&self) -> &str {
+        self.trusted_host.actor()
+    }
+
+    /// Orchestrate `POST /v1/host/memory/ingest_trace` with read-only preflight,
+    /// off-lock extraction, and `plan2:D-38` deadline budget (plan2:A1-05, plan2:D-38,
+    /// plan2:AM-42).
+    pub async fn ingest_trace(
+        &self,
+        caller: &Context,
+        attribution: &crate::memory_ingest::HostAttribution,
+        request: crate::memory_ingest::ParsedIngestRequest,
+        received_at: std::time::Instant,
+    ) -> std::result::Result<
+        evo_storage::memory::ingest::IngestResponse,
+        crate::memory_ingest::IngestError,
+    > {
+        self.authorize_host_caller(caller)?;
+        crate::memory_ingest::execute_ingest_trace(
+            &self.store,
+            caller,
+            attribution,
+            request,
+            received_at,
+            crate::memory_ingest::IngestDeadlineConfig::PRODUCTION,
+        )
+        .await
+    }
+
     fn authorize_model_caller(&self, caller: &Context) -> Result<()> {
         caller.require(&[Role::Agent])?;
         if caller.namespace() != self.trusted_host.namespace() {
@@ -124,7 +259,14 @@ impl HostService {
         request: evo_core::Prepare,
         config: &HostPrepareConfig,
     ) -> Result<Prepared> {
-        Box::pin(self.prepare_inner(caller, request, PrepareConfiguration::legacy(config))).await
+        Box::pin(self.prepare_inner(
+            caller,
+            request,
+            PrepareConfiguration::legacy(config),
+            ServiceRunMeta::default(),
+            crate::delivery_surface::DeliveryMode::Serve,
+        ))
+        .await
     }
     pub async fn prepare_complete(
         &self,
@@ -132,13 +274,98 @@ impl HostService {
         request: evo_core::Prepare,
         config: &CompleteHostPrepareConfig,
     ) -> Result<Prepared> {
-        Box::pin(self.prepare_inner(caller, request, PrepareConfiguration::complete(config))).await
+        Box::pin(self.prepare_inner(
+            caller,
+            request,
+            PrepareConfiguration::complete(config),
+            ServiceRunMeta::default(),
+            crate::delivery_surface::DeliveryMode::Serve,
+        ))
+        .await
     }
+    /// Prepares a run for single-process `rsia mcp`, which never writes
+    /// delivery surface records and refuses releases carrying
+    /// `delivery_environment_digest` with `conflict` (plan2:MT-10).
+    pub async fn prepare_complete_standalone_mcp(
+        &self,
+        caller: &Context,
+        request: evo_core::Prepare,
+        config: &CompleteHostPrepareConfig,
+    ) -> Result<Prepared> {
+        Box::pin(self.prepare_inner(
+            caller,
+            request,
+            PrepareConfiguration::complete(config),
+            ServiceRunMeta::default(),
+            crate::delivery_surface::DeliveryMode::StandaloneMcp,
+        ))
+        .await
+    }
+    /// Prepares a run using a complete host configuration together with optional
+    /// phase-2 run metadata (`host_class`, `ingress`, `host_registration`,
+    /// `session_id`, `host_model`, `eval_arm_sha256`, plan2:ER-12, plan2:MT-21).
+    pub async fn prepare_complete_with_meta(
+        &self,
+        caller: &Context,
+        request: evo_core::Prepare,
+        config: &CompleteHostPrepareConfig,
+        run_meta: ServiceRunMeta,
+    ) -> Result<Prepared> {
+        Box::pin(self.prepare_inner(
+            caller,
+            request,
+            PrepareConfiguration::complete(config),
+            run_meta,
+            crate::delivery_surface::DeliveryMode::Serve,
+        ))
+        .await
+    }
+    async fn replay_cached_prepare_in_session(
+        &self,
+        session: &mut Session,
+        caller: &Context,
+        config: &PrepareConfiguration<'_>,
+        existing: Prepared,
+        delivery_mode: crate::delivery_surface::DeliveryMode,
+    ) -> Result<Prepared> {
+        let live = ReleaseStore::validate_run_snapshot_live_in_session(
+            &self.trusted_host,
+            session,
+            &existing.run.id,
+        )
+        .await?;
+        if delivery_mode == crate::delivery_surface::DeliveryMode::StandaloneMcp
+            && live.delivery_environment_differs()
+        {
+            return Err(Error::Conflict(
+                crate::delivery_surface::DELIVERY_ENVIRONMENT_MISMATCH_CODE.into(),
+            ));
+        }
+        config.matches(&live)?;
+        refuse_archived_service_run(session, &self.trusted_host, caller, &existing.run.id).await?;
+        let run: Run = session
+            .need(caller, SERVICE_RUN_KIND, &existing.run.id)
+            .await?;
+        caller.owns(&run.owner)?;
+        if fingerprint(&run)? != fingerprint(&existing.run)? {
+            return Err(Error::Conflict("cached service run changed".into()));
+        }
+        ReleaseStore::validate_run_capability_for_new_use_in_session(
+            &self.trusted_host,
+            session,
+            &live,
+        )
+        .await?;
+        Ok(existing)
+    }
+
     async fn prepare_inner(
         &self,
         caller: &Context,
         request: evo_core::Prepare,
         config: PrepareConfiguration<'_>,
+        run_meta: ServiceRunMeta,
+        delivery_mode: crate::delivery_surface::DeliveryMode,
     ) -> Result<Prepared> {
         self.authorize_model_caller(caller)?;
         request.validate()?;
@@ -161,32 +388,27 @@ impl HostService {
         );
         {
             let mut session = self.store.session().await?;
-            if let Some(existing) = session
-                .cached::<Prepared, _>(caller, "service.prepare", &request.request_key, &operation)
-                .await?
+            if let Some(existing) = cached_prepare_or_archived(
+                &mut session,
+                &self.trusted_host,
+                caller,
+                &request.request_key,
+                &operation,
+                &run_id,
+            )
+            .await?
             {
-                let live = ReleaseStore::validate_run_snapshot_live_in_session(
-                    &self.trusted_host,
-                    &mut session,
-                    &existing.run.id,
-                )
-                .await?;
-                config.matches(&live)?;
-                let run: Run = session
-                    .need(caller, SERVICE_RUN_KIND, &existing.run.id)
+                let verified = self
+                    .replay_cached_prepare_in_session(
+                        &mut session,
+                        caller,
+                        &config,
+                        existing,
+                        delivery_mode,
+                    )
                     .await?;
-                caller.owns(&run.owner)?;
-                if fingerprint(&run)? != fingerprint(&existing.run)? {
-                    return Err(Error::Conflict("cached service run changed".into()));
-                }
-                ReleaseStore::validate_run_capability_for_new_use_in_session(
-                    &self.trusted_host,
-                    &mut session,
-                    &live,
-                )
-                .await?;
                 session.commit().await?;
-                return Ok(existing);
+                return Ok(verified);
             }
             // Idempotent replays above are not new derivations. A miss is:
             // refuse here, before the run snapshot is frozen, so a refused
@@ -198,7 +420,7 @@ impl HostService {
 
         let snapshot = match config.original {
             PrepareConfigOriginal::Complete(c) => {
-                ReleaseStore::prepare_complete_run(
+                ReleaseStore::prepare_complete_run_with_mode(
                     &self.trusted_host,
                     &self.store,
                     CompletePrepareRunRequest {
@@ -211,6 +433,7 @@ impl HostService {
                         evolution_enabled: config.evolution_enabled,
                         capability_level: config.capability_level,
                     },
+                    delivery_mode,
                 )
                 .await?
             }
@@ -242,6 +465,12 @@ impl HostService {
             status: "prepared".into(),
             source: "trusted_host_snapshot".into(),
             created_at: self.store.now()?,
+            host_class: run_meta.host_class,
+            ingress: run_meta.ingress,
+            host_registration: run_meta.host_registration,
+            session_id: run_meta.session_id,
+            host_model: run_meta.host_model,
+            eval_arm_sha256: run_meta.eval_arm_sha256,
         };
         let skills = self.projection_skills(&snapshot).await?;
         let mut limitations = vec!["model_transport_disabled".into()];
@@ -251,6 +480,10 @@ impl HostService {
         if snapshot.capability_level == CapabilityLevel::ToolOnly {
             limitations.push("tool_only_cannot_claim_attached_or_used".into());
         }
+        if snapshot.delivery_environment_differs() {
+            limitations
+                .push(crate::delivery_surface::EVIDENCE_ENVIRONMENT_DIFFERS_LIMITATION.into());
+        }
         let prepared = Prepared {
             run,
             skills,
@@ -258,32 +491,27 @@ impl HostService {
         };
 
         let mut session = self.store.session().await?;
-        if let Some(existing) = session
-            .cached::<Prepared, _>(caller, "service.prepare", &request.request_key, &operation)
-            .await?
+        if let Some(existing) = cached_prepare_or_archived(
+            &mut session,
+            &self.trusted_host,
+            caller,
+            &request.request_key,
+            &operation,
+            &run_id,
+        )
+        .await?
         {
-            let live = ReleaseStore::validate_run_snapshot_live_in_session(
-                &self.trusted_host,
-                &mut session,
-                &existing.run.id,
-            )
-            .await?;
-            config.matches(&live)?;
-            let run: Run = session
-                .need(caller, SERVICE_RUN_KIND, &existing.run.id)
+            let verified = self
+                .replay_cached_prepare_in_session(
+                    &mut session,
+                    caller,
+                    &config,
+                    existing,
+                    delivery_mode,
+                )
                 .await?;
-            caller.owns(&run.owner)?;
-            if fingerprint(&run)? != fingerprint(&existing.run)? {
-                return Err(Error::Conflict("cached service run changed".into()));
-            }
-            ReleaseStore::validate_run_capability_for_new_use_in_session(
-                &self.trusted_host,
-                &mut session,
-                &live,
-            )
-            .await?;
             session.commit().await?;
-            return Ok(existing);
+            return Ok(verified);
         }
         let live = ReleaseStore::validate_run_snapshot_live_in_session(
             &self.trusted_host,
@@ -353,6 +581,8 @@ impl HostService {
             &request.run_id,
         )
         .await?;
+        refuse_archived_service_run(&mut session, &self.trusted_host, caller, &request.run_id)
+            .await?;
         if let Some(existing) = session
             .cached::<FeedbackRecord, _>(caller, "service.feedback", &request.request_key, &request)
             .await?
@@ -417,6 +647,8 @@ impl HostService {
             &request.run_id,
         )
         .await?;
+        refuse_archived_service_run(&mut session, &self.trusted_host, caller, &request.run_id)
+            .await?;
         if let Some(existing) = session
             .cached::<Candidate, _>(caller, "service.propose", &request.request_key, &request)
             .await?
@@ -565,17 +797,80 @@ impl HostService {
     }
 
     pub async fn inspect(&self, caller: &Context, request: Inspect) -> Result<Value> {
+        self.inspect_with_host_class(caller, request, None).await
+    }
+
+    /// Inspects a stored record, enforcing multi-identity Host `host_class`
+    /// scoping on service runs and `HostApplicationRecord` receipts when
+    /// `caller.role() == Role::Host` and `host_class` is `Some`
+    /// (plan2:AM-24, plan2:MT-14). Single-identity calls (`None`) and all
+    /// other roles/kinds remain byte-for-byte unchanged.
+    pub async fn inspect_with_host_class(
+        &self,
+        caller: &Context,
+        request: Inspect,
+        host_class: Option<&str>,
+    ) -> Result<Value> {
         self.authorize_inspector(caller)?;
         identifier(&request.id)?;
+        let scoped_host_class = (caller.role() == Role::Host)
+            .then_some(host_class)
+            .flatten();
         let mut session = self.store.session().await?;
         let value = match request.kind {
             EntityKind::Run => {
-                if let Some(raw) = session
+                if let Some(archived) = session
+                    .valid_archived_service_run(&self.trusted_host, &request.id)
+                    .await?
+                {
+                    caller.owns(&archived.owner)?;
+                    if let Some(expected_host_class) = scoped_host_class
+                        && archived.host_class.as_deref() != Some(expected_host_class)
+                    {
+                        return Err(Error::NotFound);
+                    }
+                    let mut view = json!({
+                        "kind": "run",
+                        "id": archived.id,
+                        "owner": archived.owner,
+                        "snapshot_id": archived.snapshot_id,
+                        "status": "archived",
+                        "source": "trusted_host_snapshot",
+                        "created_at": archived.created_at
+                    });
+                    let diagnostic_id = crate::monitoring::tool_only_diagnostic_id(
+                        caller.namespace(),
+                        &archived.id,
+                    )?;
+                    if let Some(diagnostic) =
+                        crate::monitoring::load_tool_only_diagnostic_in_session(
+                            &mut session,
+                            &self.trusted_host,
+                            &diagnostic_id,
+                            &archived.id,
+                        )
+                        .await?
+                    {
+                        view["diagnostic"] = json!({
+                            "id": diagnostic.id,
+                            "route": diagnostic.route,
+                            "consumer": diagnostic.consumer,
+                            "state": diagnostic.state,
+                            "failure_kind": diagnostic.failure_kind,
+                        });
+                    }
+                    view
+                } else if let Some(raw) = session
                     .get::<Value>(caller, SERVICE_RUN_KIND, &request.id)
                     .await?
                 {
                     let run: Run = serde_json::from_value(raw).map_err(|_| Error::NotFound)?;
                     caller.owns(&run.owner)?;
+                    if let Some(expected_host_class) = scoped_host_class
+                        && run.host_class.as_deref() != Some(expected_host_class)
+                    {
+                        return Err(Error::NotFound);
+                    }
                     let mut view = json!({
                         "kind": "run",
                         "id": run.id,
@@ -626,8 +921,31 @@ impl HostService {
                     if caller.role() == Role::Agent {
                         return Err(Error::NotFound);
                     }
-                    serde_json::from_value::<HostApplicationRecord>(raw.clone())
+                    let record = serde_json::from_value::<HostApplicationRecord>(raw.clone())
                         .map_err(|_| Error::NotFound)?;
+                    if let Some(expected_host_class) = scoped_host_class {
+                        if let Some(archived) = session
+                            .valid_archived_service_run(&self.trusted_host, &record.run_id)
+                            .await?
+                        {
+                            if archived.host_class.as_deref() != Some(expected_host_class) {
+                                return Err(Error::NotFound);
+                            }
+                        } else {
+                            let run_raw: Value = session
+                                .get(&self.trusted_host, SERVICE_RUN_KIND, &record.run_id)
+                                .await?
+                                .ok_or(Error::NotFound)?;
+                            let run: Run =
+                                serde_json::from_value(run_raw).map_err(|_| Error::NotFound)?;
+                            if run.id != record.run_id
+                                || run.source != "trusted_host_snapshot"
+                                || run.host_class.as_deref() != Some(expected_host_class)
+                            {
+                                return Err(Error::NotFound);
+                            }
+                        }
+                    }
                     raw
                 } else {
                     owned_value_from::<Receipt>(caller, raw)?
@@ -683,6 +1001,38 @@ impl HostService {
         }))
     }
 
+    /// Returns the persisted `(host_class, ingress)` of a prepare service run
+    /// from its stored `Run` object body without consulting any identity file
+    /// (plan2:AM-24, plan2:AM-42, plan2:MT-14, plan2:RV-87).
+    pub async fn run_host_scope(&self, caller: &Context, run_id: &str) -> Result<RunHostScope> {
+        self.authorize_host_caller(caller)?;
+        identifier(run_id)?;
+        let mut session = self.store.session().await?;
+        if let Some(archived) = session
+            .valid_archived_service_run(&self.trusted_host, run_id)
+            .await?
+        {
+            session.commit().await?;
+            return Ok(RunHostScope {
+                host_class: archived.host_class,
+                ingress: map_storage_ingress(archived.ingress),
+            });
+        }
+        let raw: Value = session
+            .get(&self.trusted_host, SERVICE_RUN_KIND, run_id)
+            .await?
+            .ok_or(Error::NotFound)?;
+        let run: Run = serde_json::from_value(raw).map_err(|_| Error::NotFound)?;
+        if run.id != run_id || run.source != "trusted_host_snapshot" {
+            return Err(Error::NotFound);
+        }
+        session.commit().await?;
+        Ok(RunHostScope {
+            host_class: run.host_class,
+            ingress: run.ingress,
+        })
+    }
+
     pub async fn read_run_snapshot(
         &self,
         caller: &Context,
@@ -697,8 +1047,115 @@ impl HostService {
         caller: &Context,
         authority: &StoredTraceAuthority,
     ) -> Result<()> {
+        self.record_trace_with_attribution(caller, authority, None)
+            .await
+    }
+
+    /// Validates and persists a trusted host trace with optional multi-identity
+    /// [`evo_core::HostAttribution`] metadata, enforcing request constraints,
+    /// session capture header and echo-tag rules, and check order
+    /// (plan2:AM-32, plan2:AM-42, plan2:AM-57, plan2:D-97, plan2:D-120,
+    /// plan2:D-121, plan2:MT-14).
+    pub async fn record_trace_with_attribution(
+        &self,
+        caller: &Context,
+        authority: &StoredTraceAuthority,
+        attribution: Option<&evo_core::HostAttribution>,
+    ) -> Result<()> {
         self.authorize_host_caller(caller)?;
-        store_trace_authority(&self.store, &self.trusted_host, authority).await
+        if let Some(attr) = attribution {
+            attr.validate()?;
+        }
+        if authority.trace.diagnosis.is_some() {
+            return Err(Error::Invalid("host trace cannot carry diagnosis".into()));
+        }
+        evo_core::text(&authority.trace.excerpt, "trace excerpt", 16 * 1024)?;
+        let capture_header = if authority.record.parent_family == CAPTURE_PARENT_FAMILY {
+            if crate::memory_extract::echo::contains_wrapper_tag(&authority.trace.excerpt) {
+                return Err(Error::Invalid(
+                    "session trace excerpt contains forbidden wrapper tag".into(),
+                ));
+            }
+            Some(parse_capture_source_header(authority)?)
+        } else {
+            None
+        };
+        authority.validate()?;
+
+        let mut session = self.store.session().await?;
+        if session
+            .get::<Value>(&self.trusted_host, "tombstone", &authority.record.id)
+            .await?
+            .is_some()
+        {
+            return Err(Error::Forbidden);
+        }
+        if session
+            .get::<Value>(&self.trusted_host, "run", &authority.record.id)
+            .await?
+            .is_some()
+        {
+            let old =
+                load_stored_source(&mut session, &self.trusted_host, &authority.record.id).await?;
+            if fingerprint(&old)? != fingerprint(authority)? {
+                return Err(Error::Conflict("immutable source authority differs".into()));
+            }
+            session.commit().await?;
+            return Ok(());
+        }
+
+        let mut effective_attribution = attribution.cloned();
+        if let Some(header) = capture_header {
+            if let Some(archived) = session
+                .valid_archived_service_run(&self.trusted_host, &header.run_id)
+                .await?
+            {
+                if archived.session_id.as_deref() != Some(header.session_id.as_str()) {
+                    return Err(Error::NotFound);
+                }
+                if let Some(attr) = effective_attribution.as_ref()
+                    && archived.host_class.as_deref() != Some(attr.actor_host_class.as_str())
+                {
+                    return Err(Error::NotFound);
+                }
+                crate::revocation_gate::ensure_dependencies_live(
+                    &self.trusted_host,
+                    &mut session,
+                    &[(SERVICE_RUN_KIND.into(), header.run_id.clone())],
+                    "session trace",
+                )
+                .await?;
+                return Err(Error::Conflict("run_archived".into()));
+            }
+            let raw: Value = session
+                .get(&self.trusted_host, SERVICE_RUN_KIND, &header.run_id)
+                .await?
+                .ok_or(Error::NotFound)?;
+            let run: Run = serde_json::from_value(raw).map_err(|_| Error::NotFound)?;
+            if run.id != header.run_id
+                || run.source != "trusted_host_snapshot"
+                || run.session_id.as_deref() != Some(header.session_id.as_str())
+            {
+                return Err(Error::NotFound);
+            }
+            if let Some(attr) = effective_attribution.as_mut() {
+                if run.host_class.as_deref() != Some(attr.actor_host_class.as_str()) {
+                    return Err(Error::NotFound);
+                }
+                if run.ingress.is_some() {
+                    attr.source_ingress = run.ingress;
+                }
+            }
+        }
+
+        store_trace_authority_in_session(
+            &mut session,
+            &self.trusted_host,
+            authority,
+            effective_attribution.as_ref(),
+        )
+        .await?;
+        session.commit().await
     }
 
     /// Capture a service run's authenticated service-success facts exactly once:
@@ -719,6 +1176,31 @@ impl HostService {
             .object_row(caller, SERVICE_RUN_KIND, service_run_id)
             .await?
             .ok_or(Error::NotFound)?;
+        if let Some(archived) = session
+            .valid_archived_service_run(&self.trusted_host, service_run_id)
+            .await?
+        {
+            if row.owner != archived.owner {
+                return Err(Error::Conflict("service run binding differs".into()));
+            }
+            let snapshot = ReleaseStore::validate_run_snapshot_live_in_session(
+                &self.trusted_host,
+                &mut session,
+                service_run_id,
+            )
+            .await?;
+            if snapshot.id != archived.snapshot_id {
+                return Err(Error::Conflict("service run snapshot differs".into()));
+            }
+            crate::revocation_gate::ensure_dependencies_live(
+                &self.trusted_host,
+                &mut session,
+                &[(SERVICE_RUN_KIND.into(), service_run_id.into())],
+                "service fact source",
+            )
+            .await?;
+            return Err(Error::Conflict("run_archived".into()));
+        }
         let run: Run = serde_json::from_str(&row.body)
             .map_err(|_| Error::Conflict("invalid service run".into()))?;
         if run.id != service_run_id
@@ -760,6 +1242,7 @@ impl HostService {
             &mut session,
             &self.trusted_host,
             &authority,
+            None,
         )
         .await?;
         session
@@ -781,7 +1264,21 @@ impl HostService {
         run_id: &str,
         evidence: TrustedHostExecutionEvidence,
     ) -> Result<HostApplicationRecord> {
+        self.record_application_with_attribution(caller, run_id, evidence, None)
+            .await
+    }
+
+    pub async fn record_application_with_attribution(
+        &self,
+        caller: &Context,
+        run_id: &str,
+        evidence: TrustedHostExecutionEvidence,
+        attribution: Option<&evo_core::HostAttribution>,
+    ) -> Result<HostApplicationRecord> {
         self.authorize_host_caller(caller)?;
+        if let Some(attr) = attribution {
+            attr.validate()?;
+        }
         let _guard = self.application_lock.lock().await;
         let snapshot =
             ReleaseStore::validate_run_snapshot_live(&self.trusted_host, &self.store, run_id)
@@ -847,11 +1344,12 @@ impl HostService {
                 && fingerprint(&existing.receipt)? == fingerprint(&expected_receipt)?;
             session.commit().await?;
             if same {
-                return ReleaseStore::record_applied_request(
+                return ReleaseStore::record_applied_request_with_attribution(
                     &self.trusted_host,
                     &self.store,
                     run_id,
                     evidence,
+                    attribution,
                 )
                 .await;
             }
@@ -860,8 +1358,14 @@ impl HostService {
             ));
         }
         session.commit().await?;
-        ReleaseStore::record_applied_request(&self.trusted_host, &self.store, run_id, evidence)
-            .await
+        ReleaseStore::record_applied_request_with_attribution(
+            &self.trusted_host,
+            &self.store,
+            run_id,
+            evidence,
+            attribution,
+        )
+        .await
     }
 
     async fn projection_skills(&self, snapshot: &RunApplicationSnapshot) -> Result<Vec<Skill>> {
@@ -1047,6 +1551,69 @@ impl OwnedRecord for Receipt {
 impl OwnedRecord for Improvement {
     fn owner(&self) -> &str {
         &self.owner
+    }
+}
+
+fn map_storage_ingress(
+    ingress: Option<evo_storage::revocation::ServiceRunIngress>,
+) -> Option<evo_core::ServiceRunIngress> {
+    ingress.map(|ing| match ing {
+        evo_storage::revocation::ServiceRunIngress::Http => evo_core::ServiceRunIngress::Http,
+        evo_storage::revocation::ServiceRunIngress::McpBridge => {
+            evo_core::ServiceRunIngress::McpBridge
+        }
+    })
+}
+
+/// Returns `Err(Error::Conflict("run_archived"))` (410) when `run_id` has been
+/// archived in place to `rsia.service_run_archive.v1` (plan2:A1-17, plan2:D-84,
+/// plan2:RV-61). Cross-agent callers still get `NotFound` without leaking existence.
+async fn refuse_archived_service_run(
+    session: &mut Session,
+    trusted_host: &Context,
+    caller: &Context,
+    run_id: &str,
+) -> Result<()> {
+    let Some(archived) = session
+        .valid_archived_service_run(trusted_host, run_id)
+        .await?
+    else {
+        return Ok(());
+    };
+    caller.owns(&archived.owner)?;
+    crate::revocation_gate::ensure_dependencies_live(
+        trusted_host,
+        session,
+        &[(SERVICE_RUN_KIND.into(), run_id.into())],
+        "service run",
+    )
+    .await?;
+    Err(Error::Conflict("run_archived".into()))
+}
+
+/// Checks `service.prepare` idempotency using the existing payload-first order
+/// (plan2:RV-60). When a matching-payload replay hits a redacted entry whose
+/// service run was archived (rather than revoked), returns `run_archived` (410).
+async fn cached_prepare_or_archived<A: Serialize>(
+    session: &mut Session,
+    trusted_host: &Context,
+    caller: &Context,
+    request_key: &str,
+    operation: &A,
+    run_id: &str,
+) -> Result<Option<Prepared>> {
+    match session
+        .cached::<Prepared, _>(caller, "service.prepare", request_key, operation)
+        .await
+    {
+        Ok(cached) => Ok(cached),
+        Err(Error::Conflict(message))
+            if message == "subject was deleted; request cannot be replayed" =>
+        {
+            refuse_archived_service_run(session, trusted_host, caller, run_id).await?;
+            Err(Error::Conflict(message))
+        }
+        Err(error) => Err(error),
     }
 }
 
@@ -1337,6 +1904,12 @@ mod tool_only_service_controls {
                 status: "prepared".into(),
                 source: "software_component_precondition".into(),
                 created_at: now().unwrap(),
+                host_class: None,
+                ingress: None,
+                host_registration: None,
+                session_id: None,
+                host_model: None,
+                eval_arm_sha256: None,
             };
             let mut session = store.session().await.unwrap();
             session

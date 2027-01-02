@@ -288,24 +288,33 @@ async fn authenticated_native_source(
         .object_row(ctx, "artifact", &source.service_run_id)
         .await?
         .ok_or(Error::NotFound)?;
-    let run: Run = serde_json::from_str(&row.body)
+    let run_val = evo_storage::lifecycle::parse_strict_json(&row.body)
         .map_err(|_| Error::Conflict("invalid service run".into()))?;
-    if run.id != source.service_run_id
-        || row.owner != run.owner
-        || run.source != "trusted_host_snapshot"
+    let (run_id, run_owner, run_snapshot_id) = if let Some(archived) =
+        evo_storage::memory::run_archive::service_run_archive_body(&run_val)
     {
+        (archived.id, archived.owner, archived.snapshot_id)
+    } else {
+        let run: Run = serde_json::from_value(run_val)
+            .map_err(|_| Error::Conflict("invalid service run".into()))?;
+        if run.source != "trusted_host_snapshot" {
+            return Err(Error::Conflict("service run binding differs".into()));
+        }
+        (run.id, run.owner, run.snapshot_id)
+    };
+    if run_id != source.service_run_id || row.owner != run_owner {
         return Err(Error::Conflict("service run binding differs".into()));
     }
     let snapshot =
         ReleaseStore::validate_run_snapshot_live_in_session(ctx, session, &source.service_run_id)
             .await?;
-    if snapshot.id != run.snapshot_id {
+    if snapshot.id != run_snapshot_id {
         return Err(Error::Conflict("service run snapshot differs".into()));
     }
     let authenticated = session
         .service_success_facts(ctx, &source.service_run_id)
         .await?;
-    if authenticated.iter().any(|(actor, _)| actor != &run.owner) {
+    if authenticated.iter().any(|(actor, _)| actor != &run_owner) {
         return Err(Error::Conflict(
             "service facts belong to another caller".into(),
         ));

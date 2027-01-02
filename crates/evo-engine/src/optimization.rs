@@ -106,6 +106,9 @@ pub struct DevelopmentRunRequest {
     pub step: u32,
     pub attempt: u32,
     pub manifest: DevelopmentManifest,
+    /// The bundle evaluated as the parent: the zero-skill bundle for an empty
+    /// root, else the parent release's; never compared with the digest of the
+    /// authorization compiled against (`ModelRequestContext::bundle_digest`).
     pub parent_bundle_digest: String,
     pub candidate_bundle_digest: String,
     pub environment_digest: String,
@@ -1058,11 +1061,24 @@ pub trait OptimizationJournal: Send + Sync {
 }
 
 #[derive(Clone)]
+pub(crate) struct TerminalCandidateStaging {
+    pub(crate) job_id: String,
+    pub(crate) environment_digest: String,
+    pub(crate) revoke_watermark: u64,
+    /// Union of `source_selection.run_ids` and `step_control.in_use_source_ids`
+    /// frozen before terminal staging (never recomputed along edges at terminal).
+    pub(crate) source_run_ids: Vec<String>,
+}
+
+#[derive(Clone)]
 pub struct StoreOptimizationJournal {
     store: Store,
     context: Context,
     owner: String,
     management: Option<std::sync::Arc<crate::dispatch::ManagementOptimizationClaim>>,
+    terminal_staging: Option<TerminalCandidateStaging>,
+    #[cfg(test)]
+    fail_after_terminal_stage: bool,
 }
 
 pub use crate::development::VerifiedDevelopmentTaskOutcome;
@@ -1584,14 +1600,34 @@ impl StoreOptimizationJournal {
             context,
             owner,
             management: None,
+            terminal_staging: None,
+            #[cfg(test)]
+            fail_after_terminal_stage: false,
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn for_management(
         mut self,
         claim: std::sync::Arc<crate::dispatch::ManagementOptimizationClaim>,
     ) -> Self {
         self.management = Some(claim);
+        self
+    }
+
+    pub(crate) fn for_management_with_staging(
+        mut self,
+        claim: std::sync::Arc<crate::dispatch::ManagementOptimizationClaim>,
+        staging: TerminalCandidateStaging,
+    ) -> Self {
+        self.management = Some(claim);
+        self.terminal_staging = Some(staging);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_fail_after_terminal_stage(mut self) -> Self {
+        self.fail_after_terminal_stage = true;
         self
     }
 
@@ -2230,14 +2266,6 @@ impl StoreOptimizationJournal {
                         .await?
                 }
             }
-            if fact.kind == StageFactKind::TerminalCandidate {
-                match crate::boxed(|| claim.check_candidate_ledger(&mut session)).await? {
-                    crate::dispatch::CandidateLedger::Equal => {}
-                    // Nothing stages a candidate yet, so withholding one writes
-                    // no record here.
-                    crate::dispatch::CandidateLedger::DoNotStage => {}
-                }
-            }
         }
         if session
             .cached::<StageFact, _>(&self.context, "optimization.stage", &key, &fact)
@@ -2308,8 +2336,83 @@ impl StoreOptimizationJournal {
                 &fact.artifact_id,
             )
             .await?;
+        // Check the job's ledger AFTER persisting `fact` into `objects` so
+        // `optimization_live_accounting_in_session` can read the registered
+        // `TerminalCandidate` stage reference in the same uncommitted
+        // transaction, then stage the candidate atomically before commit
+        // (plan2:D-122, plan2:H2-11).
+        if fact.kind == StageFactKind::TerminalCandidate
+            && let Some(claim) = &self.management
+        {
+            match crate::boxed(|| claim.check_candidate_ledger(&mut session)).await? {
+                crate::dispatch::CandidateLedger::Equal => {
+                    if let Some(staging) = &self.terminal_staging {
+                        crate::boxed(|| {
+                            stage_terminal_candidate_in_session(
+                                &mut session,
+                                &self.context,
+                                &fact,
+                                staging,
+                            )
+                        })
+                        .await?;
+                        #[cfg(test)]
+                        if self.fail_after_terminal_stage {
+                            return Err(Error::Internal);
+                        }
+                    }
+                }
+                crate::dispatch::CandidateLedger::DoNotStage => {}
+            }
+        }
         session.commit().await
     }
+}
+
+async fn stage_terminal_candidate_in_session(
+    session: &mut Session,
+    context: &Context,
+    fact: &StageFact,
+    staging: &TerminalCandidateStaging,
+) -> Result<()> {
+    let OptimizationStepOutcome::CurrentCandidate { bundle, .. } =
+        decode_current_outcome(fact.payload.clone())?
+    else {
+        return Err(Error::Conflict(
+            "terminal candidate fact does not contain a current candidate".into(),
+        ));
+    };
+    let candidate_id = crate::candidate_id::derive_candidate_id(
+        &fact.namespace,
+        &fact.episode_id,
+        u64::from(fact.step),
+        &bundle.digest,
+    )?;
+    let mut sources = Vec::with_capacity(staging.source_run_ids.len());
+    for run_id in &staging.source_run_ids {
+        let authority = crate::evidence::load_stored_source(session, context, run_id).await?;
+        sources.push(crate::release_store::TypedSourceRef {
+            kind: "run".into(),
+            id: run_id.clone(),
+            content_digest: authority.trace.source_digest,
+        });
+    }
+    let request = crate::release_store::CurrentStageBundleRequest {
+        candidate_id,
+        bundle: *bundle,
+        environment_digest: staging.environment_digest.clone(),
+        proposer_actor: context.actor().into(),
+        sources,
+        revoke_watermark: staging.revoke_watermark,
+    };
+    crate::release_store::ReleaseStore::stage_step_candidate_in_session(
+        context,
+        session,
+        &staging.job_id,
+        request,
+    )
+    .await?;
+    Ok(())
 }
 
 #[async_trait]
@@ -2672,6 +2775,10 @@ impl RoutedRuntimeFactory {
         })
     }
 
+    pub(crate) fn billing_scope(&self) -> &str {
+        &self.account.billing_scope
+    }
+
     /// The runtime of the stored policy `policy_digest`, whatever is bound now.
     /// `None` if that policy names no reflection service.
     pub(crate) async fn runtime(
@@ -2723,15 +2830,19 @@ fn require_suggestion_bound(max_suggestions: usize) -> Result<()> {
 #[async_trait]
 trait ManagementOptimizationBackend: Send + Sync {
     async fn budget_binding(&self, namespace: &str) -> Result<crate::broker::BudgetPortBinding>;
-    async fn development_control(&self) -> Result<crate::development::DevelopmentControlV1>;
+    /// The actors, clock and lease every job's evaluator runs with.
+    fn evaluator_host(&self) -> &crate::development::RegisteredDevelopmentRunner;
     fn model(
         &self,
         claim: std::sync::Arc<crate::dispatch::ManagementOptimizationClaim>,
+        step_registration: crate::broker::StepSourceRegistration,
     ) -> std::sync::Arc<dyn ModelPort>;
-    fn runner(
+    /// The routed `development_execution` transport for model-backed evaluators.
+    fn development_transport(
         &self,
-        claim: std::sync::Arc<crate::dispatch::ManagementOptimizationClaim>,
-    ) -> std::sync::Arc<dyn DevRunner>;
+    ) -> Result<Option<std::sync::Arc<crate::routed_transport::RoutedServiceTransport>>> {
+        Ok(None)
+    }
 }
 
 struct ManagementOptimizationBackends<T> {
@@ -2746,20 +2857,18 @@ impl<T: crate::broker::ModelTransport + 'static> ManagementOptimizationBackend
     async fn budget_binding(&self, namespace: &str) -> Result<crate::broker::BudgetPortBinding> {
         self.broker.budget_binding(namespace).await
     }
-    async fn development_control(&self) -> Result<crate::development::DevelopmentControlV1> {
-        self.runner.management_control().await
+    fn evaluator_host(&self) -> &crate::development::RegisteredDevelopmentRunner {
+        &self.runner
     }
     fn model(
         &self,
         claim: std::sync::Arc<crate::dispatch::ManagementOptimizationClaim>,
+        step_registration: crate::broker::StepSourceRegistration,
     ) -> std::sync::Arc<dyn ModelPort> {
-        std::sync::Arc::new(self.broker.for_management(claim))
-    }
-    fn runner(
-        &self,
-        claim: std::sync::Arc<crate::dispatch::ManagementOptimizationClaim>,
-    ) -> std::sync::Arc<dyn DevRunner> {
-        std::sync::Arc::new(self.runner.for_management(claim))
+        std::sync::Arc::new(
+            self.broker
+                .for_management_with_step_registration(claim, step_registration),
+        )
     }
 }
 
@@ -2773,20 +2882,25 @@ impl ManagementOptimizationBackend for RoutedOptimizationBackends {
     async fn budget_binding(&self, namespace: &str) -> Result<crate::broker::BudgetPortBinding> {
         self.router.budget_binding(namespace).await
     }
-    async fn development_control(&self) -> Result<crate::development::DevelopmentControlV1> {
-        self.runner.management_control().await
+    fn evaluator_host(&self) -> &crate::development::RegisteredDevelopmentRunner {
+        &self.runner
     }
     fn model(
         &self,
         claim: std::sync::Arc<crate::dispatch::ManagementOptimizationClaim>,
+        step_registration: crate::broker::StepSourceRegistration,
     ) -> std::sync::Arc<dyn ModelPort> {
-        std::sync::Arc::new(self.router.for_management(claim))
+        std::sync::Arc::new(
+            self.router
+                .for_management_with_step_registration(claim, step_registration),
+        )
     }
-    fn runner(
+    fn development_transport(
         &self,
-        claim: std::sync::Arc<crate::dispatch::ManagementOptimizationClaim>,
-    ) -> std::sync::Arc<dyn DevRunner> {
-        std::sync::Arc::new(self.runner.for_management(claim))
+    ) -> Result<Option<std::sync::Arc<crate::routed_transport::RoutedServiceTransport>>> {
+        self.router
+            .development_transport()
+            .map(|transport| transport.cloned())
     }
 }
 
@@ -2873,12 +2987,31 @@ impl ManagementOptimizationRuntime {
         self.routing_model_digest.as_deref()
     }
 
+    /// [`crate::development::RegisteredDevelopmentRunner::job_evaluator`].
+    pub(crate) async fn expected_budget_binding(
+        &self,
+        namespace: &str,
+    ) -> Result<crate::broker::BudgetPortBinding> {
+        self.backend.budget_binding(namespace).await
+    }
+
+    pub(crate) async fn job_evaluator(
+        &self,
+        control_id: &str,
+    ) -> Result<std::result::Result<crate::development::JobEvaluator, &'static str>> {
+        self.backend
+            .evaluator_host()
+            .job_evaluator(control_id, self.backend.development_transport())
+            .await
+    }
+
     pub(crate) async fn resolve_inputs(
         &self,
         caller: &Context,
         store: &Store,
         job_id: &str,
         request: &crate::dispatch::OptimizationStepManagementRequest,
+        control: &crate::development::ManagementControl,
     ) -> Result<(
         OptimizationStepOwnedInputs,
         crate::broker::BudgetPortBinding,
@@ -2890,7 +3023,6 @@ impl ManagementOptimizationRuntime {
             return Err(Error::Forbidden);
         }
         // Store wrappers finish before the one resolver Session starts.
-        let control = self.backend.development_control().await?;
         let budget = self.backend.budget_binding(caller.namespace()).await?;
         if control.proposer_actor != self.journal_context.actor()
             || control.id != request.development_control_id
@@ -2899,9 +3031,7 @@ impl ManagementOptimizationRuntime {
             || control.root_budget_id != budget.root_budget_id
             || control.environment_digest != request.compiler.environment_digest
         {
-            return Err(Error::Conflict(
-                "management optimization runtime differs from original control".into(),
-            ));
+            return Err(Error::Conflict(crate::development::RUNTIME_DIFFERS.into()));
         }
         let mut session = store.session().await?;
         let current =
@@ -2920,6 +3050,47 @@ impl ManagementOptimizationRuntime {
             request.compiler.revoke_watermark,
         )
         .await?;
+        let binding_closure_runs: Vec<String> = current
+            .binding()
+            .closure
+            .nodes
+            .iter()
+            .filter(|node| node.kind == "run")
+            .map(|node| node.id.clone())
+            .collect();
+        if let Some(step) = &control.step_control {
+            if step.source_ids.is_empty() {
+                return Err(Error::Conflict(
+                    "step_control_source_containment_mismatch".into(),
+                ));
+            }
+            let parent_source_set_l = crate::step_control::parent_source_set_l_in_session(
+                &mut session,
+                caller,
+                &request.compiler.profile.parent_digest,
+            )
+            .await?;
+            crate::step_control::check_step_source_containment(
+                step,
+                &selection.run_ids,
+                &binding_closure_runs,
+                &parent_source_set_l,
+            )?;
+            crate::step_control::require_step_sources_live_in_session(
+                &mut session,
+                caller,
+                &step.source_ids,
+            )
+            .await?;
+        } else if !control.source_ids.is_empty() {
+            for source_id in selection.run_ids.iter().chain(&binding_closure_runs) {
+                if !control.source_ids.contains(source_id) {
+                    return Err(Error::Conflict(
+                        "development_control_source_containment_mismatch".into(),
+                    ));
+                }
+            }
+        }
         let mut records = Vec::new();
         let mut bindings = Vec::new();
         let mut traces = Vec::new();
@@ -2978,6 +3149,30 @@ impl ManagementOptimizationRuntime {
                 "management optimization root differs".into(),
             ));
         }
+        // An empty root has no bundle of its own: its side of the comparison is
+        // the zero-skill bundle, whose credential was written with the root and
+        // is only read here.
+        let parent_bundle_digest = match current.original_material().1 {
+            crate::formal_authority::CurrentParentMaterial::EmptyRoot { .. } => {
+                let zero = current.compile(&Default::default(), &Default::default())?;
+                let stored = session
+                    .get::<crate::compiler::LoadedAuthenticatedBundleRecord>(
+                        caller,
+                        "artifact",
+                        &format!("formal-bundle-{}", zero.digest),
+                    )
+                    .await?;
+                match stored {
+                    Some(record) if fingerprint(&record.bundle)? == fingerprint(&zero)? => {
+                        zero.digest
+                    }
+                    _ => return Err(Error::Conflict("zero_skill_bundle_missing".into())),
+                }
+            }
+            crate::formal_authority::CurrentParentMaterial::ApprovedRelease { .. } => {
+                request.compiler.profile.parent_digest.clone()
+            }
+        };
         let identity = fingerprint(&(caller.namespace(), caller.actor(), job_id))?;
         let model_context = ModelRequestContext {
             request_id: format!("management-opt-{identity}"),
@@ -3004,9 +3199,9 @@ impl ManagementOptimizationRuntime {
             episode_id: model_context.episode_id.clone(),
             step: model_context.step,
             attempt: model_context.attempt,
-            manifest: control.manifest()?,
-            parent_bundle_digest: request.compiler.profile.parent_digest.clone(),
-            candidate_bundle_digest: request.compiler.profile.parent_digest.clone(),
+            manifest: control.manifest.clone(),
+            parent_bundle_digest: parent_bundle_digest.clone(),
+            candidate_bundle_digest: parent_bundle_digest,
             environment_digest: control.environment_digest.clone(),
             grader_digest: control.grader_digest.clone(),
             rules_digest: control.rules_digest.clone(),
@@ -3052,23 +3247,51 @@ impl ManagementOptimizationRuntime {
         Ok((resolved, budget))
     }
 
+    fn step_registration_for_control(
+        step_control: Option<&crate::step_control::DevelopmentStepControlV1>,
+    ) -> Result<crate::broker::StepSourceRegistration> {
+        match step_control {
+            Some(step) => Ok(crate::broker::StepSourceRegistration::RequiredStepControl {
+                step_control_id: step.id.clone(),
+                required_parent_sources: Vec::new(),
+            }),
+            None => Err(Error::Conflict(
+                "management optimization step requires a persisted step control".into(),
+            )),
+        }
+    }
+
     pub(crate) async fn run_claimed(
         &self,
         store: &Store,
         claim: std::sync::Arc<crate::dispatch::ManagementOptimizationClaim>,
         inputs: &OptimizationStepOwnedInputs,
+        evaluator: &crate::development::JobEvaluator,
     ) -> Result<(StageFact, Vec<StageFact>)> {
-        let model = self.backend.model(claim.clone());
-        let runner = self.backend.runner(claim.clone());
+        let step_registration =
+            Self::step_registration_for_control(evaluator.control.step_control.as_ref())?;
+        let model = self.backend.model(claim.clone(), step_registration);
+        let runner = evaluator.runner.for_management(claim.clone());
+        let mut source_run_ids: BTreeSet<String> =
+            inputs.source_selection.run_ids.iter().cloned().collect();
+        if let Some(step) = &evaluator.control.step_control {
+            source_run_ids.extend(step.in_use_source_ids.iter().cloned());
+        }
+        let staging = TerminalCandidateStaging {
+            job_id: claim.job_id().to_owned(),
+            environment_digest: inputs.development_request.environment_digest.clone(),
+            revoke_watermark: inputs.model_context.revoke_watermark,
+            source_run_ids: source_run_ids.into_iter().collect(),
+        };
         let journal = StoreOptimizationJournal::new(
             store.clone(),
             self.journal_context.clone(),
             self.journal_context.actor(),
         )?
-        .for_management(claim.clone());
+        .for_management_with_staging(claim.clone(), staging);
         let outcome = run_optimization_step_with_stage_models(
             Some(model.as_ref()),
-            Some(runner.as_ref()),
+            Some(&runner),
             Some(&journal),
             inputs.as_request(),
             &self.stage_models,
@@ -6550,6 +6773,40 @@ mod current_use_late_revocation_tests {
         session.commit().await.unwrap();
         assert_eq!(store.verify_audit(&admin).await.unwrap(), before_audit);
         store.close().await;
+    }
+
+    #[test]
+    fn step_registration_for_control_requires_step_control_and_refuses_none() {
+        let step = crate::step_control::DevelopmentStepControlV1::build(
+            "n",
+            "base-ctl",
+            &evo_core::hash(b"base"),
+            crate::step_control::StepControlOwner {
+                kind: crate::step_control::StepOwnerKind::Job,
+                id: "job-1".into(),
+            },
+            &crate::step_control::StepSourceParts {
+                run_ids: vec!["run-1".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let reg = ManagementOptimizationRuntime::step_registration_for_control(Some(&step))
+            .expect("persisted step control must yield RequiredStepControl");
+        assert!(matches!(
+            reg,
+            crate::broker::StepSourceRegistration::RequiredStepControl {
+                ref step_control_id,
+                ..
+            } if step_control_id == &step.id
+        ));
+
+        let err = ManagementOptimizationRuntime::step_registration_for_control(None)
+            .expect_err("missing step control must fail with Conflict, never fall back to Legacy");
+        assert!(
+            matches!(err, Error::Conflict(ref msg) if msg.contains("step control")),
+            "expected Conflict for missing step control, got {err:?}"
+        );
     }
 }
 
