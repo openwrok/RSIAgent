@@ -180,12 +180,18 @@ pub(crate) fn formal_keychain_entry_name(namespace: &str) -> String {
     format!("rsia-formal:{namespace}")
 }
 
-/// Non-interactive startup OS keychain probe classification carrying zero
-/// secret bytes (plan2:D-49, plan2:MT-13).
+/// Startup OS keychain read-only probe classification carrying zero secret
+/// bytes (plan2:D-49, plan2:MT-13, plan2:UV-34).
+///
+/// `rsia serve` does not actively drive user interaction, but OS keychain
+/// helpers (`/usr/bin/security ... -w` and `/usr/bin/secret-tool lookup`) have
+/// no dialog-suppression flag; entries requiring user presence may trigger a
+/// system prompt and record [`Self::TimedOut`] after the 5-second per-entry
+/// bound.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SelfcheckEntryOutcome {
-    /// Non-interactive read failed specifically because OS user interaction
-    /// or unlock confirmation is required.
+    /// Read-only probe failed specifically because OS user interaction or
+    /// unlock confirmation is required.
     InteractionRequired,
     /// Entry was silently readable without user interaction (bytes scrubbed).
     SilentlyReadable,
@@ -193,7 +199,7 @@ pub(crate) enum SelfcheckEntryOutcome {
     NotFound,
     /// OS credential backend binary or D-Bus session is unavailable.
     BackendUnavailable,
-    /// Keychain helper did not return before the non-interactive deadline.
+    /// Keychain helper did not return before the 5-second per-entry deadline.
     TimedOut,
     /// Helper failed to spawn, crashed, or exited with an unrecognized error.
     ProbeError,
@@ -216,9 +222,9 @@ pub(crate) trait NonInteractiveKeychainProbe {
     fn probe_entry_non_interactive(&self, entry: &str) -> SelfcheckEntryOutcome;
 }
 
-/// Result of `rsia serve` startup non-interactive OS keychain self-test across
+/// Result of `rsia serve` startup read-only OS keychain self-test across
 /// `rsia-admin:<namespace>` and `rsia-formal:<namespace>` (plan2:D-49,
-/// plan2:MT-13).
+/// plan2:MT-13, plan2:UV-34).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct StartupKeychainSelfcheck {
     pub namespace: String,
@@ -248,10 +254,11 @@ impl StartupKeychainSelfcheck {
     }
 }
 
-/// Runs the non-interactive startup self-test for both `rsia-admin:<namespace>`
-/// and `rsia-formal:<namespace>`. Passes if and only if both entries fail
-/// non-interactively with [`SelfcheckEntryOutcome::InteractionRequired`]
-/// (plan2:D-49, plan2:MT-13).
+/// Runs the startup read-only OS keychain self-test for both
+/// `rsia-admin:<namespace>` and `rsia-formal:<namespace>` without actively
+/// driving interaction. Passes if and only if both entries return
+/// [`SelfcheckEntryOutcome::InteractionRequired`] (plan2:D-49, plan2:MT-13,
+/// plan2:UV-34).
 pub(crate) fn run_startup_keychain_selfcheck<P: NonInteractiveKeychainProbe>(
     probe: &P,
     namespace: &str,
@@ -270,6 +277,22 @@ pub(crate) fn run_startup_keychain_selfcheck<P: NonInteractiveKeychainProbe>(
         formal_outcome,
         passed,
     }
+}
+
+/// Runs the startup OS keychain self-test and wires `(admin_digest_only,
+/// selfcheck.passed)` into [`evo_http::ReachabilityState`] for `rsia serve`
+/// alongside the formatted stderr registration JSON line (plan2:D-49,
+/// plan2:MT-13).
+pub(crate) fn load_serve_reachability_with_startup_selfcheck<P: NonInteractiveKeychainProbe>(
+    probe: &P,
+    namespace: &str,
+    admin_digest_only: bool,
+) -> (evo_http::ReachabilityState, String) {
+    let selfcheck = run_startup_keychain_selfcheck(probe, namespace);
+    let stderr_line = selfcheck.to_stderr_json_line(admin_digest_only);
+    let reachability = evo_http::ReachabilityState::load_from_env(namespace)
+        .with_presence_posture(admin_digest_only, selfcheck.passed);
+    (reachability, stderr_line)
 }
 
 pub(crate) struct KeychainWithEnvProvider<K, E> {

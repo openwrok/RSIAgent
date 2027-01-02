@@ -1,9 +1,11 @@
-//! Stand-in subprocess tests for `rsia serve` non-interactive startup OS
-//! keychain self-test and `self_approval_prevented` posture wiring
-//! (plan2:D-49, plan2:MT-13).
+//! Tests for `rsia serve` startup OS keychain self-test and
+//! `self_approval_prevented` posture wiring (plan2:D-49, plan2:MT-13,
+//! plan2:UV-34).
 //!
-//! Every test uses local fake shell scripts or in-memory probe stubs and never
-//! touches the host machine's real OS keychain.
+//! Stand-in tests use local fake shell scripts or in-memory probe stubs and
+//! never touch the host machine's real OS keychain. On Linux, the real
+//! `rsia serve` subprocess wiring test clears `DBUS_SESSION_BUS_ADDRESS` and
+//! `XDG_RUNTIME_DIR` so no real Secret Service backend is contacted.
 
 #[allow(dead_code)]
 #[path = "../src/manage_cli.rs"]
@@ -14,8 +16,8 @@ mod unix_selfcheck_tests {
     use super::manage_cli::{
         NonInteractiveKeychainProbe, OsKeychainBackend, SelfcheckEntryOutcome,
         formal_keychain_entry_name, keychain_entry_name,
-        probe_linux_keychain_entry_non_interactive, probe_macos_keychain_entry_non_interactive,
-        run_startup_keychain_selfcheck,
+        load_serve_reachability_with_startup_selfcheck, probe_linux_keychain_entry_non_interactive,
+        probe_macos_keychain_entry_non_interactive, run_startup_keychain_selfcheck,
     };
     use evo_core::{
         Context, Role,
@@ -886,5 +888,300 @@ mod unix_selfcheck_tests {
 
         server.abort();
         store.close().await;
+    }
+
+    #[test]
+    fn load_serve_reachability_with_startup_selfcheck_wires_presence_posture_and_stderr_json() {
+        let scratch = ScratchDir::new("serve-helper-wiring");
+        let ns = "ns_mt13_helper";
+
+        let fake_pass = write_executable_script(
+            scratch.path(),
+            "fake-helper-pass.sh",
+            "#!/bin/sh\nprintf 'User interaction is not allowed.\\n' >&2\nexit 36\n",
+        );
+        let (pass_reachability, pass_line) = load_serve_reachability_with_startup_selfcheck(
+            &MacosStandinProbe {
+                program: fake_pass,
+                timeout: Duration::from_secs(5),
+                parent_env: None,
+            },
+            ns,
+            true,
+        );
+        assert!(pass_reachability.admin_digest_only());
+        assert!(pass_reachability.startup_selfcheck_passed());
+
+        let parsed_pass: Value =
+            serde_json::from_str(&pass_line).expect("valid startup_keychain_selfcheck JSON");
+        assert_eq!(parsed_pass.as_object().map(serde_json::Map::len), Some(9));
+        assert_eq!(parsed_pass["event"], json!("startup_keychain_selfcheck"));
+        assert_eq!(parsed_pass["namespace"], json!(ns));
+        assert_eq!(
+            parsed_pass["admin_entry"],
+            json!(format!("rsia-admin:{ns}"))
+        );
+        assert_eq!(parsed_pass["admin_outcome"], json!("interaction_required"));
+        assert_eq!(
+            parsed_pass["formal_entry"],
+            json!(format!("rsia-formal:{ns}"))
+        );
+        assert_eq!(parsed_pass["formal_outcome"], json!("interaction_required"));
+        assert_eq!(parsed_pass["startup_selfcheck_passed"], json!(true));
+        assert_eq!(parsed_pass["admin_digest_only"], json!(true));
+        assert_eq!(parsed_pass["presence_verified_platforms"], json!([]));
+
+        let fake_missing = write_executable_script(
+            scratch.path(),
+            "fake-helper-missing.sh",
+            "#!/bin/sh\nexit 44\n",
+        );
+        let (fail_reachability, fail_line) = load_serve_reachability_with_startup_selfcheck(
+            &MacosStandinProbe {
+                program: fake_missing,
+                timeout: Duration::from_secs(5),
+                parent_env: None,
+            },
+            ns,
+            false,
+        );
+        assert!(!fail_reachability.admin_digest_only());
+        assert!(!fail_reachability.startup_selfcheck_passed());
+
+        let parsed_fail: Value =
+            serde_json::from_str(&fail_line).expect("valid startup_keychain_selfcheck JSON");
+        assert_eq!(parsed_fail.as_object().map(serde_json::Map::len), Some(9));
+        assert_eq!(parsed_fail["admin_outcome"], json!("not_found"));
+        assert_eq!(parsed_fail["formal_outcome"], json!("not_found"));
+        assert_eq!(parsed_fail["startup_selfcheck_passed"], json!(false));
+        assert_eq!(parsed_fail["admin_digest_only"], json!(false));
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod linux_real_serve_wiring_tests {
+    use evo_core::hash;
+    use evo_http::{CREDENTIAL_REACHABILITY_ENV, IDENTITIES_SCHEMA_V1};
+    use serde_json::{Value, json};
+    use std::{
+        fs::{self, File, Permissions},
+        io::Write as _,
+        os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+        path::{Path, PathBuf},
+        process::{Child, Command, Stdio},
+        sync::atomic::{AtomicU64, Ordering},
+        time::{Duration, SystemTime, UNIX_EPOCH},
+    };
+
+    const AUTH_ENV_KEYS_TO_CLEAR: [&str; 8] = [
+        "RSIA_AGENT_IDENTITIES_FILE",
+        "RSIA_HTTP_TOKEN",
+        "RSIA_HOST_TOKEN",
+        "RSIA_ADMIN_TOKEN",
+        "RSIA_ADMIN_TOKEN_SHA256",
+        "RSIA_EVALUATOR_TOKEN",
+        "RSIA_MANAGEMENT_TOKEN",
+        CREDENTIAL_REACHABILITY_ENV,
+    ];
+
+    struct ScratchDir(PathBuf);
+
+    impl ScratchDir {
+        fn new(label: &str) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "rsia-linux-selfcheck-{label}-{}-{}-{}",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&dir)
+                .expect("create private scratch dir");
+            Self(dir.canonicalize().expect("canonicalize scratch dir"))
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for ScratchDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct ServerChild(Child);
+
+    impl Drop for ServerChild {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn write_mode_file(path: &Path, bytes: &[u8], mode: u32) {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(mode)
+            .open(path)
+            .expect("create fixture file");
+        file.write_all(bytes).expect("write fixture file");
+        fs::set_permissions(path, Permissions::from_mode(mode)).expect("set file mode");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn linux_rsia_serve_emits_single_startup_selfcheck_json_and_reports_self_approval_prevented_false()
+     {
+        let scratch = ScratchDir::new("real-serve");
+        let data_dir = scratch.path().join("data");
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&data_dir)
+            .expect("create data dir");
+        let db_path = data_dir.join("rsia.sqlite3");
+        let ns = "ns_linux_selfcheck";
+
+        let admin_secret = format!("linux-real-serve-admin-{}", "0123456789abcdef");
+        let agent_secret = format!("linux-real-serve-agent-{}", "fedcba9876543210");
+        let admin_digest = hash(admin_secret.as_bytes());
+
+        let tok_agent = scratch.path().join("agent.token");
+        write_mode_file(&tok_agent, agent_secret.as_bytes(), 0o600);
+        let ids_path = scratch.path().join("identities.json");
+        write_mode_file(
+            &ids_path,
+            serde_json::to_string_pretty(&json!({
+                "schema": IDENTITIES_SCHEMA_V1,
+                "namespace": ns,
+                "identities": [{
+                    "actor": "agent-linux-selfcheck",
+                    "role": "agent",
+                    "token_file": tok_agent.to_str().expect("utf-8 token path"),
+                    "host_class": "claude-code",
+                    "ingress": "http"
+                }]
+            }))
+            .expect("serialize identities fixture")
+            .as_bytes(),
+            0o600,
+        );
+
+        let stderr_path = scratch.path().join("serve.stderr");
+        let stderr_file = File::create(&stderr_path).expect("create stderr log file");
+
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_rsia"));
+        cmd.current_dir(scratch.path())
+            .args(["serve", "--bind", "127.0.0.1:0", "--data"])
+            .arg(&db_path)
+            .args(["--namespace", ns])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(stderr_file));
+        for key in AUTH_ENV_KEYS_TO_CLEAR {
+            cmd.env_remove(key);
+        }
+        // Clear both D-Bus session discovery variables so the Linux startup
+        // probe returns BackendUnavailable without contacting any real keyring.
+        cmd.env_remove("DBUS_SESSION_BUS_ADDRESS")
+            .env_remove("XDG_RUNTIME_DIR")
+            .env("RSIA_AGENT_IDENTITIES_FILE", &ids_path)
+            .env("RSIA_ADMIN_TOKEN_SHA256", &admin_digest);
+
+        let mut server = ServerChild(cmd.spawn().expect("spawn rsia serve"));
+        let mut found = None;
+        for _ in 0..600 {
+            let raw = fs::read(&stderr_path).unwrap_or_default();
+            let text = String::from_utf8_lossy(&raw);
+            if let Some(addr) = text
+                .lines()
+                .find_map(|line| line.strip_prefix("rsia http listening on "))
+            {
+                found = Some(format!("http://{addr}"));
+                break;
+            }
+            if let Some(status) = server.0.try_wait().expect("poll rsia serve child") {
+                panic!("rsia serve exited early with {status:?}; stderr={text}");
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let base_url = found.unwrap_or_else(|| {
+            let text = fs::read_to_string(&stderr_path).unwrap_or_default();
+            panic!("rsia serve did not bind listening socket; stderr={text}");
+        });
+
+        let stderr_text = fs::read_to_string(&stderr_path).expect("read stderr log");
+        assert!(
+            !stderr_text.contains(&admin_secret),
+            "admin secret leaked to stderr"
+        );
+        assert!(
+            !stderr_text.contains(&agent_secret),
+            "agent secret leaked to stderr"
+        );
+
+        let mut selfcheck_records = Vec::new();
+        for line in stderr_text.lines() {
+            match serde_json::from_str::<Value>(line) {
+                Ok(val) => {
+                    if val.get("event") == Some(&json!("startup_keychain_selfcheck")) {
+                        selfcheck_records.push(val);
+                    }
+                }
+                Err(err) => {
+                    assert!(
+                        !line.contains("startup_keychain_selfcheck"),
+                        "startup_keychain_selfcheck line is not valid JSON ({err}): {line}"
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            selfcheck_records.len(),
+            1,
+            "expected exactly 1 startup_keychain_selfcheck JSON line on stderr; stderr={stderr_text}"
+        );
+        let record = &selfcheck_records[0];
+        let obj = record
+            .as_object()
+            .expect("startup_keychain_selfcheck record must be a JSON object");
+        assert_eq!(obj.len(), 9, "expected exact 9 fields; record={record}");
+        assert_eq!(record["event"], json!("startup_keychain_selfcheck"));
+        assert_eq!(record["namespace"], json!(ns));
+        assert_eq!(record["admin_entry"], json!(format!("rsia-admin:{ns}")));
+        assert_eq!(record["admin_outcome"], json!("backend_unavailable"));
+        assert_eq!(record["formal_entry"], json!(format!("rsia-formal:{ns}")));
+        assert_eq!(record["formal_outcome"], json!("backend_unavailable"));
+        assert_eq!(record["startup_selfcheck_passed"], json!(false));
+        assert_eq!(record["admin_digest_only"], json!(true));
+        assert_eq!(record["presence_verified_platforms"], json!([]));
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .expect("build reqwest client");
+        let resp = client
+            .get(format!("{base_url}/v2/health"))
+            .bearer_auth(&admin_secret)
+            .send()
+            .await
+            .expect("GET /v2/health");
+        assert_eq!(resp.status().as_u16(), 200);
+        let body: Value = resp.json().await.expect("parse /v2/health JSON");
+        assert_eq!(body["self_approval_prevented"], json!(false));
+        assert_eq!(
+            body["credential_reachability"]["status"],
+            json!("unmeasured")
+        );
+
+        drop(server);
     }
 }
