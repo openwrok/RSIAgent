@@ -550,4 +550,51 @@ Reference pre-release measurement (recorded on base commit `a898266cfbb66e5f6d95
 - Measured corpus: `1,000` distinct skills (`distinct_contents=1000`), `1,365` CJK characters (`4,095` bytes) per skill, `85`-character (`255`-byte) query, `100` samples, `hits=1000`.
 - Latency result: `p50_ms=35.445`, `p95_ms=38.172`, `p99_ms=39.07`, `max_ms=39.234`, `thresholds_met=true`.
 
+## Pre-release target-decoupling cross-build check
+
+Regular `cargo test` verifies the source-file pins (`target`, `generator`, `oracle`) and altered-snapshot refusal within one build, while cross-build report re-verification across unrelated source and workspace changes runs via `.github/workflows/target-decoupling-manual.yml` and `scripts/check_target_decoupling.py` (plan2:D-97, plan2:H2-14). Those cross-build steps do not run in CI; operators execute them manually during real-machine release acceptance and retain the verification output.
+
+### When required
+
+Run this check before cutting a release and whenever a change touches any path listed by `python3 scripts/check_target_decoupling.py --help` (`TRIGGER_PATHS`).
+
+### GitHub Actions manual workflow procedure
+
+1. Trigger `.github/workflows/target-decoupling-manual.yml` against the exact 40-character commit SHA (leave `only_case` blank for a full pre-release run; use `-f only_case=<case>` only when diagnosing a single case):
+
+   ```bash
+   gh workflow run target-decoupling-manual.yml -f rev=<40-char-commit-sha>
+   ```
+
+2. Wait for the run to finish and download its uploaded evidence artifact (`target-decoupling-manifest-<run-id>-<attempt>`):
+
+   ```bash
+   gh run list --workflow target-decoupling-manual.yml --limit 5
+   gh run view <run-id> --exit-status
+   gh run download <run-id> -n target-decoupling-manifest-<run-id>-1 -D ./decoupling-evidence
+   ```
+
+3. Verify the downloaded evidence directory `./decoupling-evidence` from the parent directory where `gh run download` was run (the manifest entries carry the `decoupling-evidence/` path prefix):
+   - `sha256sum -c decoupling-evidence/SHA256SUMS` exits `0` for both `decoupling-evidence/manifest.json` and `decoupling-evidence/results.txt`.
+   - `manifest.json` records `"source_commit": "<40-char-commit-sha>"`, `"only_case": null`, `"exit_code": 0`, and `"case_results"` equal to the nine lines in `results.txt`:
+     - `ok: build`
+     - `ok: hosts`
+     - `ok: storage`
+     - `ok: member`
+     - `ok: snapshot-extra`
+     - `ok: snapshot-reorder`
+     - `ok: pin-target`
+     - `ok: pin-generator`
+     - `ok: pin-oracle`
+
+### Local offline verification
+
+On a non-root machine with the pinned Rust toolchain (`1.98.1`), Python `3.12`, and pre-fetched locked dependencies:
+
+```bash
+cargo fetch --locked
+python3 scripts/check_target_decoupling.py . --rev <40-char-commit-sha>
+```
+
+Pass `--target-dir <path>` to place temporary Cargo build artifacts on a separate volume when local disk space is tight. A passing run exits `0` and prints the same nine `ok: <case>` lines to stdout.
 

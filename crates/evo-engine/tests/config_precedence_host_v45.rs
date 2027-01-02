@@ -42,6 +42,53 @@ fn owned_reference_executes_generator_issuer_parser() {
             }
         }
     }
+    let check_selector = task(
+        TEMPLATES[0],
+        Layers::L3,
+        KeyType::S,
+        Placement::E,
+        Seed::One,
+    );
+    for seam in [
+        evo_storage::SnapshotSeam::ExtraFile,
+        evo_storage::SnapshotSeam::ReorderLayers,
+    ] {
+        let _guard = evo_storage::install_snapshot_seam(seam);
+        assert!(
+            matches!(
+                run_owned_config_reference(check_selector),
+                Err(OwnedWorkspaceError::Identity(
+                    "snapshot layer order differs"
+                ))
+            ),
+            "altered snapshot seam {seam:?} must be refused"
+        );
+    }
+    assert!(run_owned_config_reference(check_selector).is_ok());
+}
+
+#[test]
+fn altered_workspace_snapshots_are_refused_without_an_answer() {
+    let _serial = SERIAL.lock().unwrap();
+    for layers in [Layers::L2, Layers::L3] {
+        let selector = task(TEMPLATES[0], layers, KeyType::S, Placement::E, Seed::One);
+        for seam in [
+            evo_storage::SnapshotSeam::ExtraFile,
+            evo_storage::SnapshotSeam::ReorderLayers,
+        ] {
+            let _guard = evo_storage::install_snapshot_seam(seam);
+            assert!(
+                matches!(
+                    run_owned_config_reference(selector),
+                    Err(OwnedWorkspaceError::Identity(
+                        "snapshot layer order differs"
+                    ))
+                ),
+                "layers={layers:?} seam={seam:?} must refuse without an answer"
+            );
+        }
+        assert!(run_owned_config_reference(selector).is_ok());
+    }
 }
 #[test]
 fn priority_and_missing_key_use_actual_files() {
