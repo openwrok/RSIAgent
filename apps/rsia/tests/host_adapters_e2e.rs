@@ -601,6 +601,15 @@ await hooks["experimental.chat.system.transform"]({ sessionID: "oc-e2e-1" }, out
 assert.strictEqual(out.system, systemArr, "in-place mutation required");
 assert.equal(out.system.length, 2);
 assert.ok(out.system[1].includes("<rsia_memory_context"));
+// Second model call in the same turn reuses cached context without re-running recall.
+const out2 = { system: ["Base prompt 2"] };
+await hooks["experimental.chat.system.transform"]({ sessionID: "oc-e2e-1" }, out2);
+assert.equal(out2.system.length, 2);
+assert.equal(out2.system[1], out.system[1]);
+// Missing sessionID must not inherit oc-e2e-1's cached recall.
+const outMissing = { system: ["Base missing"] };
+await hooks["experimental.chat.system.transform"]({}, outMissing);
+assert.deepEqual(outMissing.system, ["Base missing"]);
 
 await hooks["tool.execute.after"](
   { tool: "bash", sessionID: "oc-e2e-1", callID: "oc-c1", args: { command: "cargo test" } },

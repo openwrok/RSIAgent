@@ -1055,6 +1055,38 @@ fn mcp_config_cli_unavailable_and_reject_exit_codes_with_empty_stdout() {
         );
     }
 
+    // Multiple scopes with write hooks (`--host-token-file` + `--part hooks`) are valid flags
+    // (capture omits `--scope` and emits a stderr notice once hooks activate); while
+    // `HOOKS_AVAILABLE == false`, public CLI exits 1 with `hooks_not_available_before_v2`.
+    let multi_scope_hooks = rsia_cmd(&scratch)
+        .args([
+            "mcp-config",
+            "--tool",
+            "claude-code",
+            "--part",
+            "hooks",
+            "--endpoint",
+            "http://127.0.0.1:7788",
+            "--token-file",
+            "/tmp/t",
+            "--host-token-file",
+            "/tmp/h",
+            "--state-dir",
+            "/tmp/s",
+            "--scope",
+            "team:a",
+            "--scope",
+            "team:b",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(multi_scope_hooks.status.code(), Some(1));
+    assert!(multi_scope_hooks.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&multi_scope_hooks.stderr)
+            .contains("hooks_not_available_before_v2")
+    );
+
     // Exit 2 (invalid flags / endpoints / combinations), stdout always empty.
     let exit2_cases: Vec<Vec<&str>> = vec![
         // Unknown tool.
@@ -1156,26 +1188,6 @@ fn mcp_config_cli_unavailable_and_reject_exit_codes_with_empty_stdout() {
             "/tmp/t",
             "--opencode-generation",
             "v3",
-        ],
-        // Multiple scopes with write hooks (`--host-token-file` + `--part hooks`) must exit 2 before exit 1.
-        vec![
-            "mcp-config",
-            "--tool",
-            "claude-code",
-            "--part",
-            "hooks",
-            "--endpoint",
-            "http://127.0.0.1:7788",
-            "--token-file",
-            "/tmp/t",
-            "--host-token-file",
-            "/tmp/h",
-            "--state-dir",
-            "/tmp/s",
-            "--scope",
-            "team:a",
-            "--scope",
-            "team:b",
         ],
         // Reserved `sess:` scope prefix.
         vec![
