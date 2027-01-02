@@ -1894,7 +1894,12 @@ impl Store {
     /// of `source_revoked`) and the transport is stored as its redaction. A request
     /// that names no source has no source to judge. The cleanup rescan, which finds a
     /// call by the closure its request names, still redacts what the call holds. A
-    /// reference that exists but cannot be read fails the settlement with `Internal`
+    /// pre-existing reference that exceeds `MAX_BUDGET_CALL_REF_BYTES` does not block
+    /// settling an already-dispatched call: the charge is booked and the reservation
+    /// released, and the response is blocked as `source_revoked` when the persisted
+    /// request names a revoked source or as `budget_sources_unverifiable` otherwise
+    /// (with the transport stored as its redaction). A reference within the size
+    /// limit that exists but cannot be decoded fails the settlement with `Internal`
     /// and writes nothing, like the dispatch: the call stays dispatched and its cost
     /// can still be reconciled (`reconcile_budget_call_cost`).
     pub async fn settle_model_budget_call(
@@ -1974,7 +1979,7 @@ impl Store {
                 false,
                 !typed_budget::call_sources_live_in_tx(&mut tx, &call).await?,
             ),
-            E16CallMode::Legacy => match legacy_call_sources(&mut tx, &call).await? {
+            E16CallMode::Legacy => match legacy_settlement_sources(&mut tx, &call).await? {
                 LegacyCallSources::Named(source_ids) => {
                     let roots: Vec<_> = source_ids.iter().map(|id| ("run", id.as_str())).collect();
                     let status =
@@ -3156,7 +3161,22 @@ impl Session {
             return Ok(None);
         };
         require_call_access(&mut self.tx, ctx, &call).await?;
-        registered_source_ids(&mut self.tx, &call).await
+        match registered_call_source_ids(
+            &mut self.tx,
+            &call.namespace,
+            &call.billing_scope,
+            &call.call_id,
+        )
+        .await?
+        {
+            RegisteredCallSources::Missing => Ok(None),
+            RegisteredCallSources::Named(source_ids)
+            | RegisteredCallSources::Unqualified(source_ids) => Ok(Some(source_ids)),
+            RegisteredCallSources::Oversized if call.state != BudgetCallState::Reserved => Ok(None),
+            RegisteredCallSources::Oversized | RegisteredCallSources::Undecodable => {
+                Err(Error::Internal)
+            }
+        }
     }
 
     /// Returns whether the budget call's registered source closure is revoked
@@ -3180,11 +3200,25 @@ impl Session {
         {
             return Ok(true);
         }
-        match legacy_call_sources(&mut self.tx, &call).await? {
-            LegacyCallSources::Named(ids) => {
+        match registered_call_source_ids(
+            &mut self.tx,
+            &call.namespace,
+            &call.billing_scope,
+            &call.call_id,
+        )
+        .await?
+        {
+            RegisteredCallSources::Named(ids) | RegisteredCallSources::Unqualified(ids) => {
                 source_closure_blocked(&mut self.tx, ctx.namespace(), &ids).await
             }
-            LegacyCallSources::Unverifiable => Ok(false),
+            RegisteredCallSources::Missing => match request_legacy_call_sources(&call) {
+                LegacyCallSources::Named(ids) => {
+                    source_closure_blocked(&mut self.tx, ctx.namespace(), &ids).await
+                }
+                LegacyCallSources::Unverifiable => Ok(false),
+            },
+            RegisteredCallSources::Oversized => Ok(true),
+            RegisteredCallSources::Undecodable => Err(Error::Internal),
         }
     }
 
@@ -4403,25 +4437,18 @@ pub(crate) async fn index_budget_call_ref_in_tx(
         source_ids,
     };
     let body = serde_json::to_string(&reference).map_err(internal)?;
-    let old: Option<String> = sqlx::query_scalar(
-        "SELECT body FROM objects WHERE namespace=? AND kind='artifact' AND id=?",
-    )
-    .bind(ctx.namespace())
-    .bind(&reference.id)
-    .fetch_optional(&mut **tx)
-    .await
-    .map_err(internal)?;
-    if let Some(old) = old {
-        if old.len() > MAX_BUDGET_CALL_REF_BYTES {
-            return Ok(None);
+    match load_budget_call_ref_body_bounded(tx, ctx.namespace(), &reference.id).await? {
+        StoredBudgetCallRefBody::Oversized => return Ok(None),
+        StoredBudgetCallRefBody::WithinLimit(old) => {
+            let Ok(old_ref) = serde_json::from_str::<BudgetCallRef>(&old) else {
+                return Ok(None);
+            };
+            if old_ref != reference {
+                return Ok(None);
+            }
+            return Ok(Some(old_ref));
         }
-        let Ok(old_ref) = serde_json::from_str::<BudgetCallRef>(&old) else {
-            return Ok(None);
-        };
-        if old_ref != reference {
-            return Ok(None);
-        }
-        return Ok(Some(old_ref));
+        StoredBudgetCallRefBody::Missing => {}
     }
     if body.len() > MAX_BUDGET_CALL_REF_BYTES {
         return Ok(None);
@@ -6685,23 +6712,16 @@ async fn ensure_budget_call_ref_typed(
         source_ids,
     };
     let body = serde_json::to_string(&reference).map_err(internal)?;
-    let old: Option<String> = sqlx::query_scalar(
-        "SELECT body FROM objects WHERE namespace=? AND kind='artifact' AND id=?",
-    )
-    .bind(ctx.namespace())
-    .bind(&reference.id)
-    .fetch_optional(&mut **tx)
-    .await
-    .map_err(internal)?;
-    if let Some(old) = old {
-        if old.len() > MAX_BUDGET_CALL_REF_BYTES {
-            return Err(Error::Internal);
+    match load_budget_call_ref_body_bounded(tx, ctx.namespace(), &reference.id).await? {
+        StoredBudgetCallRefBody::Oversized => return Err(Error::Internal),
+        StoredBudgetCallRefBody::WithinLimit(old) => {
+            let old: BudgetCallRef = serde_json::from_str(&old).map_err(internal)?;
+            if old != reference {
+                return Ok(Err(BudgetPreDispatchRefusal::SourceClosureChanged));
+            }
+            return Ok(Ok(old));
         }
-        let old: BudgetCallRef = serde_json::from_str(&old).map_err(internal)?;
-        if old != reference {
-            return Ok(Err(BudgetPreDispatchRefusal::SourceClosureChanged));
-        }
-        return Ok(Ok(old));
+        StoredBudgetCallRefBody::Missing => {}
     }
     if body.len() > MAX_BUDGET_CALL_REF_BYTES {
         return Ok(Err(BudgetPreDispatchRefusal::InvalidRequest {
@@ -6968,6 +6988,63 @@ pub(crate) async fn verified_call_for_budget_ref_in_tx(
     })
 }
 
+enum StoredBudgetCallRefBody {
+    Missing,
+    Oversized,
+    WithinLimit(String),
+}
+
+/// Checks the UTF-8 byte length of a stored `rsia.budget_call_ref.v1` body in
+/// SQL before returning its text, avoiding loading oversized rows into memory
+/// (`plan2:D-124`).
+async fn load_budget_call_ref_body_bounded(
+    tx: &mut Transaction<'_, Sqlite>,
+    namespace: &str,
+    ref_id: &str,
+) -> Result<StoredBudgetCallRefBody> {
+    let max_bytes = i64::try_from(MAX_BUDGET_CALL_REF_BYTES).map_err(|_| Error::Internal)?;
+    let row: Option<(i64, Option<String>)> = sqlx::query_as(
+        "SELECT length(CAST(body AS BLOB)),
+                CASE WHEN length(CAST(body AS BLOB)) <= ? THEN body END
+         FROM objects WHERE namespace=? AND kind='artifact' AND id=?",
+    )
+    .bind(max_bytes)
+    .bind(namespace)
+    .bind(ref_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(internal)?;
+    match row {
+        None => Ok(StoredBudgetCallRefBody::Missing),
+        Some((byte_len, Some(body))) if byte_len <= max_bytes => {
+            Ok(StoredBudgetCallRefBody::WithinLimit(body))
+        }
+        Some(_) => Ok(StoredBudgetCallRefBody::Oversized),
+    }
+}
+
+/// Returns whether an existing `objects` row for `ref_id` exceeds
+/// `MAX_BUDGET_CALL_REF_BYTES` without loading its body into memory
+/// (`plan2:D-124`).
+pub(crate) async fn budget_call_ref_exceeds_limit_in_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    namespace: &str,
+    ref_id: &str,
+) -> Result<bool> {
+    let max_bytes = i64::try_from(MAX_BUDGET_CALL_REF_BYTES).map_err(|_| Error::Internal)?;
+    let exceeds: Option<i64> = sqlx::query_scalar(
+        "SELECT length(CAST(body AS BLOB)) > ?
+         FROM objects WHERE namespace=? AND kind='artifact' AND id=?",
+    )
+    .bind(max_bytes)
+    .bind(namespace)
+    .bind(ref_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(internal)?;
+    Ok(exceeds.is_some_and(|flag| flag != 0))
+}
+
 pub(crate) async fn registered_call_source_ids(
     tx: &mut Transaction<'_, Sqlite>,
     namespace: &str,
@@ -6976,16 +7053,10 @@ pub(crate) async fn registered_call_source_ids(
 ) -> Result<RegisteredCallSources> {
     let digest = fingerprint(&("rsia.budget_call_ref.v1", namespace, billing_scope, call_id))?;
     let expected_id = format!("budget-ref-{}", &digest[..32]);
-    let body: Option<String> = sqlx::query_scalar(
-        "SELECT body FROM objects WHERE namespace=? AND kind='artifact' AND id=?",
-    )
-    .bind(namespace)
-    .bind(&expected_id)
-    .fetch_optional(&mut **tx)
-    .await
-    .map_err(internal)?;
-    let Some(body) = body else {
-        return Ok(RegisteredCallSources::Missing);
+    let body = match load_budget_call_ref_body_bounded(tx, namespace, &expected_id).await? {
+        StoredBudgetCallRefBody::Missing => return Ok(RegisteredCallSources::Missing),
+        StoredBudgetCallRefBody::Oversized => return Ok(RegisteredCallSources::Oversized),
+        StoredBudgetCallRefBody::WithinLimit(body) => body,
     };
     Ok(
         match parse_budget_call_ref_body(
@@ -7009,8 +7080,8 @@ pub(crate) async fn registered_call_source_ids(
 /// The source closure registered for `call` when it was reserved
 /// (`registered_call_source_ids`), or `None` when there is no reference
 /// (`legacy_call_sources` reads the request of such a call). A reference that does
-/// not decode or exceeds `MAX_BUDGET_CALL_REF_BYTES` fails the dispatch and the
-/// settlement with `Internal`, as it does in `ensure_budget_call_ref`: it is
+/// not decode or exceeds `MAX_BUDGET_CALL_REF_BYTES` fails reservation replay and
+/// new dispatches with `Internal`, as it does in `ensure_budget_call_ref`: it is
 /// neither trusted nor guessed at.
 async fn registered_source_ids(
     tx: &mut Transaction<'_, Sqlite>,
@@ -7033,16 +7104,26 @@ async fn registered_source_ids(
 enum LegacyCallSources {
     /// Judged with their complete closure (`source_closure_blocked`).
     Named(Vec<String>),
-    /// The reference is missing and the request cannot be read for a closure:
-    /// whether the call is free of a revoked source cannot be told.
+    /// The reference is missing (or oversized on post-dispatch settlement) and
+    /// the closure cannot be verified as free of revoked sources.
     Unverifiable,
 }
 
-/// The sources of a legacy call: its registered closure when it has a budget call
-/// reference; otherwise the closure its persisted request names, read by the one
-/// reader the revocation cleanup reads request bodies with
-/// (`budget_request_source_ids`), so the gates and the cleanup accept the same
-/// schemas and read the same fields.
+fn request_legacy_call_sources(call: &BudgetCallRecord) -> LegacyCallSources {
+    let Some(request) = &call.request_artifact else {
+        return LegacyCallSources::Named(Vec::new());
+    };
+    match budget_request_source_ids(&request.schema_version, &request.body) {
+        BudgetRequestSources::Named(source_ids) => LegacyCallSources::Named(source_ids),
+        BudgetRequestSources::Unknown(_) => LegacyCallSources::Unverifiable,
+    }
+}
+
+/// The sources of a legacy call on pre-dispatch paths: its registered closure
+/// when it has a budget call reference; otherwise the closure its persisted
+/// request names, read by the one reader the revocation cleanup reads request
+/// bodies with (`budget_request_source_ids`), so the gates and the cleanup
+/// accept the same schemas and read the same fields.
 ///
 /// Every production reservation registers a closure, so a reference missing there
 /// was lost or deleted, and it must not shrink the closure to nothing (plan §7.2.1:
@@ -7061,15 +7142,40 @@ async fn legacy_call_sources(
     if let Some(source_ids) = registered_source_ids(tx, call).await? {
         return Ok(LegacyCallSources::Named(source_ids));
     }
-    let Some(request) = &call.request_artifact else {
-        return Ok(LegacyCallSources::Named(Vec::new()));
-    };
-    Ok(
-        match budget_request_source_ids(&request.schema_version, &request.body) {
-            BudgetRequestSources::Named(source_ids) => LegacyCallSources::Named(source_ids),
-            BudgetRequestSources::Unknown(_) => LegacyCallSources::Unverifiable,
-        },
-    )
+    Ok(request_legacy_call_sources(call))
+}
+
+/// Post-dispatch settlement source lookup for legacy calls (`plan2:D-124`).
+/// The `MAX_BUDGET_CALL_REF_BYTES` cap blocks new reservations and new
+/// dispatches only; an already-dispatched legacy call whose pre-existing
+/// reference exceeds the cap must still settle so its real cost is booked and
+/// its reservation is released. Because the oversized reference is never loaded
+/// into memory, settlement checks the persisted request for a revoked source
+/// and otherwise treats the closure as `Unverifiable` (fail-closed: charge
+/// booked, response blocked, transport redacted).
+async fn legacy_settlement_sources(
+    tx: &mut Transaction<'_, Sqlite>,
+    call: &BudgetCallRecord,
+) -> Result<LegacyCallSources> {
+    match registered_call_source_ids(tx, &call.namespace, &call.billing_scope, &call.call_id)
+        .await?
+    {
+        RegisteredCallSources::Named(source_ids)
+        | RegisteredCallSources::Unqualified(source_ids) => {
+            Ok(LegacyCallSources::Named(source_ids))
+        }
+        RegisteredCallSources::Missing => Ok(request_legacy_call_sources(call)),
+        RegisteredCallSources::Oversized => {
+            if let LegacyCallSources::Named(source_ids) = request_legacy_call_sources(call)
+                && !source_ids.is_empty()
+                && source_closure_blocked(tx, &call.namespace, &source_ids).await?
+            {
+                return Ok(LegacyCallSources::Named(source_ids));
+            }
+            Ok(LegacyCallSources::Unverifiable)
+        }
+        RegisteredCallSources::Undecodable => Err(Error::Internal),
+    }
 }
 
 /// The refusal of the dispatch, and the reason a response is blocked with and a
@@ -8027,6 +8133,100 @@ mod budget_call_ref_limit_tests {
         .await
         .unwrap();
         assert_eq!(after_body, before_body);
+
+        store.close().await;
+    }
+
+    /// `load_budget_call_ref_body_bounded` and `budget_call_ref_exceeds_limit_in_tx`
+    /// check UTF-8 byte length in SQL (`length(CAST(body AS BLOB))`) so rows at
+    /// `MAX_BUDGET_CALL_REF_BYTES` load cleanly while ASCII `+1` byte and
+    /// multi-byte UTF-8 bodies exceeding `MAX_BUDGET_CALL_REF_BYTES` bytes
+    /// (even with fewer Unicode characters than the byte cap) return
+    /// `Oversized` / `true` without loading the body (`plan2:D-124`).
+    #[tokio::test]
+    async fn sql_byte_length_check_guards_ascii_and_multibyte_utf8_budget_refs() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("rsia.sqlite3")).await.unwrap();
+        let ns = "n";
+
+        let exact_id = "budget-ref-00000000000000000000000000000001";
+        let exact_body = format!("\"{}\"", "a".repeat(MAX_BUDGET_CALL_REF_BYTES - 2));
+        assert_eq!(exact_body.len(), MAX_BUDGET_CALL_REF_BYTES);
+        let over_ascii_id = "budget-ref-00000000000000000000000000000002";
+        let over_ascii_body = format!("\"{}\"", "a".repeat(MAX_BUDGET_CALL_REF_BYTES - 1));
+        assert_eq!(over_ascii_body.len(), MAX_BUDGET_CALL_REF_BYTES + 1);
+        // 2-byte UTF-8 character (`\u{00e9}`): character count is below the cap
+        // while UTF-8 byte count exceeds `MAX_BUDGET_CALL_REF_BYTES`.
+        let over_utf8_id = "budget-ref-00000000000000000000000000000003";
+        let over_utf8_body = format!("\"{}\"", "\u{00e9}".repeat(MAX_BUDGET_CALL_REF_BYTES / 2));
+        assert!(over_utf8_body.chars().count() < MAX_BUDGET_CALL_REF_BYTES);
+        assert!(over_utf8_body.len() > MAX_BUDGET_CALL_REF_BYTES);
+
+        for (id, body) in [
+            (exact_id, &exact_body),
+            (over_ascii_id, &over_ascii_body),
+            (over_utf8_id, &over_utf8_body),
+        ] {
+            sqlx::query(
+                "INSERT INTO objects(namespace,kind,id,owner,body) VALUES(?,'artifact',?,'broker',?)",
+            )
+            .bind(ns)
+            .bind(id)
+            .bind(body)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        }
+
+        let mut tx = store.pool.begin().await.unwrap();
+        assert!(matches!(
+            load_budget_call_ref_body_bounded(&mut tx, ns, "budget-ref-missing")
+                .await
+                .unwrap(),
+            StoredBudgetCallRefBody::Missing
+        ));
+        assert!(
+            !budget_call_ref_exceeds_limit_in_tx(&mut tx, ns, "budget-ref-missing")
+                .await
+                .unwrap()
+        );
+
+        assert!(matches!(
+            load_budget_call_ref_body_bounded(&mut tx, ns, exact_id)
+                .await
+                .unwrap(),
+            StoredBudgetCallRefBody::WithinLimit(ref s) if s.len() == MAX_BUDGET_CALL_REF_BYTES
+        ));
+        assert!(
+            !budget_call_ref_exceeds_limit_in_tx(&mut tx, ns, exact_id)
+                .await
+                .unwrap()
+        );
+
+        assert!(matches!(
+            load_budget_call_ref_body_bounded(&mut tx, ns, over_ascii_id)
+                .await
+                .unwrap(),
+            StoredBudgetCallRefBody::Oversized
+        ));
+        assert!(
+            budget_call_ref_exceeds_limit_in_tx(&mut tx, ns, over_ascii_id)
+                .await
+                .unwrap()
+        );
+
+        assert!(matches!(
+            load_budget_call_ref_body_bounded(&mut tx, ns, over_utf8_id)
+                .await
+                .unwrap(),
+            StoredBudgetCallRefBody::Oversized
+        ));
+        assert!(
+            budget_call_ref_exceeds_limit_in_tx(&mut tx, ns, over_utf8_id)
+                .await
+                .unwrap()
+        );
+        tx.commit().await.unwrap();
 
         store.close().await;
     }

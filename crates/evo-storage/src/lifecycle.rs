@@ -1285,58 +1285,73 @@ impl LifecycleStore {
             && formal_caught_up
             && !closure_is_open(tx, ctx, job_id, &status.source, edge_page_limit, now).await?
         {
-            let oversized_refs: Vec<String> = sqlx::query_scalar(
-                "SELECT node_id FROM revoke_cleanup_frontier
-                 WHERE namespace=? AND job_id=? AND node_kind='__oversized_budget_ref'
-                 ORDER BY seq ASC",
+            let current_state: String = sqlx::query_scalar(
+                "SELECT state FROM revoke_cleanup_jobs WHERE namespace=? AND job_id=?",
             )
             .bind(ctx.namespace())
             .bind(job_id)
-            .fetch_all(&mut **tx)
+            .fetch_one(&mut **tx)
             .await
             .map_err(internal)?;
-            if !oversized_refs.is_empty() {
-                for failed_id in oversized_refs {
-                    let target_kind = if failed_id.starts_with("budget-ref-") {
-                        "artifact"
-                    } else {
-                        "reservation"
-                    };
-                    mark_unknown_scope(
-                        tx,
-                        ctx,
-                        job_id,
-                        &TypedObjectRef {
-                            kind: target_kind.into(),
-                            id: failed_id,
-                        },
-                        "blocked_unknown_scope:budget_call_ref_binding",
-                        now,
-                    )
-                    .await?;
-                }
-            } else {
-                let completed = sqlx::query(
-                    "UPDATE revoke_cleanup_jobs SET state='complete',last_error=NULL,updated_at=?
-                     WHERE namespace=? AND job_id=? AND state='running'",
+            if current_state == "running" {
+                let oversized_refs: Vec<String> = sqlx::query_scalar(
+                    "SELECT node_id FROM revoke_cleanup_frontier
+                     WHERE namespace=? AND job_id=? AND node_kind='__oversized_budget_ref'
+                     ORDER BY seq ASC",
                 )
-                .bind(now)
                 .bind(ctx.namespace())
                 .bind(job_id)
-                .execute(&mut **tx)
+                .fetch_all(&mut **tx)
                 .await
                 .map_err(internal)?;
-                if completed.rows_affected() == 1 {
-                    insert_cleanup_event(
-                        tx,
-                        ctx.namespace(),
-                        job_id,
-                        None,
-                        "cleanup_complete",
-                        now,
-                        json!({}),
+                if !oversized_refs.is_empty() {
+                    // Persistent `__oversized_budget_ref` sentinels never clear
+                    // automatically: even if the oversized `budget-ref-*` row is
+                    // later repaired manually and an Admin retries the job, these
+                    // sentinels remain and keep the job `Failed` rather than
+                    // transitioning it to `Complete`.
+                    for failed_id in oversized_refs {
+                        let target_kind = if failed_id.starts_with("budget-ref-") {
+                            "artifact"
+                        } else {
+                            "reservation"
+                        };
+                        mark_unknown_scope(
+                            tx,
+                            ctx,
+                            job_id,
+                            &TypedObjectRef {
+                                kind: target_kind.into(),
+                                id: failed_id,
+                            },
+                            "blocked_unknown_scope:budget_call_ref_binding",
+                            now,
+                        )
+                        .await?;
+                    }
+                } else {
+                    let completed = sqlx::query(
+                        "UPDATE revoke_cleanup_jobs SET state='complete',last_error=NULL,updated_at=?
+                         WHERE namespace=? AND job_id=? AND state='running'",
                     )
-                    .await?;
+                    .bind(now)
+                    .bind(ctx.namespace())
+                    .bind(job_id)
+                    .execute(&mut **tx)
+                    .await
+                    .map_err(internal)?;
+                    if completed.rows_affected() == 1 {
+                        insert_cleanup_event(
+                            tx,
+                            ctx.namespace(),
+                            job_id,
+                            None,
+                            "cleanup_complete",
+                            now,
+                            json!({}),
+                        )
+                        .await?;
+                    }
                 }
             }
         }
@@ -1804,6 +1819,10 @@ pub(crate) enum BudgetRequestSources {
 /// to transition to `Failed` (`blocked_unknown_scope:budget_call_ref_binding`)
 /// only after the current sweep finishes redacting all remaining reachable
 /// frontier nodes and late budget calls (`plan2:D-124`).
+///
+/// Once written, `__oversized_budget_ref` sentinels do not auto-clear: manually
+/// repairing the oversized reference row and retrying the job as Admin will
+/// still keep the job in `Failed` and will not turn it `Complete`.
 async fn record_oversized_budget_ref_sentinel(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     ctx: &Context,
@@ -4868,6 +4887,16 @@ async fn cleanup_node_content(
     }
     // Its content is in the memory tables, which `revoke_memory_page` cleans.
     if node.kind == "memory_record" {
+        return Ok(());
+    }
+    if node.kind == "artifact"
+        && node.id.starts_with("budget-ref-")
+        && crate::budget::budget_call_ref_exceeds_limit_in_tx(tx, ctx.namespace(), &node.id).await?
+    {
+        // Check byte length in SQL before reading the body into memory; defer
+        // marking the job `Failed` until the sweep finishes redacting reachable
+        // request bodies and late calls (`plan2:D-124`).
+        record_oversized_budget_ref_sentinel(tx, ctx, job_id, &node.id, now).await?;
         return Ok(());
     }
     let (body, value, owner) = match load_node_object(tx, ctx, node).await? {
