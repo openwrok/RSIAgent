@@ -5777,9 +5777,13 @@ pub(crate) async fn write_formal_report_environment_signature_in_session(
         delivery_environment_digest: None,
     };
     let sig_ctx = Context::new(ctx.namespace(), &ticket.evaluator_actor, Role::Evaluator)?;
-    if let Some(prev_digest) = prior_early_report_digest
-        && s.object_row(&sig_ctx, "artifact", &sig_id).await?.is_some()
-    {
+    if let Some(prev_digest) = prior_early_report_digest {
+        if s.object_row(&sig_ctx, "artifact", &sig_id).await?.is_none() {
+            // Pre-upgrade early-stopped reports recorded without an environment
+            // signature are never backfilled on late-receipt re-derivation
+            // (plan2:D-87, plan2:AM-52).
+            return Ok(None);
+        }
         let existing: EnvironmentSignatureV1 =
             attested_read(s, &sig_ctx, "artifact", &sig_id, Role::Evaluator).await?;
         existing.validate_schema_invariants()?;
@@ -87280,6 +87284,124 @@ mod finalize_environment_signature_tests {
         }
         let backfilled_views = list_reports_map().await;
         check_views(&backfilled_views);
+
+        // --- SECTION 2c: Pre-upgrade EarlyStopped report without signature MUST NOT be backfilled
+        // on late-receipt re-derivation (plan2:D-87, plan2:AM-52) ---
+        crate::boxed(|| async {
+            let t_pre_ms = base_clock_ms + 19_000;
+            clock_ms.store(t_pre_ms, std::sync::atomic::Ordering::SeqCst);
+            let (tk_es_pre, _) = make_ticket_for(
+                "m-es-pre",
+                "scope-m-es-pre",
+                "ctrl-m-es-pre",
+                &cid_main,
+                &bundle_main.digest,
+                &sbr_main.baseline_bundle_digest,
+                crate::streaming_evaluator::EvaluationEvidenceScope::RegisteredExternalHost,
+            )
+            .await;
+            let (pre_r1_c, pre_r1_b) = run_target_pair(
+                &tk_es_pre.id,
+                "m-es-pre",
+                "r1",
+                r#"{"answer":"ok"}"#,
+                r#"{"answer":"ok"}"#,
+                Some("model-v3"),
+                Some("model-v3"),
+            )
+            .await;
+            let (pre_a0_c, pre_a0_b) = run_target_pair(
+                &tk_es_pre.id,
+                "m-es-pre",
+                "a0",
+                r#"{"answer":"wrong"}"#,
+                r#"{"answer":"ok"}"#,
+                Some("model-v3"),
+                Some("model-v3"),
+            )
+            .await;
+            let (cg_pre_es, _) = send_wire_with(
+                service.clone(),
+                store.clone(),
+                grader_peer.clone(),
+                grader_secret,
+                FormalOperatorCommand::CommitGrade {
+                    ticket_id: tk_es_pre.id.clone(),
+                    target_id: "a0".into(),
+                    candidate_execution_receipt_id: pre_a0_c,
+                    baseline_execution_receipt_id: pre_a0_b,
+                    client_code_digest: host.grader_code_digest.clone(),
+                    client_workspace: host.grader_workspace.clone(),
+                },
+            )
+            .await;
+            let cg_pre_resp: CommitGradeResponse =
+                serde_json::from_value(cg_pre_es.unwrap()).unwrap();
+            assert_eq!(cg_pre_resp.ticket_lifecycle, TicketLifecycle::EarlyStopped);
+            let pre_env_id = environment_signature_id("formal_report", &tk_es_pre.id).unwrap();
+            // Simulate a pre-upgrade EarlyStopped report stored with no envsig artifact and
+            // unrecorded view_report_index attribution before a late CommitGrade re-derives it.
+            {
+                let mut conn: evo_storage::sqlx::SqliteConnection =
+                    <evo_storage::sqlx::SqliteConnection as evo_storage::sqlx::Connection>::connect(
+                        &format!("sqlite://{}", db_path.display()),
+                    )
+                    .await
+                    .unwrap();
+                evo_storage::sqlx::query(
+                    "DELETE FROM objects WHERE namespace='n' AND kind='artifact' AND id=?",
+                )
+                .bind(&pre_env_id)
+                .execute(&mut conn)
+                .await
+                .unwrap();
+                evo_storage::sqlx::query(
+                    "DELETE FROM view_report_index WHERE namespace='n' AND report_id=?",
+                )
+                .bind(&tk_es_pre.id)
+                .execute(&mut conn)
+                .await
+                .unwrap();
+                <evo_storage::sqlx::SqliteConnection as evo_storage::sqlx::Connection>::close(conn)
+                    .await
+                    .unwrap();
+            }
+            clock_ms.store(t_pre_ms + 1_000, std::sync::atomic::Ordering::SeqCst);
+            let (cg_pre_late, _) = send_wire_with(
+                service.clone(),
+                store.clone(),
+                grader_peer.clone(),
+                grader_secret,
+                FormalOperatorCommand::CommitGrade {
+                    ticket_id: tk_es_pre.id.clone(),
+                    target_id: "r1".into(),
+                    candidate_execution_receipt_id: pre_r1_c,
+                    baseline_execution_receipt_id: pre_r1_b,
+                    client_code_digest: host.grader_code_digest.clone(),
+                    client_workspace: host.grader_workspace.clone(),
+                },
+            )
+            .await;
+            cg_pre_late.unwrap();
+            let mut s_chk = store.session().await.unwrap();
+            assert!(
+                s_chk
+                    .object_row(&admin_ctx, "artifact", &pre_env_id)
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "pre-upgrade EarlyStopped report without signature must NOT be backfilled on late re-derivation"
+            );
+            drop(s_chk);
+            let views_after = list_reports_map().await;
+            let v_pre = &views_after[&tk_es_pre.id];
+            assert!(
+                v_pre["applicable_config"].is_null(),
+                "unrecorded pre-upgrade EarlyStopped report must keep applicable_config=null, got {v_pre}"
+            );
+            assert!(v_pre.get("grader_isolation").is_none());
+        })
+        .await;
 
         // --- SECTION 3: Routed candidate Finalize end-to-end (plan2:H2-06) + fail-closed negatives ---
         crate::boxed(|| async {
