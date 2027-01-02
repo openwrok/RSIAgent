@@ -447,7 +447,9 @@ fn run_days_are_recorded_with_and_without_archiving() {
 fn a_present_test_that_is_not_in_its_file_is_reported() {
     let (limits, mut planned) = registers();
     planned["tests"][0]["state"] = "present".into();
-    assert!(check(&limits, &planned).is_err());
+    planned["tests"][0]["function"] = "absent_present_test_sentinel".into();
+    let error = check(&limits, &planned).unwrap_err();
+    assert!(error.contains("is not in"), "{error}");
 }
 
 #[test]
