@@ -8,6 +8,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 HEADING = "## What a revocation leaves behind"
 SCRUB_HEADING = "## Physical erasure boundary of `rsia restore-scrub`"
+REOPEN_HEADING = "## Continuing reopened cleanup jobs"
+ARCHIVE_BACKUP_HEADING = "## Fresh backup after service-run archiving"
 
 # Each paragraph and every name it puts in backticks.
 TABLES = {
@@ -94,6 +96,9 @@ class RevocationResidueDoc(unittest.TestCase):
         doc = (ROOT / "docs/operations.md").read_text(encoding="utf-8")
         self.section = section(doc, HEADING)
         self.scrub_section = section(doc, SCRUB_HEADING)
+        self.reopen_section = section(doc, REOPEN_HEADING)
+        self.archive_backup_section = section(doc, ARCHIVE_BACKUP_HEADING)
+        self.known_limits = (ROOT / "docs/known-limits.md").read_text(encoding="utf-8")
 
     def test_each_paragraph_names_its_tables_and_columns_and_no_others(self):
         want = {
@@ -169,6 +174,7 @@ class RevocationResidueDoc(unittest.TestCase):
         self.assertIn("`--scrub-timeout <seconds>`", text)
         self.assertIn("rsia restore-scrub --data-dir <restored-dir> --trusted-revocations-db <trusted-anchor-db>", text)
         self.assertIn("`.dest.restore-*`", text)
+        self.assertIn("older intermediate build that includes migration `0010`", text)
 
         known_limits = " ".join((ROOT / "docs/known-limits.md").read_text(encoding="utf-8").split())
         self.assertIn("including restores with zero new revocations", known_limits)
@@ -181,6 +187,26 @@ class RevocationResidueDoc(unittest.TestCase):
             "rsia restore-scrub --data-dir <restored-dir> --trusted-revocations-db <trusted-anchor-db>",
             known_limits,
         )
+
+    def test_fresh_backup_after_service_run_archiving_is_documented(self):
+        ops = " ".join(self.archive_backup_section.split())
+        limits = " ".join(self.known_limits.split())
+        for text in (ops, limits):
+            self.assertNotIn("cleanup or", text.lower())
+            self.assertIn("`rsia.service_run_archive.v1`", text)
+            self.assertIn(
+                "passing `run_archive_after_days` to `memory.cleanup.run` still returns HTTP 400 `management_operation_not_wired`, so no command currently produces `rsia.service_run_archive.v1` records",
+                text,
+            )
+            self.assertIn(
+                "in any namespace that has a revocation watermark in the backup, if any service run was archived after the backup",
+                text,
+            )
+            self.assertIn(
+                "namespaces without a watermark in the backup are outside this check",
+                text,
+            )
+            self.assertIn("fresh backup", text.lower())
 
     def test_a_lost_or_foreign_name_is_seen(self):
         for old, new in [
@@ -223,6 +249,65 @@ class RevocationResidueDoc(unittest.TestCase):
             "Supplying `run_archive_after_days` currently returns HTTP 400 `management_operation_not_wired`; do not pass `run_archive_after_days` until service-run archiving is wired",
             body,
         )
+        self.assertIn(
+            "Each receipt-cleanup page (up to 500 deleted rows) holds the single SQLite write transaction open across deleting the page from `memory_recall_receipts`, appending and `fsync`-ing `exports/cleanup-<job_id>.jsonl` and `exports/`, and committing SQLite",
+            body,
+        )
+        self.assertIn(
+            "5,000 receipts without receipt items, with 90 concurrent writes",
+            body,
+        )
+        self.assertIn(
+            "slower rotational or network-backed storage increases per-page writer wait proportionally to `fsync` latency",
+            body,
+        )
+
+    def test_reopened_cleanup_jobs_resume_procedure_is_documented(self):
+        ops = " ".join(self.reopen_section.split())
+        self.assertIn("`CLEANUP_RULES_VERSION`", ops)
+        self.assertIn('"event":"cleanup_rules_reopen"', ops)
+        self.assertIn("up to 20 `reopened_job_ids`", ops)
+        self.assertIn("WHERE state <> 'complete'", ops)
+        self.assertIn("sqlite3 -readonly", ops)
+        self.assertIn("remaining in `pending`", ops)
+        self.assertIn("watchdog", ops)
+        self.assertIn("expected state", ops)
+        self.assertIn("do not** write wrapper scripts", ops.lower())
+        self.assertIn("Confirm first that you will not roll back to the earlier build", ops)
+        self.assertIn("Check remaining management-job capacity headroom before calling `cleanup.continue`.", ops)
+        self.assertIn("permanently consumes one management-job capacity slot", ops)
+        self.assertIn("Use a fresh `request_key` on every `cleanup.continue` call.", ops)
+        self.assertIn("`edge_page_limit` = `1000`", ops)
+        self.assertIn("cleanup_state: failed", ops)
+        self.assertIn("do not retry it repeatedly", ops)
+        self.assertIn("`Run`, `Event`, and `Skill` capacity bounds", ops)
+        self.assertIn("HTTP `409`", ops)
+        self.assertIn("`scripts/restore_backup.py --defer-scrub`", ops)
+        self.assertIn(
+            "does **not** reopen jobs that were already `complete` under an older `CLEANUP_RULES_VERSION`",
+            ops,
+        )
+        self.assertIn("`job_id`", ops)
+        self.assertIn("`last_error`", ops)
+        self.assertIn("`revoke_cleanup_events`", ops)
+
+        limits = " ".join((ROOT / "docs/known-limits.md").read_text(encoding="utf-8").split())
+        self.assertNotIn("They are not reopened", limits)
+        self.assertIn('"event":"cleanup_rules_reopen"', limits)
+        self.assertIn("reopened to `pending`", limits)
+        self.assertIn("without running automatically", limits)
+        self.assertIn("do not loop `cleanup.continue`", limits)
+        self.assertIn("`Run`, `Event`, and `Skill` capacity bounds", limits)
+        self.assertIn("`--defer-scrub`", limits)
+        self.assertIn("leaving older-version `complete` jobs in a backup for first startup", limits)
+        self.assertIn("operations.md#continuing-reopened-cleanup-jobs", limits)
+        self.assertGreaterEqual(limits.count("operations.md#continuing-reopened-cleanup-jobs"), 2)
+        feedback_bullet = next(
+            line
+            for line in (ROOT / "docs/known-limits.md").read_text(encoding="utf-8").splitlines()
+            if "Feedback or a skill proposal on a run, stopped by an earlier version" in line
+        )
+        self.assertIn("operations.md#continuing-reopened-cleanup-jobs", feedback_bullet)
 
 
 if __name__ == "__main__":

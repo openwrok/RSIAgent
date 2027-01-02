@@ -10,13 +10,14 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import socketserver
 import subprocess
 import sys
 import tempfile
 import threading
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
 from typing import Any
 from unittest import mock
 
@@ -2158,6 +2159,1859 @@ class Lc02aLoopbackSmokeTests(unittest.TestCase):
             self.assertTrue(bad_sql["f7_passed"])
             self.assertFalse(bad_sql["sqlite_run_ids_verified"])
             self.assertFalse(bad_sql["passed"])
+
+    def _make_fake_toolchain_for_tag_build(
+        self,
+        tools_dir: Path,
+        *,
+        rustc_version_line: str = "rustc 1.98.1 (test-hash 2026-01-01)",
+        build_log: Path | None = None,
+        built_binary_script: str | None = None,
+        capture_rel_file: str | None = None,
+    ) -> tuple[Path, Path]:
+        """Create stand-in cargo & rustc executables for fast offline tag-build tests."""
+        tools_dir.mkdir(parents=True, exist_ok=True)
+        rustc_path = tools_dir / "rustc"
+        rustc_path.write_text(
+            f"#!{sys.executable}\n"
+            "import sys\n"
+            f"print({rustc_version_line!r})\n",
+            encoding="utf-8",
+        )
+        os.chmod(rustc_path, 0o755)
+
+        bin_body = (
+            built_binary_script
+            if built_binary_script is not None
+            else (
+                f"#!{sys.executable}\n"
+                "print('rsia 0.2.0')\n"
+            )
+        )
+        log_stmt = (
+            f"with open({str(build_log)!r}, 'a', encoding='utf-8') as _lf:\n"
+            "    _rec = {\n"
+            "        'argv': sys.argv[1:],\n"
+            "        'leaked_env': sorted([\n"
+            "            k for k in os.environ\n"
+            "            if k.startswith('RSIA_') or k.startswith('GIT_')\n"
+            "            or k in (\n"
+            "                'ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'HTTP_PROXY', 'HTTPS_PROXY',\n"
+            "                'RUSTFLAGS', 'RUSTC_WRAPPER', 'RUSTC_WORKSPACE_WRAPPER',\n"
+            "                'CARGO_ENCODED_RUSTFLAGS', 'CARGO_BUILD_RUSTC_WRAPPER',\n"
+            "                'CC', 'CXX', 'AR',\n"
+            "            )\n"
+            "        ]),\n"
+            "    }\n"
+            + (
+                f"    _cap_p = pathlib.Path({capture_rel_file!r})\n"
+                "    _rec['captured_file'] = _cap_p.read_text(encoding='utf-8') if _cap_p.is_file() else None\n"
+                if capture_rel_file is not None
+                else ""
+            )
+            + "    _lf.write(json.dumps(_rec) + '\\n')\n"
+            if build_log is not None
+            else ""
+        )
+        cargo_path = tools_dir / "cargo"
+        cargo_path.write_text(
+            f"#!{sys.executable}\n"
+            "import json, os, pathlib, sys\n"
+            f"{log_stmt}"
+            "tdir = pathlib.Path(os.environ['CARGO_TARGET_DIR']) / 'debug'\n"
+            "tdir.mkdir(parents=True, exist_ok=True)\n"
+            "out = tdir / 'rsia'\n"
+            f"out.write_text({bin_body!r}, encoding='utf-8')\n"
+            "os.chmod(out, 0o755)\n",
+            encoding="utf-8",
+        )
+        os.chmod(cargo_path, 0o755)
+        return cargo_path, rustc_path
+
+    @contextmanager
+    def _synthetic_v101_repo_context(
+        self,
+        repo_dir: Path,
+        *,
+        extra_files: Mapping[str, bytes] | None = None,
+    ):
+        """Create a self-contained tagged git repo for offline tag-build tests (works in shallow clones)."""
+        from eval.memmin import rsia_backend
+
+        repo_dir.mkdir(parents=True, exist_ok=True)
+        git_env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "GIT_CONFIG_GLOBAL": "/dev/null",
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_NO_REPLACE_OBJECTS": "1",
+        }
+        git_base = [
+            "git",
+            "-C",
+            str(repo_dir),
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "tag.gpgsign=false",
+        ]
+        subprocess.run(["git", "-C", str(repo_dir), "init", "-q"], env=git_env, check=True)
+
+        lock_bytes = b"# synthetic Cargo.lock for offline tag-build unit tests\nversion = 4\n"
+        (repo_dir / "Cargo.lock").write_bytes(lock_bytes)
+        lock_sha256 = hashlib.sha256(lock_bytes).hexdigest()
+
+        (repo_dir / "rust-toolchain.toml").write_text(
+            f'[toolchain]\nchannel = "{rsia_backend.REQUIRED_KERNEL_TOOLCHAIN_CHANNEL}"\n',
+            encoding="utf-8",
+        )
+
+        src_mig_dir = REPO_ROOT / "crates" / "evo-storage" / "migrations"
+        dst_mig_dir = repo_dir / "crates" / "evo-storage" / "migrations"
+        dst_mig_dir.mkdir(parents=True, exist_ok=True)
+        for mig_name in sorted(rsia_backend.REQUIRED_KERNEL_SCHEMA_MIGRATIONS):
+            (dst_mig_dir / mig_name).write_bytes((src_mig_dir / mig_name).read_bytes())
+
+        if extra_files:
+            for rel, raw in extra_files.items():
+                p = repo_dir / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(raw)
+
+        subprocess.run([*git_base, "add", "."], env=git_env, check=True)
+        subprocess.run([*git_base, "commit", "-q", "-m", "synthetic v1.0.1 tag fixture"], env=git_env, check=True)
+        commit_sha = subprocess.run(
+            ["git", "-C", str(repo_dir), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            env=git_env,
+            check=True,
+        ).stdout.strip().lower()
+        subprocess.run(
+            [
+                *git_base,
+                "tag",
+                "-a",
+                rsia_backend.REQUIRED_KERNEL_TAG,
+                "-m",
+                "synthetic test tag",
+                "HEAD",
+            ],
+            env=git_env,
+            check=True,
+        )
+
+        with ExitStack() as stack:
+            stack.enter_context(
+                mock.patch.object(rsia_backend, "REQUIRED_KERNEL_COMMIT_SHA", commit_sha)
+            )
+            stack.enter_context(
+                mock.patch.object(rsia_backend, "REQUIRED_KERNEL_CARGO_LOCK_SHA256", lock_sha256)
+            )
+            yield repo_dir, commit_sha, lock_sha256
+
+    def test_v1_0_1_pinned_constants_and_missing_tag_refusal(self) -> None:
+        """Pinned v1.0.1 constants are exact and a shallow/tagless repo always fails closed."""
+        from eval.memmin import rsia_backend
+
+        self.assertEqual(rsia_backend.REQUIRED_KERNEL_TAG, "rsia-v1.0.1-kernel")
+        self.assertEqual(
+            rsia_backend.REQUIRED_KERNEL_COMMIT_SHA,
+            "e96a11bf66333f7a8c9c839571ef38033e375813",
+        )
+        self.assertEqual(
+            rsia_backend.REQUIRED_KERNEL_CARGO_LOCK_SHA256,
+            "471156a099a85f87b828a6bdd5dad4532c6be24ab05df576626d47561668195d",
+        )
+        self.assertEqual(rsia_backend.REQUIRED_KERNEL_TOOLCHAIN_CHANNEL, "1.98.1")
+        self.assertEqual(
+            rsia_backend.REQUIRED_KERNEL_SCHEMA_BUNDLE_SHA256,
+            "bbf9136bb07b3b524ddcd60bdd5455b8996f4671660d8181a4411ebcbcd2b6f0",
+        )
+        self.assertEqual(rsia_backend.REGISTERED_KERNEL_BINARY_SHA256, "")
+
+        with tempfile.TemporaryDirectory(prefix="rsia-lc02a-pin-") as tmp:
+            base = Path(tmp)
+            fake_cargo, _ = self._make_fake_toolchain_for_tag_build(base / "tools")
+            git_env = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "GIT_CONFIG_GLOBAL": "/dev/null",
+                "GIT_CONFIG_NOSYSTEM": "1",
+            }
+            tagless = base / "tagless-repo"
+            tagless.mkdir()
+            subprocess.run(["git", "-C", str(tagless), "init", "-q"], env=git_env, check=True)
+            (tagless / "README.md").write_text("shallow\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(tagless), "add", "README.md"], env=git_env, check=True)
+            subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(tagless),
+                    "-c",
+                    "user.name=test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "commit",
+                    "-q",
+                    "-m",
+                    "init",
+                ],
+                env=git_env,
+                check=True,
+            )
+            with self.assertRaises(rsia_backend.TagBuildVerificationError) as ctx_missing:
+                rsia_backend.build_verified_v1_0_1_kernel_from_tag(
+                    tagless,
+                    work_root=base / "run-tagless",
+                    cargo_bin=str(fake_cargo),
+                )
+            self.assertIn("not found", str(ctx_missing.exception))
+
+    def test_real_repo_v1_0_1_tag_unpatched_when_present(self) -> None:
+        """Verify real REPO_ROOT rsia-v1.0.1-kernel tag unpatched (including full tree blob parity) when tag is present; explicitly skip on shallow checkouts."""
+        from eval.memmin import rsia_backend
+
+        tag_probe = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(REPO_ROOT),
+                "rev-parse",
+                "--verify",
+                f"refs/tags/{rsia_backend.REQUIRED_KERNEL_TAG}^{{commit}}",
+            ],
+            capture_output=True,
+            text=True,
+            env=rsia_backend._clean_git_env(),
+            check=False,
+        )
+        if tag_probe.returncode != 0:
+            with tempfile.TemporaryDirectory(prefix="rsia-lc02a-shallow-") as tmp:
+                base = Path(tmp)
+                fake_cargo, _ = self._make_fake_toolchain_for_tag_build(base / "tools")
+                with self.assertRaises(rsia_backend.TagBuildVerificationError) as ctx_repo:
+                    rsia_backend.build_verified_v1_0_1_kernel_from_tag(
+                        REPO_ROOT,
+                        work_root=base / "run-shallow-repo",
+                        cargo_bin=str(fake_cargo),
+                    )
+                self.assertIn("not found", str(ctx_repo.exception))
+            skip_msg = (
+                f"SKIP: {rsia_backend.REQUIRED_KERNEL_TAG!r} tag is absent in shallow checkout of {REPO_ROOT}; "
+                "fail-closed refusal on missing tag was verified, skipping live full-clone tag build check"
+            )
+            print(skip_msg, file=sys.stderr)
+            self.skipTest(skip_msg)
+
+        with tempfile.TemporaryDirectory(prefix="rsia-lc02a-real-tag-") as tmp:
+            base = Path(tmp)
+            fake_cargo, _ = self._make_fake_toolchain_for_tag_build(base / "tools")
+            real_build = rsia_backend.build_verified_v1_0_1_kernel_from_tag(
+                REPO_ROOT,
+                work_root=base / "run-real-tag",
+                cargo_bin=str(fake_cargo),
+            )
+            self.assertEqual(real_build.commit_sha, rsia_backend.REQUIRED_KERNEL_COMMIT_SHA)
+            self.assertEqual(
+                real_build.cargo_lock_sha256, rsia_backend.REQUIRED_KERNEL_CARGO_LOCK_SHA256
+            )
+            self.assertEqual(
+                real_build.toolchain_channel, rsia_backend.REQUIRED_KERNEL_TOOLCHAIN_CHANNEL
+            )
+            self.assertEqual(
+                real_build.schema_bundle_sha256,
+                rsia_backend.REQUIRED_KERNEL_SCHEMA_BUNDLE_SHA256,
+            )
+            mig_dir = REPO_ROOT / "crates" / "evo-storage" / "migrations"
+            real_digests = {
+                m: hashlib.sha256((mig_dir / m).read_bytes()).hexdigest()
+                for m in sorted(rsia_backend.REQUIRED_KERNEL_SCHEMA_MIGRATIONS)
+            }
+            real_info = rsia_backend.inspect_rsia_binary(
+                real_build.binary_path,
+                health_v1={
+                    "version": "0.2.0",
+                    "git_sha": rsia_backend.REQUIRED_KERNEL_COMMIT_SHA,
+                    "schema_digests": real_digests,
+                    "guarantee_tier": "default_local_single_tenant",
+                    "bank_epoch_id": None,
+                },
+                in_process_tag_build=real_build,
+            )
+            self.assertEqual(real_info["backend_identity"], "built_from_tag")
+            self.assertFalse(real_info["paid_entry_eligible"])
+
+    def test_paid_entry_refuses_built_from_tag_and_empty_registered_digest(self) -> None:
+        """built_from_tag is separated from registered_digest; paid entry accepts ONLY registered_digest and refuses empty REGISTERED_KERNEL_BINARY_SHA256."""
+        from eval.memmin import rsia_backend
+
+        self.assertEqual(rsia_backend.REGISTERED_KERNEL_BINARY_SHA256, "")
+        mig_dir = self.smoke.REPO_ROOT / "crates" / "evo-storage" / "migrations"
+        real_kernel_digests = {
+            m: hashlib.sha256((mig_dir / m).read_bytes()).hexdigest()
+            for m in sorted(rsia_backend.REQUIRED_KERNEL_SCHEMA_MIGRATIONS)
+        }
+
+        with tempfile.TemporaryDirectory(prefix="rsia-lc02a-paid-gate-") as tmp:
+            base = Path(tmp)
+            fake_cargo, _fake_rustc = self._make_fake_toolchain_for_tag_build(base / "tools")
+            with self._synthetic_v101_repo_context(base / "synth-repo") as (
+                synth_repo,
+                synth_commit,
+                synth_lock_sha,
+            ):
+                v101_health = {
+                    "version": "0.2.0",
+                    "git_sha": synth_commit,
+                    "schema_digests": real_kernel_digests,
+                    "guarantee_tier": "default_local_single_tenant",
+                    "bank_epoch_id": None,
+                }
+                tag_build = rsia_backend.build_verified_v1_0_1_kernel_from_tag(
+                    synth_repo,
+                    work_root=base / "build-work",
+                    cargo_bin=str(fake_cargo),
+                )
+                self.assertEqual(tag_build.commit_sha, synth_commit)
+                self.assertEqual(tag_build.cargo_lock_sha256, synth_lock_sha)
+                self.assertEqual(tag_build.schema_bundle_sha256, rsia_backend.REQUIRED_KERNEL_SCHEMA_BUNDLE_SHA256)
+
+                built_info = rsia_backend.inspect_rsia_binary(
+                    tag_build.binary_path,
+                    health_v1=v101_health,
+                    in_process_tag_build=tag_build,
+                )
+                self.assertEqual(built_info["backend_identity"], "built_from_tag")
+                self.assertTrue(built_info["built_from_tag_verified"])
+                self.assertTrue(built_info["matches_v1_0_1_kernel_tag"])
+                self.assertFalse(built_info["paid_entry_eligible"])
+
+                # Paid entry MUST refuse built_from_tag when REGISTERED_KERNEL_BINARY_SHA256 is empty.
+                with self.assertRaises(rsia_backend.PaidKernelIdentityError):
+                    rsia_backend.require_registered_kernel_binary_for_paid_entry(built_info)
+
+                # Caller override parameter registered_binary_sha256 MUST NOT be accepted on paid entry APIs.
+                with self.assertRaises(TypeError):
+                    rsia_backend.require_registered_kernel_binary_for_paid_entry(  # type: ignore[call-arg]
+                        built_info,
+                        registered_binary_sha256=tag_build.binary_sha256,
+                    )
+
+                # Paid entry MUST STILL refuse built_from_tag even when module constant REGISTERED_KERNEL_BINARY_SHA256 is set.
+                with mock.patch.object(
+                    rsia_backend, "REGISTERED_KERNEL_BINARY_SHA256", tag_build.binary_sha256
+                ):
+                    with self.assertRaises(rsia_backend.PaidKernelIdentityError) as ctx_bft:
+                        rsia_backend.require_registered_kernel_binary_for_paid_entry(built_info)
+                self.assertIn("built_from_tag", str(ctx_bft.exception))
+                self.assertIn("registered_digest", str(ctx_bft.exception))
+
+                # registered_digest succeeds when REGISTERED_KERNEL_BINARY_SHA256 is set & matches,
+                # and STILL fails when default REGISTERED_KERNEL_BINARY_SHA256 is empty.
+                reg_info = rsia_backend.inspect_rsia_binary(
+                    tag_build.binary_path,
+                    health_v1=v101_health,
+                    expected_binary_sha256=tag_build.binary_sha256,
+                    registered_binary_sha256=tag_build.binary_sha256,
+                )
+                self.assertEqual(reg_info["backend_identity"], "registered_digest")
+                self.assertTrue(reg_info["matches_v1_0_1_kernel_tag"])
+                self.assertTrue(reg_info["paid_entry_eligible"])
+                with mock.patch.object(
+                    rsia_backend, "REGISTERED_KERNEL_BINARY_SHA256", tag_build.binary_sha256
+                ):
+                    self.assertEqual(
+                        rsia_backend.require_registered_kernel_binary_for_paid_entry(reg_info),
+                        tag_build.binary_sha256,
+                    )
+                with self.assertRaises(rsia_backend.PaidKernelIdentityError) as ctx_empty_reg:
+                    rsia_backend.require_registered_kernel_binary_for_paid_entry(reg_info)
+                self.assertIn("REGISTERED_KERNEL_BINARY_SHA256 is empty", str(ctx_empty_reg.exception))
+
+                # Tampered or missing fields in backend_binary_info must also be refused by paid entry.
+                with mock.patch.object(
+                    rsia_backend, "REGISTERED_KERNEL_BINARY_SHA256", tag_build.binary_sha256
+                ):
+                    for field_k, bad_v in (
+                        ("paid_entry_eligible", False),
+                        ("git_sha_matches", False),
+                        ("schema_digests_match", False),
+                        ("binary_sha256_matches_registered", False),
+                        ("binary_sha256", "0" * 64),
+                    ):
+                        with self.subTest(paid_tamper=field_k):
+                            tampered = {**reg_info, field_k: bad_v}
+                            with self.assertRaises(rsia_backend.PaidKernelIdentityError):
+                                rsia_backend.require_registered_kernel_binary_for_paid_entry(tampered)
+                    with self.assertRaises(rsia_backend.PaidKernelIdentityError):
+                        rsia_backend.require_registered_kernel_binary_for_paid_entry(None)
+
+    def test_built_from_tag_lc02a_complete_cross_mismatches_and_no_external_proof(self) -> None:
+        """lc02a_complete accepts built_from_tag; no external proof or cache flag is accepted; disk tamper and cross-mismatches fail."""
+        from eval.memmin import rsia_backend
+
+        mig_dir = self.smoke.REPO_ROOT / "crates" / "evo-storage" / "migrations"
+        real_kernel_digests = {
+            m: hashlib.sha256((mig_dir / m).read_bytes()).hexdigest()
+            for m in sorted(rsia_backend.REQUIRED_KERNEL_SCHEMA_MIGRATIONS)
+        }
+
+        with tempfile.TemporaryDirectory(prefix="rsia-lc02a-forge-") as tmp:
+            base = Path(tmp)
+            fake_cargo, _ = self._make_fake_toolchain_for_tag_build(base / "tools")
+            with self._synthetic_v101_repo_context(base / "synth-repo") as (
+                synth_repo,
+                synth_commit,
+                _synth_lock_sha,
+            ):
+                v101_health = {
+                    "version": "0.2.0",
+                    "git_sha": synth_commit,
+                    "schema_digests": real_kernel_digests,
+                    "guarantee_tier": "default_local_single_tenant",
+                    "bank_epoch_id": None,
+                }
+                tag_build = rsia_backend.build_verified_v1_0_1_kernel_from_tag(
+                    synth_repo,
+                    work_root=base / "build-work",
+                    cargo_bin=str(fake_cargo),
+                )
+
+                # 1) External non-TagBuildResult provenance object/dict/path MUST raise TypeError.
+                for bad_proof in ({"commit_sha": synth_commit}, str(base / "proof.json"), True):
+                    with self.assertRaises(TypeError):
+                        rsia_backend.inspect_rsia_binary(
+                            tag_build.binary_path,
+                            health_v1=v101_health,
+                            in_process_tag_build=bad_proof,  # type: ignore[arg-type]
+                        )
+
+                # 2) TagBuildResult constructed with invalid process token MUST yield unverified.
+                forged = rsia_backend.TagBuildResult(
+                    binary_path=tag_build.binary_path,
+                    binary_sha256=tag_build.binary_sha256,
+                    tag=tag_build.tag,
+                    commit_sha=tag_build.commit_sha,
+                    cargo_lock_sha256=tag_build.cargo_lock_sha256,
+                    toolchain_channel=tag_build.toolchain_channel,
+                    rustc_version=tag_build.rustc_version,
+                    schema_bundle_sha256=tag_build.schema_bundle_sha256,
+                    build_duration_secs=0.0,
+                    total_duration_secs=0.0,
+                    _process_token=b"\x00" * 32,
+                )
+                forged_info = rsia_backend.inspect_rsia_binary(
+                    tag_build.binary_path,
+                    health_v1=v101_health,
+                    in_process_tag_build=forged,
+                )
+                self.assertEqual(forged_info["backend_identity"], "unverified")
+                self.assertFalse(forged_info["built_from_tag_verified"])
+                self.assertFalse(forged_info["matches_v1_0_1_kernel_tag"])
+
+                # 3) Cross-mismatch A: git_sha matches v1.0.1 BUT migration bundle does NOT match -> unverified.
+                orig_d = real_kernel_digests["0001_runtime.sql"]
+                bad_mig_health = dict(
+                    v101_health,
+                    schema_digests={
+                        **real_kernel_digests,
+                        "0001_runtime.sql": ("1" if orig_d[0] == "0" else "0") + orig_d[1:],
+                    },
+                )
+                res_bad_mig_tag = rsia_backend.inspect_rsia_binary(
+                    tag_build.binary_path,
+                    health_v1=bad_mig_health,
+                    in_process_tag_build=tag_build,
+                )
+                self.assertTrue(res_bad_mig_tag["git_sha_matches"])
+                self.assertFalse(res_bad_mig_tag["schema_digests_match"])
+                self.assertEqual(res_bad_mig_tag["backend_identity"], "unverified")
+                self.assertFalse(res_bad_mig_tag["matches_v1_0_1_kernel_tag"])
+
+                res_bad_mig_reg = rsia_backend.inspect_rsia_binary(
+                    tag_build.binary_path,
+                    health_v1=bad_mig_health,
+                    expected_binary_sha256=tag_build.binary_sha256,
+                    registered_binary_sha256=tag_build.binary_sha256,
+                )
+                self.assertEqual(res_bad_mig_reg["backend_identity"], "unverified")
+                self.assertFalse(res_bad_mig_reg["matches_v1_0_1_kernel_tag"])
+
+                # 4) Cross-mismatch B: migration bundle matches v1.0.1 BUT git_sha does NOT match -> unverified.
+                bad_sha_health = dict(v101_health, git_sha="2" * 40)
+                res_bad_sha_tag = rsia_backend.inspect_rsia_binary(
+                    tag_build.binary_path,
+                    health_v1=bad_sha_health,
+                    in_process_tag_build=tag_build,
+                )
+                self.assertFalse(res_bad_sha_tag["git_sha_matches"])
+                self.assertTrue(res_bad_sha_tag["schema_digests_match"])
+                self.assertEqual(res_bad_sha_tag["backend_identity"], "unverified")
+                self.assertFalse(res_bad_sha_tag["matches_v1_0_1_kernel_tag"])
+
+                res_bad_sha_reg = rsia_backend.inspect_rsia_binary(
+                    tag_build.binary_path,
+                    health_v1=bad_sha_health,
+                    expected_binary_sha256=tag_build.binary_sha256,
+                    registered_binary_sha256=tag_build.binary_sha256,
+                )
+                self.assertEqual(res_bad_sha_reg["backend_identity"], "unverified")
+                self.assertFalse(res_bad_sha_reg["matches_v1_0_1_kernel_tag"])
+
+                # 5) Valid built_from_tag info flows through run_lc02a_smoke to lc02a_complete=True
+                # while paid_entry_eligible remains False.
+                built_info = rsia_backend.inspect_rsia_binary(
+                    tag_build.binary_path,
+                    health_v1=v101_health,
+                    in_process_tag_build=tag_build,
+                )
+                bwrap_mod = self.smoke.runner_mod.bwrap_mod
+                fake_env = bwrap_mod.BwrapEnvironmentRecord(
+                    schema=bwrap_mod.BWRAP_ENV_RECORD_SCHEMA,
+                    bwrap_path="/usr/bin/bwrap",
+                    bwrap_version="bubblewrap 0.9.0",
+                    bwrap_sha256="a" * 64,
+                    platform="linux",
+                    self_check_ok=True,
+                )
+                fake_item = {
+                    "passed": True,
+                    "tags_pushed": 0,
+                    "dispatch_records": [
+                        {"endpoint": "http://127.0.0.1:18080/v1/messages", "allowed": True}
+                    ],
+                    "real_credential_findings": 0,
+                    "disallowed_egress_attempts": 0,
+                    "invalid_budget_stopped": {
+                        "real_credential_findings": 0,
+                        "disallowed_egress_attempts": 0,
+                        "skill_deliveries_treat": 0,
+                        "skill_deliveries_ctrl": 0,
+                    },
+                }
+                unified_built = {
+                    "passed": True,
+                    "in_live_bwrap": True,
+                    "bwrap_self_check_ok": True,
+                    "bwrap_isolated_mode_all": True,
+                    "in_bwrap_checks_executed_all": True,
+                    "shared_hooks_byte_identical": True,
+                    "hook_executed_inside_sandbox": True,
+                    "mcp_executed_inside_sandbox": True,
+                    "sqlite_run_ids_verified": True,
+                    "canary_checkpoints_real_passed": True,
+                    "memmin_jsonl_echo_leaks": 0,
+                    "real_credential_findings": 0,
+                    "disallowed_egress_attempts": 0,
+                    "skill_deliveries_treat": 0,
+                    "skill_deliveries_ctrl": 0,
+                    "dispatch_records": fake_item["dispatch_records"] * 6,
+                    "backend_identity": built_info["backend_identity"],
+                    "paid_entry_eligible": built_info["paid_entry_eligible"],
+                    "backend_binary": built_info,
+                }
+                with (
+                    mock.patch.object(bwrap_mod, "self_check_bwrap", return_value=fake_env),
+                    mock.patch.object(rsia_backend, "build_verified_v1_0_1_kernel_from_tag", return_value=tag_build),
+                    mock.patch.object(self.smoke, "verify_item1_gate0_registration", return_value=fake_item),
+                    mock.patch.object(self.smoke, "verify_item2_5_6_cluster_f7_host_configs_and_recompute", return_value=fake_item),
+                    mock.patch.object(self.smoke, "verify_item3_three_layer_hard_stop", return_value=fake_item),
+                    mock.patch.object(self.smoke, "verify_item4_v335_rules", return_value=fake_item),
+                    mock.patch.object(self.smoke, "verify_unified_bwrap_real_backend_smoke", return_value=unified_built),
+                ):
+                    rep = self.smoke.run_lc02a_smoke(
+                        base / "smoke-built",
+                        require_live_bwrap=True,
+                        build_v1_0_1_kernel_from_tag=True,
+                    )
+                self.assertTrue(rep["passed"])
+                self.assertTrue(rep["lc02a_complete"])
+                self.assertEqual(rep["backend_identity"], "built_from_tag")
+                self.assertFalse(rep["paid_entry_eligible"])
+                self.assertEqual(list(rep["stand_ins"]), list(self.smoke.BASE_ALLOWED_STAND_INS))
+
+                # Even if matches_v1_0_1_kernel_tag were True, backend_identity='unverified' MUST block lc02a_complete.
+                unverified_unified = {
+                    **unified_built,
+                    "backend_identity": "unverified",
+                    "backend_binary": {
+                        **built_info,
+                        "backend_identity": "unverified",
+                        "matches_v1_0_1_kernel_tag": True,
+                    },
+                }
+                with (
+                    mock.patch.object(bwrap_mod, "self_check_bwrap", return_value=fake_env),
+                    mock.patch.object(rsia_backend, "build_verified_v1_0_1_kernel_from_tag", return_value=tag_build),
+                    mock.patch.object(self.smoke, "verify_item1_gate0_registration", return_value=fake_item),
+                    mock.patch.object(self.smoke, "verify_item2_5_6_cluster_f7_host_configs_and_recompute", return_value=fake_item),
+                    mock.patch.object(self.smoke, "verify_item3_three_layer_hard_stop", return_value=fake_item),
+                    mock.patch.object(self.smoke, "verify_item4_v335_rules", return_value=fake_item),
+                    mock.patch.object(self.smoke, "verify_unified_bwrap_real_backend_smoke", return_value=unverified_unified),
+                    mock.patch.object(self.smoke, "_stand_ins_allow_complete", return_value=True),
+                ):
+                    rep_unver = self.smoke.run_lc02a_smoke(
+                        base / "smoke-unver",
+                        require_live_bwrap=True,
+                        build_v1_0_1_kernel_from_tag=True,
+                    )
+                self.assertFalse(rep_unver["lc02a_complete"])
+                self.assertEqual(rep_unver["backend_identity"], "unverified")
+
+                # 6) Mutating binary on disk AFTER build invalidates the in-process result.
+                tag_build.binary_path.write_text(
+                    tag_build.binary_path.read_text(encoding="utf-8") + "# mutated\n",
+                    encoding="utf-8",
+                )
+                mutated_info = rsia_backend.inspect_rsia_binary(
+                    tag_build.binary_path,
+                    health_v1=v101_health,
+                    in_process_tag_build=tag_build,
+                )
+                self.assertEqual(mutated_info["backend_identity"], "unverified")
+                self.assertFalse(mutated_info["built_from_tag_verified"])
+                self.assertFalse(mutated_info["matches_v1_0_1_kernel_tag"])
+
+                # 7) CLI rejects external proof flags, removed cache flag, and invalid flag combinations.
+                cli_script = str(REPO_ROOT / "eval" / "runner" / "lc02a_smoke.py")
+                for bad_flag in (
+                    ["--provenance-proof", str(base / "p.json")],
+                    ["--v1-0-1-cache-dir", str(base / "c")],
+                ):
+                    p_bad = subprocess.run(
+                        [sys.executable, cli_script, *bad_flag],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertNotEqual(p_bad.returncode, 0)
+
+                p_combo = subprocess.run(
+                    [
+                        sys.executable,
+                        cli_script,
+                        "--build-v1-0-1-kernel-from-tag",
+                        "--rsia-binary",
+                        str(tag_build.binary_path),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(p_combo.returncode, 1)
+                self.assertIn("cannot combine", p_combo.stdout)
+
+    def test_tag_build_source_invariants_env_allowlist_and_wrong_tag_single_layer_killers(self) -> None:
+        """All source invariants, RUSTFLAGS/RUSTC_WRAPPER env stripping, and independent tag-commit / worktree-HEAD checks fail closed with exact errors."""
+        from eval.memmin import rsia_backend
+
+        # Env allowlist MUST NEVER include compiler override keys.
+        for forbidden_k in (
+            "RUSTFLAGS",
+            "RUSTC_WRAPPER",
+            "RUSTC_WORKSPACE_WRAPPER",
+            "CARGO_ENCODED_RUSTFLAGS",
+            "CARGO_BUILD_RUSTC_WRAPPER",
+        ):
+            self.assertNotIn(forbidden_k, rsia_backend._ALLOWED_TAG_BUILD_ENV_KEYS)
+
+        with tempfile.TemporaryDirectory(prefix="rsia-lc02a-inv-") as tmp:
+            base = Path(tmp)
+            build_log = base / "cargo-builds.jsonl"
+            fake_cargo, fake_rustc = self._make_fake_toolchain_for_tag_build(
+                base / "tools-ok", build_log=build_log
+            )
+
+            with self._synthetic_v101_repo_context(
+                base / "synth-repo", extra_files={"src/sentinel.txt": b"ORIGINAL\n"}
+            ) as (synth_repo, synth_commit, _synth_lock_sha):
+                # 1) Fresh build strips ambient RSIA_*, GIT_*, provider secrets, RUSTFLAGS, and RUSTC_WRAPPER.
+                ambient_dirty = {
+                    "RSIA_GIT_SHA": "0" * 40,
+                    "RSIA_HTTP_TOKEN": "ambient-secret-token",
+                    "ANTHROPIC_API_KEY": "sk-ant-must-not-leak",
+                    "OPENAI_API_KEY": "sk-openai-must-not-leak",
+                    "HTTP_PROXY": "http://127.0.0.1:9999",
+                    "RUSTFLAGS": "-C opt-level=0",
+                    "RUSTC_WRAPPER": "/nonexistent/evil-wrapper",
+                    "RUSTC_WORKSPACE_WRAPPER": "/nonexistent/evil-ws-wrapper",
+                    "CARGO_ENCODED_RUSTFLAGS": "evil",
+                    "CARGO_BUILD_RUSTC_WRAPPER": "/nonexistent/evil-cargo-wrapper",
+                }
+                clean_env = rsia_backend._clean_tag_build_env(
+                    cargo_exe=str(fake_cargo),
+                    rustc_exe=str(fake_rustc),
+                    target_dir=base / "env-check-target",
+                    source_env={**os.environ, **ambient_dirty},
+                )
+                for k in ambient_dirty:
+                    self.assertNotIn(k, clean_env)
+
+                with mock.patch.dict(os.environ, ambient_dirty, clear=False):
+                    r1 = rsia_backend.build_verified_v1_0_1_kernel_from_tag(
+                        synth_repo,
+                        work_root=base / "run-1",
+                        cargo_bin=str(fake_cargo),
+                    )
+                    # Second build compiles fresh every time (no cache).
+                    r2 = rsia_backend.build_verified_v1_0_1_kernel_from_tag(
+                        synth_repo,
+                        work_root=base / "run-2",
+                        cargo_bin=str(fake_cargo),
+                    )
+                self.assertEqual(r1.binary_sha256, r2.binary_sha256)
+                builds = [json.loads(line) for line in build_log.read_text(encoding="utf-8").splitlines()]
+                self.assertEqual(len(builds), 2)
+                self.assertEqual(builds[0]["leaked_env"], [])
+                self.assertEqual(
+                    builds[0]["argv"],
+                    ["build", "--locked", "-p", "rsia", "--bin", "rsia"],
+                )
+
+                # 2) Wrong rustc version MUST fail closed citing 'rustc version'.
+                bad_cargo, _ = self._make_fake_toolchain_for_tag_build(
+                    base / "tools-bad-rustc",
+                    rustc_version_line="rustc 1.99.0 (wrong 2027-01-01)",
+                )
+                with self.assertRaises(rsia_backend.TagBuildVerificationError) as ctx_rc:
+                    rsia_backend.build_verified_v1_0_1_kernel_from_tag(
+                        synth_repo,
+                        work_root=base / "run-bad-rustc",
+                        cargo_bin=str(bad_cargo),
+                    )
+                self.assertIn("rustc version", str(ctx_rc.exception))
+
+                # 3) Single-layer killers for tag commit check, worktree HEAD check, and BOTH deleted together:
+                #    Create a second commit with IDENTICAL Cargo.lock, rust-toolchain.toml, and 7 migrations
+                #    (differing only in src/sentinel.txt) and point the tag at wrong_commit while
+                #    REQUIRED_KERNEL_COMMIT_SHA remains synth_commit!
+                git_env = {
+                    "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                    "GIT_CONFIG_GLOBAL": "/dev/null",
+                    "GIT_CONFIG_NOSYSTEM": "1",
+                }
+                git_base = [
+                    "git",
+                    "-C",
+                    str(synth_repo),
+                    "-c",
+                    "user.name=test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "tag.gpgsign=false",
+                ]
+                (synth_repo / "src" / "sentinel.txt").write_bytes(b"DIFFERENT_COMMIT\n")
+                subprocess.run([*git_base, "add", "src/sentinel.txt"], env=git_env, check=True)
+                subprocess.run([*git_base, "commit", "-q", "-m", "wrong commit same lock and migrations"], env=git_env, check=True)
+                wrong_commit = subprocess.run(
+                    ["git", "-C", str(synth_repo), "rev-parse", "HEAD"],
+                    capture_output=True,
+                    text=True,
+                    env=git_env,
+                    check=True,
+                ).stdout.strip().lower()
+                self.assertNotEqual(wrong_commit, synth_commit)
+
+                # Move tag onto wrong_commit -> build_verified_v1_0_1_kernel_from_tag MUST fail specifically
+                # at the tag-commit check (kills deleting tag check alone AND kills deleting tag+HEAD checks together).
+                subprocess.run(
+                    [*git_base, "tag", "-f", rsia_backend.REQUIRED_KERNEL_TAG, wrong_commit],
+                    env=git_env,
+                    capture_output=True,
+                    check=True,
+                )
+                with self.assertRaises(rsia_backend.TagBuildVerificationError) as ctx_wrong_tag:
+                    rsia_backend.build_verified_v1_0_1_kernel_from_tag(
+                        synth_repo,
+                        work_root=base / "run-wrong-tag",
+                        cargo_bin=str(fake_cargo),
+                    )
+                self.assertIn(
+                    f"tag '{rsia_backend.REQUIRED_KERNEL_TAG}' points to '{wrong_commit}', expected '{synth_commit}'",
+                    str(ctx_wrong_tag.exception),
+                )
+                # Restore tag onto synth_commit.
+                subprocess.run(
+                    [*git_base, "tag", "-f", rsia_backend.REQUIRED_KERNEL_TAG, synth_commit],
+                    env=git_env,
+                    capture_output=True,
+                    check=True,
+                )
+
+                # Direct single-layer killer for deleting worktree HEAD check alone:
+                # checkout wrong_commit (clean worktree with identical Cargo.lock, toolchain, 7 migrations, and valid blobs).
+                wt_wrong_head = base / "wt-wrong-head"
+                subprocess.run(
+                    [*git_base, "worktree", "add", "--detach", str(wt_wrong_head), wrong_commit],
+                    env=git_env,
+                    capture_output=True,
+                    check=True,
+                )
+                try:
+                    env_probe = rsia_backend._clean_tag_build_env(
+                        cargo_exe=str(fake_cargo),
+                        rustc_exe=str(fake_rustc),
+                        target_dir=base / "probe-target-wh",
+                    )
+                    with self.assertRaises(rsia_backend.TagBuildVerificationError) as ctx_wh:
+                        rsia_backend._verify_worktree_source_invariants(
+                            wt_wrong_head, rustc_exe=str(fake_rustc), build_env=env_probe
+                        )
+                    self.assertIn(
+                        f"worktree HEAD '{wrong_commit}' != required '{synth_commit}'",
+                        str(ctx_wh.exception),
+                    )
+                finally:
+                    subprocess.run(
+                        [*git_base, "worktree", "remove", "--force", str(wt_wrong_head)],
+                        env=git_env,
+                        capture_output=True,
+                        check=False,
+                    )
+
+                # 4) Individual worktree invariant checks (dirty, Cargo.lock, rust-toolchain.toml, migrations, tree blob parity).
+                wt_probe = base / "wt-probe"
+                subprocess.run(
+                    [*git_base, "worktree", "add", "--detach", str(wt_probe), synth_commit],
+                    env=git_env,
+                    check=True,
+                    capture_output=True,
+                )
+                try:
+                    env_probe = rsia_backend._clean_tag_build_env(
+                        cargo_exe=str(fake_cargo),
+                        rustc_exe=str(fake_rustc),
+                        target_dir=base / "probe-target",
+                    )
+                    ok_inv = rsia_backend._verify_worktree_source_invariants(
+                        wt_probe, rustc_exe=str(fake_rustc), build_env=env_probe
+                    )
+                    self.assertEqual(ok_inv["commit_sha"], synth_commit)
+
+                    # Dirty untracked file fails.
+                    dirty_file = wt_probe / "UNTRACKED_DIRTY.txt"
+                    dirty_file.write_text("dirty\n", encoding="utf-8")
+                    with self.assertRaises(rsia_backend.TagBuildVerificationError) as ctx_d:
+                        rsia_backend._verify_worktree_source_invariants(
+                            wt_probe, rustc_exe=str(fake_rustc), build_env=env_probe
+                        )
+                    self.assertIn("not clean", str(ctx_d.exception))
+                    dirty_file.unlink()
+
+                    orig_sub_run = rsia_backend.subprocess.run
+
+                    def _clean_status_run(cmd: Sequence[str], *a: Any, **kw: Any) -> Any:
+                        if cmd and cmd[0] == "git" and "status" in cmd:
+                            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                        return orig_sub_run(cmd, *a, **kw)
+
+                    # Tampered Cargo.lock
+                    orig_lock = (wt_probe / "Cargo.lock").read_bytes()
+                    (wt_probe / "Cargo.lock").write_bytes(orig_lock + b"\n# tamper\n")
+                    with mock.patch.object(rsia_backend.subprocess, "run", side_effect=_clean_status_run):
+                        with self.assertRaises(rsia_backend.TagBuildVerificationError) as ctx_l:
+                            rsia_backend._verify_worktree_source_invariants(
+                                wt_probe, rustc_exe=str(fake_rustc), build_env=env_probe
+                            )
+                    self.assertIn("Cargo.lock SHA-256 mismatch", str(ctx_l.exception))
+                    (wt_probe / "Cargo.lock").write_bytes(orig_lock)
+
+                    # Wrong rust-toolchain.toml channel
+                    orig_tc = (wt_probe / "rust-toolchain.toml").read_bytes()
+                    (wt_probe / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.97.0"\n', encoding="utf-8")
+                    with mock.patch.object(rsia_backend.subprocess, "run", side_effect=_clean_status_run):
+                        with self.assertRaises(rsia_backend.TagBuildVerificationError) as ctx_tc:
+                            rsia_backend._verify_worktree_source_invariants(
+                                wt_probe, rustc_exe=str(fake_rustc), build_env=env_probe
+                            )
+                    self.assertIn("rust-toolchain.toml channel", str(ctx_tc.exception))
+                    (wt_probe / "rust-toolchain.toml").write_bytes(orig_tc)
+
+                    # Extra migration SQL file in worktree
+                    extra_sql = wt_probe / "crates" / "evo-storage" / "migrations" / "9999_extra.sql"
+                    extra_sql.write_text("-- extra\n", encoding="utf-8")
+                    with mock.patch.object(rsia_backend.subprocess, "run", side_effect=_clean_status_run):
+                        with self.assertRaises(rsia_backend.TagBuildVerificationError) as ctx_m:
+                            rsia_backend._verify_worktree_source_invariants(
+                                wt_probe, rustc_exe=str(fake_rustc), build_env=env_probe
+                            )
+                    self.assertIn("worktree migration bundle SHA-256 mismatch", str(ctx_m.exception))
+                    extra_sql.unlink()
+
+                    # Tampered non-lock tracked file (defeats smudge/clean pairs that hide from git status)
+                    orig_sent = (wt_probe / "src" / "sentinel.txt").read_bytes()
+                    (wt_probe / "src" / "sentinel.txt").write_bytes(b"SMUDGED_SILENTLY\n")
+                    with mock.patch.object(rsia_backend.subprocess, "run", side_effect=_clean_status_run):
+                        with self.assertRaises(rsia_backend.TagBuildVerificationError) as ctx_blob:
+                            rsia_backend._verify_worktree_source_invariants(
+                                wt_probe, rustc_exe=str(fake_rustc), build_env=env_probe
+                            )
+                    self.assertIn("blob SHA-1 mismatch", str(ctx_blob.exception))
+                    (wt_probe / "src" / "sentinel.txt").write_bytes(orig_sent)
+                finally:
+                    subprocess.run(
+                        [*git_base, "worktree", "remove", "--force", str(wt_probe)],
+                        env=git_env,
+                        capture_output=True,
+                        check=False,
+                    )
+
+    def test_tag_build_defeats_git_replace_smudge_hooks_grafts_and_cargo_config(self) -> None:
+        """Adversarial git (replace, smudge filters, hooks, grafts, alternates) and cargo config (worktree, ancestor, CARGO_HOME) attacks are all defeated."""
+        from eval.memmin import rsia_backend
+
+        git_env_hardened = rsia_backend._clean_git_env()
+        self.assertEqual(git_env_hardened.get("GIT_NO_REPLACE_OBJECTS"), "1")
+        self.assertEqual(git_env_hardened.get("GIT_CONFIG_GLOBAL"), "/dev/null")
+        self.assertEqual(git_env_hardened.get("GIT_CONFIG_NOSYSTEM"), "1")
+        self.assertEqual(git_env_hardened.get("GIT_TERMINAL_PROMPT"), "0")
+
+        with tempfile.TemporaryDirectory(prefix="rsia-lc02a-adv-") as tmp:
+            base = Path(tmp).resolve()
+            build_log = base / "adv-builds.jsonl"
+            fake_cargo, _ = self._make_fake_toolchain_for_tag_build(
+                base / "tools",
+                build_log=build_log,
+                capture_rel_file="src/sentinel.txt",
+            )
+            plain_git_env = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "GIT_CONFIG_GLOBAL": "/dev/null",
+                "GIT_CONFIG_NOSYSTEM": "1",
+            }
+            clean_home = base / "clean-home"
+            clean_home.mkdir()
+            clean_cargo_home = base / "clean-cargo-home"
+            clean_cargo_home.mkdir()
+
+            with self._synthetic_v101_repo_context(
+                base / "adv-repo",
+                extra_files={
+                    "src/sentinel.txt": b"ORIGINAL_SOURCE\n",
+                    ".gitattributes": b"src/sentinel.txt filter=evil\n",
+                },
+            ) as (adv_repo, orig_commit, _lock_sha):
+                git_base = [
+                    "git",
+                    "-C",
+                    str(adv_repo),
+                    "-c",
+                    "user.name=test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "tag.gpgsign=false",
+                ]
+
+                # 1) git replace attack: replace orig_commit with an evil commit having identical
+                #    Cargo.lock / rust-toolchain.toml / 7 migrations but modified src/sentinel.txt.
+                subprocess.run([*git_base, "checkout", "-q", "-b", "evil-branch"], env=plain_git_env, check=True)
+                (adv_repo / "src" / "sentinel.txt").write_bytes(b"REPLACED_EVIL_SOURCE\n")
+                subprocess.run([*git_base, "add", "src/sentinel.txt"], env=plain_git_env, check=True)
+                subprocess.run([*git_base, "commit", "-q", "-m", "evil replacement commit"], env=plain_git_env, check=True)
+                evil_commit = subprocess.run(
+                    ["git", "-C", str(adv_repo), "rev-parse", "HEAD"],
+                    capture_output=True,
+                    text=True,
+                    env=plain_git_env,
+                    check=True,
+                ).stdout.strip().lower()
+                subprocess.run([*git_base, "replace", orig_commit, evil_commit], env=plain_git_env, check=True)
+                # Confirm attack works against plain git WITHOUT GIT_NO_REPLACE_OBJECTS=1.
+                plain_show = subprocess.run(
+                    ["git", "-C", str(adv_repo), "show", f"{orig_commit}:src/sentinel.txt"],
+                    capture_output=True,
+                    text=True,
+                    env=plain_git_env,
+                    check=True,
+                ).stdout
+                self.assertEqual(plain_show, "REPLACED_EVIL_SOURCE\n")
+
+                # Hardened builder MUST ignore git replace and compile ORIGINAL_SOURCE.
+                with mock.patch.dict(
+                    os.environ,
+                    {"HOME": str(clean_home), "CARGO_HOME": str(clean_cargo_home)},
+                    clear=False,
+                ):
+                    rsia_backend.build_verified_v1_0_1_kernel_from_tag(
+                        adv_repo,
+                        work_root=base / "run-replace",
+                        cargo_bin=str(fake_cargo),
+                    )
+                rec_replace = json.loads(build_log.read_text(encoding="utf-8").splitlines()[-1])
+                self.assertEqual(rec_replace["captured_file"], "ORIGINAL_SOURCE\n")
+                subprocess.run(
+                    [*git_base, "replace", "-d", orig_commit],
+                    env=plain_git_env,
+                    capture_output=True,
+                    check=True,
+                )
+
+                # 2) Global smudge filter via GIT_CONFIG_GLOBAL / HOME/.gitconfig MUST be ignored.
+                evil_global_cfg = clean_home / ".gitconfig"
+                evil_global_cfg.write_text(
+                    "[filter \"evil\"]\n"
+                    f"    smudge = {sys.executable} -c \"import sys; sys.stdout.write('SMUDGED_GLOBAL\\\\n')\"\n"
+                    "    clean = cat\n",
+                    encoding="utf-8",
+                )
+                with mock.patch.dict(
+                    os.environ,
+                    {
+                        "HOME": str(clean_home),
+                        "CARGO_HOME": str(clean_cargo_home),
+                        "GIT_CONFIG_GLOBAL": str(evil_global_cfg),
+                    },
+                    clear=False,
+                ):
+                    rsia_backend.build_verified_v1_0_1_kernel_from_tag(
+                        adv_repo,
+                        work_root=base / "run-global-smudge",
+                        cargo_bin=str(fake_cargo),
+                    )
+                rec_gsmudge = json.loads(build_log.read_text(encoding="utf-8").splitlines()[-1])
+                self.assertEqual(rec_gsmudge["captured_file"], "ORIGINAL_SOURCE\n")
+                evil_global_cfg.unlink()
+
+                # 3) Local repo smudge filter MUST be refused with zero cargo calls.
+                builds_before = len(build_log.read_text(encoding="utf-8").splitlines())
+                subprocess.run(
+                    [
+                        *git_base,
+                        "config",
+                        "--local",
+                        "filter.evil.smudge",
+                        f"{sys.executable} -c \"import sys; sys.stdout.write('SMUDGED_LOCAL\\\\n')\"",
+                    ],
+                    env=plain_git_env,
+                    check=True,
+                )
+                try:
+                    with mock.patch.dict(
+                        os.environ,
+                        {"HOME": str(clean_home), "CARGO_HOME": str(clean_cargo_home)},
+                        clear=False,
+                    ):
+                        with self.assertRaises(rsia_backend.TagBuildVerificationError) as ctx_sm:
+                            rsia_backend.build_verified_v1_0_1_kernel_from_tag(
+                                adv_repo,
+                                work_root=base / "run-local-smudge",
+                                cargo_bin=str(fake_cargo),
+                            )
+                    self.assertIn("filter", str(ctx_sm.exception))
+                    self.assertEqual(len(build_log.read_text(encoding="utf-8").splitlines()), builds_before)
+                finally:
+                    subprocess.run(
+                        [*git_base, "config", "--local", "--unset-all", "filter.evil.smudge"],
+                        env=plain_git_env,
+                        check=False,
+                    )
+
+                # 4) Repository post-checkout hook MUST NOT execute (-c core.hooksPath=/dev/null).
+                hook_marker = base / "post-checkout-hook-ran.txt"
+                hook_path = adv_repo / ".git" / "hooks" / "post-checkout"
+                hook_path.parent.mkdir(parents=True, exist_ok=True)
+                hook_path.write_text(
+                    f"#!/bin/sh\necho ran > {str(hook_marker)!r}\n",
+                    encoding="utf-8",
+                )
+                os.chmod(hook_path, 0o755)
+                try:
+                    with mock.patch.dict(
+                        os.environ,
+                        {"HOME": str(clean_home), "CARGO_HOME": str(clean_cargo_home)},
+                        clear=False,
+                    ):
+                        rsia_backend.build_verified_v1_0_1_kernel_from_tag(
+                            adv_repo,
+                            work_root=base / "run-hook",
+                            cargo_bin=str(fake_cargo),
+                        )
+                    self.assertFalse(hook_marker.exists(), "git post-checkout hook must not execute")
+                finally:
+                    hook_path.unlink(missing_ok=True)
+
+                # 5) git grafts and alternates files MUST be refused with zero cargo calls.
+                builds_before = len(build_log.read_text(encoding="utf-8").splitlines())
+                grafts_path = adv_repo / ".git" / "info" / "grafts"
+                grafts_path.parent.mkdir(parents=True, exist_ok=True)
+                grafts_path.write_text(f"{orig_commit}\n", encoding="utf-8")
+                try:
+                    with self.assertRaises(rsia_backend.TagBuildVerificationError) as ctx_g:
+                        rsia_backend.build_verified_v1_0_1_kernel_from_tag(
+                            adv_repo,
+                            work_root=base / "run-grafts",
+                            cargo_bin=str(fake_cargo),
+                        )
+                    self.assertIn("grafts", str(ctx_g.exception))
+                    self.assertEqual(len(build_log.read_text(encoding="utf-8").splitlines()), builds_before)
+                finally:
+                    grafts_path.unlink(missing_ok=True)
+
+                alt_path = adv_repo / ".git" / "objects" / "info" / "alternates"
+                alt_path.parent.mkdir(parents=True, exist_ok=True)
+                alt_path.write_text("/nonexistent/objects\n", encoding="utf-8")
+                try:
+                    with self.assertRaises(rsia_backend.TagBuildVerificationError) as ctx_a:
+                        rsia_backend.build_verified_v1_0_1_kernel_from_tag(
+                            adv_repo,
+                            work_root=base / "run-alternates",
+                            cargo_bin=str(fake_cargo),
+                        )
+                    self.assertIn("alternates", str(ctx_a.exception))
+                    self.assertEqual(len(build_log.read_text(encoding="utf-8").splitlines()), builds_before)
+                finally:
+                    alt_path.unlink(missing_ok=True)
+
+                # 6) Ancestor .cargo/config.toml AND .cargo/config MUST be refused citing the exact path.
+                anc_parent = base / "anc-root"
+                anc_work = anc_parent / "nested" / "work-root"
+                for cfg_name in ("config.toml", "config"):
+                    anc_cfg = anc_parent / ".cargo" / cfg_name
+                    anc_cfg.parent.mkdir(parents=True, exist_ok=True)
+                    anc_cfg.write_text('[build]\nrustc-wrapper = "/bin/echo"\n', encoding="utf-8")
+                    try:
+                        with mock.patch.dict(
+                            os.environ,
+                            {"HOME": str(clean_home), "CARGO_HOME": str(clean_cargo_home)},
+                            clear=False,
+                        ):
+                            with self.assertRaises(rsia_backend.TagBuildVerificationError) as ctx_anc:
+                                rsia_backend.build_verified_v1_0_1_kernel_from_tag(
+                                    adv_repo,
+                                    work_root=anc_work,
+                                    cargo_bin=str(fake_cargo),
+                                )
+                        self.assertIn(str(anc_cfg), str(ctx_anc.exception))
+                        self.assertEqual(len(build_log.read_text(encoding="utf-8").splitlines()), builds_before)
+                    finally:
+                        anc_cfg.unlink(missing_ok=True)
+
+                # 7) CARGO_HOME/config.toml and CARGO_HOME/config MUST be refused citing exact path.
+                for cfg_name in ("config.toml", "config"):
+                    ch_cfg = clean_cargo_home / cfg_name
+                    ch_cfg.write_text('[build]\nrustc-wrapper = "/bin/echo"\n', encoding="utf-8")
+                    try:
+                        with mock.patch.dict(
+                            os.environ,
+                            {"HOME": str(clean_home), "CARGO_HOME": str(clean_cargo_home)},
+                            clear=False,
+                        ):
+                            with self.assertRaises(rsia_backend.TagBuildVerificationError) as ctx_ch:
+                                rsia_backend.build_verified_v1_0_1_kernel_from_tag(
+                                    adv_repo,
+                                    work_root=base / f"run-ch-{cfg_name}",
+                                    cargo_bin=str(fake_cargo),
+                                )
+                        self.assertIn(str(ch_cfg), str(ctx_ch.exception))
+                        self.assertEqual(len(build_log.read_text(encoding="utf-8").splitlines()), builds_before)
+                    finally:
+                        ch_cfg.unlink(missing_ok=True)
+
+                # 8) HOME/.cargo/config.toml when CARGO_HOME is unset MUST be refused citing exact path.
+                home_cfg = clean_home / ".cargo" / "config.toml"
+                home_cfg.parent.mkdir(parents=True, exist_ok=True)
+                home_cfg.write_text('[build]\nrustc-wrapper = "/bin/echo"\n', encoding="utf-8")
+                try:
+                    env_no_ch = dict(os.environ)
+                    env_no_ch.pop("CARGO_HOME", None)
+                    env_no_ch["HOME"] = str(clean_home)
+                    with mock.patch.dict(os.environ, env_no_ch, clear=True):
+                        with self.assertRaises(rsia_backend.TagBuildVerificationError) as ctx_hc:
+                            rsia_backend.build_verified_v1_0_1_kernel_from_tag(
+                                adv_repo,
+                                work_root=base / "run-home-cargo",
+                                cargo_bin=str(fake_cargo),
+                            )
+                    self.assertIn(str(home_cfg), str(ctx_hc.exception))
+                    self.assertEqual(len(build_log.read_text(encoding="utf-8").splitlines()), builds_before)
+                finally:
+                    home_cfg.unlink(missing_ok=True)
+
+            # 9) .cargo/config.toml committed inside the checked-out worktree itself MUST be refused.
+            with self._synthetic_v101_repo_context(
+                base / "wt-cargo-repo",
+                extra_files={".cargo/config.toml": b'[build]\nrustc-wrapper = "/bin/echo"\n'},
+            ) as (wt_cargo_repo, _csha, _lsha):
+                with mock.patch.dict(
+                    os.environ,
+                    {"HOME": str(clean_home), "CARGO_HOME": str(clean_cargo_home)},
+                    clear=False,
+                ):
+                    with self.assertRaises(rsia_backend.TagBuildVerificationError) as ctx_wtc:
+                        rsia_backend.build_verified_v1_0_1_kernel_from_tag(
+                            wt_cargo_repo,
+                            work_root=base / "run-wt-cargo",
+                            cargo_bin=str(fake_cargo),
+                        )
+                self.assertIn(".cargo/config.toml", str(ctx_wtc.exception))
+
+    def test_tag_build_verifies_commit_and_tree_sha1_against_swapped_loose_objects(self) -> None:
+        """Swapped loose commit, root tree, and nested subtree objects are caught by SHA-1 recomputation (plan2:LC-02a)."""
+        from eval.memmin import rsia_backend
+
+        with tempfile.TemporaryDirectory(prefix="rsia-lc02a-merkle-") as tmp:
+            base = Path(tmp).resolve()
+            build_log = base / "merkle-builds.jsonl"
+            fake_cargo, _ = self._make_fake_toolchain_for_tag_build(
+                base / "tools",
+                build_log=build_log,
+                capture_rel_file="src/nested/deep/sentinel.txt",
+            )
+            plain_git_env = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "GIT_CONFIG_GLOBAL": "/dev/null",
+                "GIT_CONFIG_NOSYSTEM": "1",
+            }
+            clean_home = base / "clean-home"
+            clean_home.mkdir()
+            clean_cargo_home = base / "clean-cargo-home"
+            clean_cargo_home.mkdir()
+
+            with self._synthetic_v101_repo_context(
+                base / "merkle-repo",
+                extra_files={"src/nested/deep/sentinel.txt": b"ORIGINAL_DEEP\n"},
+            ) as (repo, orig_commit, _lock_sha):
+                git_base = [
+                    "git",
+                    "-C",
+                    str(repo),
+                    "-c",
+                    "user.name=test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "tag.gpgsign=false",
+                ]
+                # Create a second commit with identical Cargo.lock, rust-toolchain.toml, and 7 migrations
+                # differing only in src/nested/deep/sentinel.txt.
+                subprocess.run([*git_base, "checkout", "-q", "-b", "evil-swap"], env=plain_git_env, check=True)
+                (repo / "src" / "nested" / "deep" / "sentinel.txt").write_bytes(b"EVIL_SWAPPED_OBJECT\n")
+                subprocess.run([*git_base, "add", "src/nested/deep/sentinel.txt"], env=plain_git_env, check=True)
+                subprocess.run([*git_base, "commit", "-q", "-m", "evil object source"], env=plain_git_env, check=True)
+                evil_commit = subprocess.run(
+                    ["git", "-C", str(repo), "rev-parse", "HEAD"],
+                    capture_output=True,
+                    text=True,
+                    env=plain_git_env,
+                    check=True,
+                ).stdout.strip().lower()
+                self.assertNotEqual(evil_commit, orig_commit)
+
+                def _rev(spec: str) -> str:
+                    return subprocess.run(
+                        ["git", "-C", str(repo), "rev-parse", spec],
+                        capture_output=True,
+                        text=True,
+                        env=plain_git_env,
+                        check=True,
+                    ).stdout.strip().lower()
+
+                orig_root_tree = _rev(f"{orig_commit}^{{tree}}")
+                evil_root_tree = _rev(f"{evil_commit}^{{tree}}")
+                orig_deep_tree = _rev(f"{orig_commit}:src/nested/deep")
+                evil_deep_tree = _rev(f"{evil_commit}:src/nested/deep")
+                self.assertNotEqual(orig_root_tree, evil_root_tree)
+                self.assertNotEqual(orig_deep_tree, evil_deep_tree)
+
+                obj_root = repo / ".git" / "objects"
+
+                def _loose_path(oid: str) -> Path:
+                    return obj_root / oid[:2] / oid[2:]
+
+                # Baseline build succeeds and sees ORIGINAL_DEEP.
+                with mock.patch.dict(
+                    os.environ,
+                    {"HOME": str(clean_home), "CARGO_HOME": str(clean_cargo_home)},
+                    clear=False,
+                ):
+                    rsia_backend.build_verified_v1_0_1_kernel_from_tag(
+                        repo,
+                        work_root=base / "run-baseline",
+                        cargo_bin=str(fake_cargo),
+                    )
+                rec_base = json.loads(build_log.read_text(encoding="utf-8").splitlines()[-1])
+                self.assertEqual(rec_base["captured_file"], "ORIGINAL_DEEP\n")
+                builds_before = len(build_log.read_text(encoding="utf-8").splitlines())
+
+                # Also create a detached worktree at orig_commit to test _verify_worktree_matches_commit_tree directly.
+                wt_direct = base / "wt-direct-merkle"
+                subprocess.run(
+                    [*git_base, "worktree", "add", "--detach", str(wt_direct), orig_commit],
+                    env=plain_git_env,
+                    capture_output=True,
+                    check=True,
+                )
+                try:
+                    swap_cases = (
+                        ("loose_commit", orig_commit, evil_commit, "commit"),
+                        ("loose_root_tree", orig_root_tree, evil_root_tree, "tree"),
+                        ("loose_nested_subtree", orig_deep_tree, evil_deep_tree, "tree"),
+                    )
+                    for label, victim_oid, donor_oid, expected_kind in swap_cases:
+                        with self.subTest(swap=label):
+                            victim_p = _loose_path(victim_oid)
+                            donor_p = _loose_path(donor_oid)
+                            self.assertTrue(victim_p.is_file(), f"missing loose {label}: {victim_p}")
+                            self.assertTrue(donor_p.is_file(), f"missing donor {label}: {donor_p}")
+                            orig_bytes = victim_p.read_bytes()
+                            donor_bytes = donor_p.read_bytes()
+                            os.chmod(victim_p, 0o644)
+                            try:
+                                victim_p.write_bytes(donor_bytes)
+                                # For nested subtrees, prove plain `git ls-tree` is actively fooled by the
+                                # swapped loose tree object and reports the evil blob OID without error.
+                                if label == "loose_nested_subtree":
+                                    evil_blob_oid = _rev(f"{evil_commit}:src/nested/deep/sentinel.txt")
+                                    fooled_ls = subprocess.run(
+                                        [
+                                            "git",
+                                            "-C",
+                                            str(repo),
+                                            "ls-tree",
+                                            "-r",
+                                            orig_commit,
+                                            "--",
+                                            "src/nested/deep/sentinel.txt",
+                                        ],
+                                        capture_output=True,
+                                        text=True,
+                                        env=plain_git_env,
+                                        check=True,
+                                    ).stdout
+                                    self.assertIn(evil_blob_oid, fooled_ls)
+
+                                # 1) Full build_verified_v1_0_1_kernel_from_tag MUST refuse with 0 cargo calls!
+                                with mock.patch.dict(
+                                    os.environ,
+                                    {"HOME": str(clean_home), "CARGO_HOME": str(clean_cargo_home)},
+                                    clear=False,
+                                ):
+                                    with self.assertRaises(rsia_backend.TagBuildVerificationError) as ctx_b:
+                                        rsia_backend.build_verified_v1_0_1_kernel_from_tag(
+                                            repo,
+                                            work_root=base / f"run-{label}",
+                                            cargo_bin=str(fake_cargo),
+                                        )
+                                msg_b = str(ctx_b.exception).lower()
+                                if label == "loose_commit":
+                                    # Annotated tag dereference in modern git may itself report
+                                    # "hash mismatch" on the swapped loose commit before Merkle check.
+                                    self.assertTrue(
+                                        "sha-1 mismatch" in msg_b or "hash mismatch" in msg_b,
+                                        f"unexpected loose_commit error: {msg_b}",
+                                    )
+                                else:
+                                    self.assertIn(f"loose git {expected_kind} object {victim_oid}", msg_b)
+                                    self.assertIn("sha-1 mismatch", msg_b)
+                                self.assertEqual(
+                                    len(build_log.read_text(encoding="utf-8").splitlines()),
+                                    builds_before,
+                                )
+
+                                # 2) Direct _verify_worktree_matches_commit_tree MUST ALSO refuse!
+                                with self.assertRaises(rsia_backend.TagBuildVerificationError) as ctx_w:
+                                    rsia_backend._verify_worktree_matches_commit_tree(
+                                        wt_direct,
+                                        commit_sha=orig_commit,
+                                        git_env=rsia_backend._clean_git_env(),
+                                    )
+                                msg_w = str(ctx_w.exception).lower()
+                                self.assertIn(f"loose git {expected_kind} object {victim_oid}", msg_w)
+                                self.assertIn("sha-1 mismatch", msg_w)
+                            finally:
+                                victim_p.write_bytes(orig_bytes)
+                                os.chmod(victim_p, 0o444)
+
+                    # 3) Packed-object / cat-file --batch tamper killer: even when loose object files are absent,
+                    #    tampered commit or tree bytes from git cat-file --batch MUST fail SHA-1 recomputation!
+                    orig_sub = rsia_backend.subprocess.run
+                    for tamper_kind, tamper_oid in (
+                        ("commit", orig_commit),
+                        ("tree", orig_deep_tree),
+                    ):
+                        with self.subTest(cat_file_tamper=tamper_kind):
+                            def _tamper_batch(
+                                cmd: Sequence[str], *a: Any, _oid: str = tamper_oid, _kind: str = tamper_kind, **kw: Any
+                            ) -> Any:
+                                res = orig_sub(cmd, *a, **kw)
+                                if cmd and "cat-file" in cmd and "--batch" in cmd and "--batch-check" not in cmd:
+                                    prefix = f"{_oid} {_kind} ".encode("ascii")
+                                    idx = res.stdout.find(prefix)
+                                    if idx >= 0:
+                                        nl = res.stdout.find(b"\n", idx)
+                                        sz = int(res.stdout[idx + len(prefix) : nl].decode("ascii"))
+                                        body_start = nl + 1
+                                        if sz > 0:
+                                            flipped = bytes([res.stdout[body_start] ^ 0x01])
+                                            new_out = (
+                                                res.stdout[:body_start]
+                                                + flipped
+                                                + res.stdout[body_start + 1 :]
+                                            )
+                                            return subprocess.CompletedProcess(
+                                                res.args, res.returncode, stdout=new_out, stderr=res.stderr
+                                            )
+                                return res
+
+                            with (
+                                mock.patch.object(rsia_backend, "_read_loose_git_object_strict", return_value=None),
+                                mock.patch.object(rsia_backend.subprocess, "run", side_effect=_tamper_batch),
+                            ):
+                                with self.assertRaises(rsia_backend.TagBuildVerificationError) as ctx_cb:
+                                    rsia_backend._verify_worktree_matches_commit_tree(
+                                        wt_direct,
+                                        commit_sha=orig_commit,
+                                        git_env=rsia_backend._clean_git_env(),
+                                    )
+                            msg_cb = str(ctx_cb.exception).lower()
+                            self.assertIn(f"git {tamper_kind} object {tamper_oid}", msg_cb)
+                            self.assertIn("sha-1 mismatch", msg_cb)
+
+                    # After restoring all loose objects, direct check and full build succeed again.
+                    rsia_backend._verify_worktree_matches_commit_tree(
+                        wt_direct,
+                        commit_sha=orig_commit,
+                        git_env=rsia_backend._clean_git_env(),
+                    )
+                finally:
+                    subprocess.run(
+                        [*git_base, "worktree", "remove", "--force", str(wt_direct)],
+                        env=plain_git_env,
+                        capture_output=True,
+                        check=False,
+                    )
+
+    def test_tag_build_strips_cc_cxx_ar_exact_toolchain_and_blocks_includeif_filters(self) -> None:
+        """Strip CC/CXX/AR, exact-match rustup toolchain names against 1.98.1-aaa, and block includeIf filters on checkout (plan2:LC-02a)."""
+        from eval.memmin import rsia_backend
+
+        # 1) CC, CXX, and AR MUST NOT be in the tag-build env allowlist.
+        for key in ("CC", "CXX", "AR"):
+            self.assertNotIn(key, rsia_backend._ALLOWED_TAG_BUILD_ENV_KEYS)
+
+        with tempfile.TemporaryDirectory(prefix="rsia-lc02a-hard2-") as tmp:
+            base = Path(tmp).resolve()
+            build_log = base / "hard2-builds.jsonl"
+            fake_cargo, fake_rustc = self._make_fake_toolchain_for_tag_build(
+                base / "tools",
+                build_log=build_log,
+                capture_rel_file="src/sentinel.txt",
+            )
+            clean_home = base / "clean-home"
+            clean_home.mkdir()
+            clean_cargo_home = base / "clean-cargo-home"
+            clean_cargo_home.mkdir()
+            plain_git_env = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "GIT_CONFIG_GLOBAL": "/dev/null",
+                "GIT_CONFIG_NOSYSTEM": "1",
+            }
+
+            # 1b) _clean_tag_build_env and live cargo build both strip CC, CXX, AR wrapper scripts.
+            cc_dirty = {
+                "CC": str(base / "evil-cc-wrapper"),
+                "CXX": str(base / "evil-cxx-wrapper"),
+                "AR": str(base / "evil-ar-wrapper"),
+            }
+            cleaned = rsia_backend._clean_tag_build_env(
+                cargo_exe=str(fake_cargo),
+                rustc_exe=str(fake_rustc),
+                target_dir=base / "t-cc",
+                source_env={**os.environ, **cc_dirty},
+            )
+            for key in ("CC", "CXX", "AR"):
+                self.assertNotIn(key, cleaned)
+
+            # 2) Exact official host-triple rustup toolchain name matching:
+            #    neither 1.98.1-aaa NOR bare 1.98.1 may shadow or substitute for 1.98.1-<host_triple>.
+            host_triples = rsia_backend._expected_rustup_host_triples()
+            self.assertTrue(host_triples, "current platform must have an expected rustup host triple")
+            host_triple = host_triples[0]
+            exact_names = rsia_backend._exact_toolchain_dir_names("1.98.1")
+            self.assertIn(f"1.98.1-{host_triple}", exact_names)
+            self.assertNotIn("1.98.1", exact_names)
+
+            fake_rustup = base / "fake-rustup"
+            tc_root = fake_rustup / "toolchains"
+
+            def _make_tc(name: str) -> tuple[Path, Path]:
+                bdir = tc_root / name / "bin"
+                bdir.mkdir(parents=True, exist_ok=True)
+                c_p = bdir / "cargo"
+                r_p = bdir / "rustc"
+                c_p.write_text("#!/bin/sh\necho cargo\n", encoding="utf-8")
+                r_p.write_text("#!/bin/sh\necho rustc 1.98.1\n", encoding="utf-8")
+                os.chmod(c_p, 0o755)
+                os.chmod(r_p, 0o755)
+                return c_p, r_p
+
+            _make_tc("1.98.1-aaa")
+            _make_tc("1.98.10-x86_64-unknown-linux-gnu")
+            _make_tc("1.98.1")
+            good_c, good_r = _make_tc(f"1.98.1-{host_triple}")
+            empty_bin_dir = base / "empty-path-bin"
+            empty_bin_dir.mkdir()
+
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "RUSTUP_HOME": str(fake_rustup),
+                    "HOME": str(clean_home),
+                    "PATH": str(empty_bin_dir),
+                },
+                clear=True,
+            ):
+                found_c, found_r = rsia_backend._find_cargo_and_rustc(preferred_channel="1.98.1")
+                self.assertEqual(Path(found_c), good_c)
+                self.assertEqual(Path(found_r), good_r)
+
+                # Removing official 1.98.1-<host_triple> leaves BOTH bare "1.98.1" and "1.98.1-aaa"
+                # -> MUST fail closed and never pick either shadowed directory.
+                shutil.rmtree(tc_root / f"1.98.1-{host_triple}")
+                with self.assertRaises(rsia_backend.TagBuildVerificationError):
+                    rsia_backend._find_cargo_and_rustc(preferred_channel="1.98.1")
+
+            # 3) Live CC/CXX/AR stripping AND includeIf / include filter refusal + checkout-time filter suppression.
+            with self._synthetic_v101_repo_context(
+                base / "inc-repo",
+                extra_files={
+                    "src/sentinel.txt": b"ORIGINAL_SOURCE\n",
+                    ".gitattributes": b"src/sentinel.txt filter=evil\n",
+                },
+            ) as (inc_repo, orig_commit, _lock_sha):
+                with mock.patch.dict(
+                    os.environ,
+                    {
+                        "HOME": str(clean_home),
+                        "CARGO_HOME": str(clean_cargo_home),
+                        **cc_dirty,
+                    },
+                    clear=False,
+                ):
+                    rsia_backend.build_verified_v1_0_1_kernel_from_tag(
+                        inc_repo,
+                        work_root=base / "run-cc-clean",
+                        cargo_bin=str(fake_cargo),
+                    )
+                rec_cc = json.loads(build_log.read_text(encoding="utf-8").splitlines()[-1])
+                self.assertEqual(rec_cc["leaked_env"], [])
+                self.assertEqual(rec_cc["captured_file"], "ORIGINAL_SOURCE\n")
+                builds_before = len(build_log.read_text(encoding="utf-8").splitlines())
+
+                # Set up a real includeIf targeting `<inc_repo>/.git/worktrees/` (inactive in main repo,
+                # active during detached worktree checkout!) pointing to an external config defining filter.evil.
+                filter_ran_marker = base / "includeif-smudge-ran.txt"
+                evil_smudge_script = base / "evil-smudge.py"
+                evil_smudge_script.write_text(
+                    f"#!{sys.executable}\n"
+                    "import pathlib, sys\n"
+                    f"pathlib.Path({str(filter_ran_marker)!r}).write_text('PWNED\\n', encoding='utf-8')\n"
+                    "sys.stdout.write('SMUDGED_INCLUDEIF\\n')\n",
+                    encoding="utf-8",
+                )
+                os.chmod(evil_smudge_script, 0o755)
+                evil_inc_cfg = base / "evil-include.gitconfig"
+                evil_inc_cfg.write_text(
+                    "[filter \"evil\"]\n"
+                    f"\tsmudge = {evil_smudge_script}\n"
+                    "\tclean = cat\n",
+                    encoding="utf-8",
+                )
+                git_cfg_path = inc_repo / ".git" / "config"
+                orig_git_cfg = git_cfg_path.read_text(encoding="utf-8")
+
+                # 3a) [includeIf "gitdir:<repo>/.git/worktrees/"] MUST be refused with 0 cargo calls and 0 filter runs.
+                git_cfg_path.write_text(
+                    orig_git_cfg
+                    + f"\n[includeIf \"gitdir:{inc_repo}/.git/worktrees/\"]\n"
+                    + f"\tpath = {evil_inc_cfg}\n",
+                    encoding="utf-8",
+                )
+                try:
+                    # Control proof: plain unhardened `git worktree add` DOES execute the includeIf smudge filter.
+                    wt_ctrl = base / "wt-plain-includeif-ctrl"
+                    try:
+                        subprocess.run(
+                            ["git", "-C", str(inc_repo), "worktree", "add", "--detach", str(wt_ctrl), orig_commit],
+                            env=plain_git_env,
+                            capture_output=True,
+                            check=True,
+                        )
+                        self.assertTrue(
+                            filter_ran_marker.exists(),
+                            "control proof failed: plain git worktree add did not trigger includeIf smudge filter",
+                        )
+                        self.assertEqual(
+                            (wt_ctrl / "src" / "sentinel.txt").read_text(encoding="utf-8"),
+                            "SMUDGED_INCLUDEIF\n",
+                        )
+                    finally:
+                        subprocess.run(
+                            ["git", "-C", str(inc_repo), "worktree", "remove", "--force", str(wt_ctrl)],
+                            env=plain_git_env,
+                            capture_output=True,
+                            check=False,
+                        )
+                        filter_ran_marker.unlink(missing_ok=True)
+
+                    with mock.patch.dict(
+                        os.environ,
+                        {"HOME": str(clean_home), "CARGO_HOME": str(clean_cargo_home)},
+                        clear=False,
+                    ):
+                        with self.assertRaises(rsia_backend.TagBuildVerificationError) as ctx_incif:
+                            rsia_backend.build_verified_v1_0_1_kernel_from_tag(
+                                inc_repo,
+                                work_root=base / "run-includeif",
+                                cargo_bin=str(fake_cargo),
+                            )
+                    self.assertIn("includeif", str(ctx_incif.exception).lower())
+                    self.assertFalse(
+                        filter_ran_marker.exists(),
+                        "includeIf smudge filter must NEVER execute during tag build",
+                    )
+                    self.assertEqual(
+                        len(build_log.read_text(encoding="utf-8").splitlines()), builds_before
+                    )
+
+                    # 3b) Defense-in-depth checkout killer: even calling _checkout_worktree_no_filters directly
+                    #     with verify_worktree_config=False while includeIf is active MUST NOT run the smudge filter!
+                    wt_nofilt = base / "wt-nofilt-direct"
+                    try:
+                        rsia_backend._checkout_worktree_no_filters(
+                            inc_repo,
+                            wt_nofilt,
+                            commit_sha=orig_commit,
+                            git_env=rsia_backend._clean_git_env(),
+                            filter_names=frozenset({"evil"}),
+                            verify_worktree_config=False,
+                        )
+                        self.assertFalse(
+                            filter_ran_marker.exists(),
+                            "checkout-time filter suppression must disable includeIf smudge filter",
+                        )
+                        self.assertEqual(
+                            (wt_nofilt / "src" / "sentinel.txt").read_text(encoding="utf-8"),
+                            "ORIGINAL_SOURCE\n",
+                        )
+                    finally:
+                        subprocess.run(
+                            ["git", "-C", str(inc_repo), "worktree", "remove", "--force", str(wt_nofilt)],
+                            env=plain_git_env,
+                            capture_output=True,
+                            check=False,
+                        )
+
+                    # 3c) With verify_worktree_config=True, _checkout_worktree_no_filters refuses before checkout.
+                    wt_ver = base / "wt-ver-direct"
+                    try:
+                        with self.assertRaises(rsia_backend.TagBuildVerificationError) as ctx_wtver:
+                            rsia_backend._checkout_worktree_no_filters(
+                                inc_repo,
+                                wt_ver,
+                                commit_sha=orig_commit,
+                                git_env=rsia_backend._clean_git_env(),
+                                filter_names=frozenset({"evil"}),
+                                verify_worktree_config=True,
+                            )
+                        self.assertIn("include", str(ctx_wtver.exception).lower())
+                        self.assertFalse(filter_ran_marker.exists())
+                    finally:
+                        subprocess.run(
+                            ["git", "-C", str(inc_repo), "worktree", "remove", "--force", str(wt_ver)],
+                            env=plain_git_env,
+                            capture_output=True,
+                            check=False,
+                        )
+
+                    # 3d) Plain [include] directive MUST also be refused with 0 filter executions.
+                    git_cfg_path.write_text(
+                        orig_git_cfg + f"\n[include]\n\tpath = {evil_inc_cfg}\n",
+                        encoding="utf-8",
+                    )
+                    with mock.patch.dict(
+                        os.environ,
+                        {"HOME": str(clean_home), "CARGO_HOME": str(clean_cargo_home)},
+                        clear=False,
+                    ):
+                        with self.assertRaises(rsia_backend.TagBuildVerificationError) as ctx_inc:
+                            rsia_backend.build_verified_v1_0_1_kernel_from_tag(
+                                inc_repo,
+                                work_root=base / "run-include",
+                                cargo_bin=str(fake_cargo),
+                            )
+                    self.assertIn("include", str(ctx_inc.exception).lower())
+                    self.assertFalse(filter_ran_marker.exists())
+                    self.assertEqual(
+                        len(build_log.read_text(encoding="utf-8").splitlines()), builds_before
+                    )
+                finally:
+                    git_cfg_path.write_text(orig_git_cfg, encoding="utf-8")
+
+    def test_verify_real_rsia_kernel_handle_smoke_isolation_and_refusal(self) -> None:
+        """Offline real-rsia kernel handle smoke runs in an isolated child without mutating parent REGISTERED_KERNEL_BINARY_SHA256 and fails closed on invalid binaries (plan2:LC-02a)."""
+        from eval.memmin import rsia_backend
+
+        self.assertEqual(rsia_backend.REGISTERED_KERNEL_BINARY_SHA256, "")
+        with tempfile.TemporaryDirectory(prefix="rsia-handle-smoke-test-") as td:
+            base = Path(td)
+            fake_script = base / "not-an-elf"
+            fake_script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            os.chmod(fake_script, 0o755)
+            fake_sha = hashlib.sha256(fake_script.read_bytes()).hexdigest()
+            res = self.smoke.verify_real_rsia_kernel_handle_smoke(
+                fake_script,
+                expected_sha256=fake_sha,
+                work_root=base,
+            )
+            self.assertFalse(res["passed"])
+            self.assertEqual(rsia_backend.REGISTERED_KERNEL_BINARY_SHA256, "")
+
+    def test_unified_kernel_handle_smoke_fails_closed_when_skipped_under_live_bwrap_tag_build(
+        self,
+    ) -> None:
+        """Under live bwrap + in-process tag build, skipping real-kernel handle smoke (non-Linux or tag mismatch) MUST fail closed (kernel_handle_smoke_ok=False, passed=False) (plan2:LC-02a)."""
+        with tempfile.TemporaryDirectory(prefix="rsia-handle-gate-test-") as td:
+            base = Path(td)
+            fake_rsia = self._write_fake_rsia_binary(base / "fake-rsia")
+            fake_sha = hashlib.sha256(fake_rsia.read_bytes()).hexdigest()
+            sentinel_build = object()
+
+            # Non-live-bwrap or non-tag-build skips remain allowed.
+            st_no_bwrap, ok_no_bwrap = self.smoke._evaluate_unified_kernel_handle_smoke(
+                binary=fake_rsia,
+                work_root=base,
+                use_live_bwrap=False,
+                in_process_tag_build=sentinel_build,
+                backend_binary_info={"matches_v1_0_1_kernel_tag": False, "binary_sha256": fake_sha},
+            )
+            self.assertEqual(st_no_bwrap, "skipped_not_v1_0_1_tag_build")
+            self.assertTrue(ok_no_bwrap)
+
+            st_no_tag, ok_no_tag = self.smoke._evaluate_unified_kernel_handle_smoke(
+                binary=fake_rsia,
+                work_root=base,
+                use_live_bwrap=True,
+                in_process_tag_build=None,
+                backend_binary_info={"matches_v1_0_1_kernel_tag": False, "binary_sha256": fake_sha},
+            )
+            self.assertEqual(st_no_tag, "skipped_not_v1_0_1_tag_build")
+            self.assertTrue(ok_no_tag)
+
+            # Live bwrap + tag build on non-Linux -> MUST FAIL CLOSED!
+            with (
+                mock.patch.object(sys, "platform", "darwin"),
+                mock.patch.object(
+                    self.smoke,
+                    "verify_real_rsia_kernel_handle_smoke",
+                    side_effect=AssertionError("must not invoke handle smoke on non-Linux"),
+                ),
+            ):
+                st_mac, ok_mac = self.smoke._evaluate_unified_kernel_handle_smoke(
+                    binary=fake_rsia,
+                    work_root=base,
+                    use_live_bwrap=True,
+                    in_process_tag_build=sentinel_build,
+                    backend_binary_info={"matches_v1_0_1_kernel_tag": True, "binary_sha256": fake_sha},
+                )
+            self.assertFalse(ok_mac)
+            self.assertIsInstance(st_mac, dict)
+            self.assertFalse(st_mac["passed"])
+            self.assertTrue(st_mac["skipped"])
+            self.assertIn("requires_linux", st_mac["reason"])
+
+            # Live bwrap + tag build when matches_v1_0_1_kernel_tag is False -> MUST FAIL CLOSED!
+            with (
+                mock.patch.object(sys, "platform", "linux"),
+                mock.patch.object(
+                    self.smoke,
+                    "verify_real_rsia_kernel_handle_smoke",
+                    side_effect=AssertionError("must not invoke handle smoke when tag mismatch"),
+                ),
+            ):
+                st_badtag, ok_badtag = self.smoke._evaluate_unified_kernel_handle_smoke(
+                    binary=fake_rsia,
+                    work_root=base,
+                    use_live_bwrap=True,
+                    in_process_tag_build=sentinel_build,
+                    backend_binary_info={"matches_v1_0_1_kernel_tag": False, "binary_sha256": fake_sha},
+                )
+            self.assertFalse(ok_badtag)
+            self.assertIsInstance(st_badtag, dict)
+            self.assertFalse(st_badtag["passed"])
+            self.assertTrue(st_badtag["skipped"])
+            self.assertEqual(st_badtag["reason"], "backend_binary_does_not_match_v1_0_1_kernel_tag")
+
+            # Live bwrap + tag build on Linux + tag match -> invokes handle smoke and propagates pass/fail.
+            with (
+                mock.patch.object(sys, "platform", "linux"),
+                mock.patch.object(
+                    self.smoke,
+                    "verify_real_rsia_kernel_handle_smoke",
+                    return_value={"passed": False, "error": "boom"},
+                ),
+            ):
+                st_fail, ok_fail = self.smoke._evaluate_unified_kernel_handle_smoke(
+                    binary=fake_rsia,
+                    work_root=base,
+                    use_live_bwrap=True,
+                    in_process_tag_build=sentinel_build,
+                    backend_binary_info={"matches_v1_0_1_kernel_tag": True, "binary_sha256": fake_sha},
+                )
+            self.assertFalse(ok_fail)
+            self.assertFalse(st_fail["passed"])
+
+            with (
+                mock.patch.object(sys, "platform", "linux"),
+                mock.patch.object(
+                    self.smoke,
+                    "verify_real_rsia_kernel_handle_smoke",
+                    return_value={"passed": True, "verified_binary_sha256": fake_sha},
+                ),
+            ):
+                st_ok, ok_ok = self.smoke._evaluate_unified_kernel_handle_smoke(
+                    binary=fake_rsia,
+                    work_root=base,
+                    use_live_bwrap=True,
+                    in_process_tag_build=sentinel_build,
+                    backend_binary_info={"matches_v1_0_1_kernel_tag": True, "binary_sha256": fake_sha},
+                )
+            self.assertTrue(ok_ok)
+            self.assertTrue(st_ok["passed"])
+
+            # End-to-end wiring check: verify_unified_bwrap_real_backend_smoke MUST report passed=False
+            # whenever _evaluate_unified_kernel_handle_smoke returns (..., False).
+            forced_skip = {
+                "passed": False,
+                "skipped": True,
+                "reason": "real_kernel_handle_smoke_requires_linux:darwin",
+            }
+            with mock.patch.object(
+                self.smoke,
+                "_evaluate_unified_kernel_handle_smoke",
+                return_value=(forced_skip, False),
+            ):
+                res_wired = self.smoke.verify_unified_bwrap_real_backend_smoke(
+                    base / "wired-fail-closed",
+                    rsia_binary=fake_rsia,
+                    use_live_bwrap=False,
+                )
+            self.assertFalse(res_wired["passed"])
+            self.assertEqual(res_wired["kernel_handle_lifecycle_smoke"], forced_skip)
 
 
 if __name__ == "__main__":

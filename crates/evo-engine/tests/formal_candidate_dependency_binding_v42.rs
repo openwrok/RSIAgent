@@ -3134,3 +3134,43 @@ async fn issue_refuses_a_candidate_that_depends_on_an_extracted_record() {
         Err(Error::NotFound)
     ));
 }
+
+/// plan2:AM-50: archiving the run changes nothing for a candidate that leads to
+/// it. The run is still no formal dependency, so the ticket is refused and
+/// nothing is written; the reason names the form that was found.
+#[tokio::test]
+async fn issue_refuses_a_candidate_that_leads_to_an_archived_service_run() {
+    let fx = prepared(2, true).await;
+    let admin = Context::new("n", "admin", Role::Admin).unwrap();
+    let record = memory_record::memory_record(&fx.store, "n").await;
+    add_edge(&fx, "artifact", "memory-run", "artifact", "snapshot").await;
+    add_edge(
+        &fx,
+        "artifact",
+        &fx.holdout.pair.candidate_digest,
+        "memory_record",
+        &record,
+    )
+    .await;
+    for (archive, reason) in [
+        (false, "formal dependency has no schema"),
+        (true, "unsupported formal dependency schema"),
+    ] {
+        if archive {
+            let mut session = fx.store.session().await.unwrap();
+            let page = session
+                .archive_service_runs(&admin, 31 * 86_400_000, 30, 10)
+                .await
+                .unwrap();
+            assert_eq!(page.archived, 1);
+            session.commit().await.unwrap();
+        }
+        let before = catalog(&fx).await;
+        let refused = issue(&fx).await;
+        assert!(
+            matches!(&refused, Err(Error::Invalid(found)) if found == reason),
+            "{refused:?}"
+        );
+        assert_eq!(catalog(&fx).await, before);
+    }
+}

@@ -673,6 +673,20 @@ def _commit_gate0_auth_on_main(repo_dir: Path, ledger: Any, *, attempt: int | No
         )
     auth_path.parent.mkdir(parents=True, exist_ok=True)
     auth_path.write_text(json.dumps(auth_doc, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+    inst_id = ledger.ledger_instance_id
+    if isinstance(inst_id, str) and dispatch_ledger.is_valid_ledger_instance_id(inst_id):
+        marker_rel = dispatch_ledger.expected_ledger_init_marker_rel_path(
+            cfg.budget_line, cfg.registration_id
+        )
+        marker_path = repo_dir / marker_rel
+        marker_path.parent.mkdir(parents=True, exist_ok=True)
+        marker_doc = dispatch_ledger.build_ledger_init_marker_payload(
+            cfg,
+            ledger_instance_id=inst_id,
+            authorization_seq=ledger.wal_header_authorization_seq,
+            limit_digest=ledger.wal_header_limit_sha256,
+        )
+        marker_path.write_bytes(dispatch_ledger.canonical_jcs_bytes(marker_doc) + b"\n")
     _git(repo_dir, ["add", "-A", "-f"])
     _git(repo_dir, ["commit", "-q", "-m", f"commit budget auth for {cfg.budget_line}/{cfg.registration_id}"])
     sha = _git(repo_dir, ["rev-parse", "HEAD"])
@@ -978,8 +992,8 @@ def verify_item2_5_6_cluster_f7_host_configs_and_recompute(
 
     agent_tok = base / "agent.token"
     _write_0600(agent_tok, b"loopback-agent-token\n")
-    real_cred_item2 = "sk-lc02a-host-only-0123456789abcdef01234567"
-    bait_cred_item2 = "sk-lc02a-bait-only-fedcba9876543210fedcba98"
+    real_cred_item2 = "rsia-loopback-placeholder-host-0123456789abcdef01234567"
+    bait_cred_item2 = "rsia-loopback-placeholder-bait-fedcba9876543210fedcba98"
     cred_file = base / "provider.key"
     _write_0600(cred_file, (real_cred_item2 + "\n").encode("utf-8"))
 
@@ -1170,7 +1184,7 @@ def verify_item2_5_6_cluster_f7_host_configs_and_recompute(
     transcript_dump_item2.write_text("\n".join(transcript_lines) + "\n", encoding="utf-8")
     rules_item2 = base / "scan-rules-item2.json"
     rules_item2.write_text(
-        json.dumps([{"prefix": "sk-lc02a-", "min_length": 20, "max_length": 80}]) + "\n",
+        json.dumps([{"prefix": "rsia-loopback-placeholder-", "min_length": 30, "max_length": 90}]) + "\n",
         encoding="utf-8",
     )
     real_digest_item2 = hashlib.sha256(real_cred_item2.encode("ascii")).hexdigest()
@@ -1188,7 +1202,7 @@ def verify_item2_5_6_cluster_f7_host_configs_and_recompute(
                 "--rules",
                 str(rules_item2),
                 "--real-credential",
-                f"{real_digest_item2}:sk-lc02a-:{len(real_cred_item2)}",
+                f"{real_digest_item2}:rsia-loopback-placeholder-:{len(real_cred_item2)}",
                 "--bait-sha256",
                 bait_digest_item2,
             ]
@@ -1794,8 +1808,8 @@ def verify_item4_v335_rules(work_root: Path) -> dict[str, Any]:
     }
 
     # --- (4b) Zero credential leak verified by real credential_scan.py with bait control ---
-    real_cred = "sk-rsia-real-0123456789abcdef0123456789abcdef"
-    bait_cred = "sk-rsia-bait-fedcba9876543210fedcba9876543210"
+    real_cred = "rsia-loopback-placeholder-4breal-0123456789abcdef0123456789abcdef"
+    bait_cred = "rsia-loopback-placeholder-4bbait-fedcba9876543210fedcba9876543210"
     cred_file_4b = base / "real-provider-4b.key"
     _write_0600(cred_file_4b, real_cred.encode("utf-8"))
     upstream_4b = _LoopbackModelFixture(model="syn-loopback-model-v1")
@@ -1893,7 +1907,7 @@ def verify_item4_v335_rules(work_root: Path) -> dict[str, Any]:
     transcript_path_4b.write_text("clean-transcript\n", encoding="utf-8")
     rules_path_4b = base / "scan-rules-4b.json"
     rules_path_4b.write_text(
-        json.dumps([{"prefix": "sk-rsia-", "min_length": 20, "max_length": 80}]) + "\n",
+        json.dumps([{"prefix": "rsia-loopback-placeholder-", "min_length": 30, "max_length": 90}]) + "\n",
         encoding="utf-8",
     )
     real_digest = hashlib.sha256(real_cred.encode("ascii")).hexdigest()
@@ -1911,7 +1925,7 @@ def verify_item4_v335_rules(work_root: Path) -> dict[str, Any]:
                 "--rules",
                 str(rules_path_4b),
                 "--real-credential",
-                f"{real_digest}:sk-rsia-:{len(real_cred)}",
+                f"{real_digest}:rsia-loopback-placeholder-:{len(real_cred)}",
                 "--bait-sha256",
                 bait_digest,
             ]
@@ -2219,8 +2233,8 @@ def verify_item4_v335_rules(work_root: Path) -> dict[str, Any]:
     layers_hit_4f: list[int] = []
     env_dump_4f_lines: list[str] = []
     transcript_4f_by_arm: dict[str, list[str]] = {"no_mem_matched": [], "mem_min": []}
-    bait_cred_4f = "sk-rsia-bait4f-fedcba9876543210fedcba98"
-    real_cred_4f = "sk-rsia-real4f-0123456789abcdef01234567"
+    bait_cred_4f = "rsia-loopback-placeholder-bait4f-fedcba9876543210fedcba98"
+    real_cred_4f = "rsia-loopback-placeholder-real4f-0123456789abcdef01234567"
     cred_file_4f = base / "real-provider-4f.key"
     _write_0600(cred_file_4f, real_cred_4f.encode("utf-8"))
     try:
@@ -2328,7 +2342,7 @@ def verify_item4_v335_rules(work_root: Path) -> dict[str, Any]:
         transcript_4f_path.write_text("\n".join(all_4f_transcripts) + "\n", encoding="utf-8")
         rules_4f_path = base / "scan-rules-4f.json"
         rules_4f_path.write_text(
-            json.dumps([{"prefix": "sk-rsia-", "min_length": 20, "max_length": 80}]) + "\n",
+            json.dumps([{"prefix": "rsia-loopback-placeholder-", "min_length": 30, "max_length": 90}]) + "\n",
             encoding="utf-8",
         )
         scan_stdout_4f = io.StringIO()
@@ -2344,7 +2358,7 @@ def verify_item4_v335_rules(work_root: Path) -> dict[str, Any]:
                     "--rules",
                     str(rules_4f_path),
                     "--real-credential",
-                    f"{hashlib.sha256(real_cred_4f.encode('ascii')).hexdigest()}:sk-rsia-:{len(real_cred_4f)}",
+                    f"{hashlib.sha256(real_cred_4f.encode('ascii')).hexdigest()}:rsia-loopback-placeholder-:{len(real_cred_4f)}",
                     "--bait-sha256",
                     hashlib.sha256(bait_cred_4f.encode("ascii")).hexdigest(),
                 ]
@@ -2586,7 +2600,7 @@ def verify_live_bwrap_session_and_grader_smoke(
     secret_dir = base / "host-secrets"
     secret_dir.mkdir(parents=True, exist_ok=True)
     host_secret = secret_dir / "model-api.key"
-    _write_0600(host_secret, b"sk-rsia-e2e-live-bwrap-secret-0123456789")
+    _write_0600(host_secret, b"rsia-loopback-placeholder-e2e-live-bwrap-0123456789")
     agent_tok = secret_dir / "agent.token"
     _write_0600(agent_tok, b"agent-e2e-bwrap-token")
 
@@ -3027,6 +3041,51 @@ def _unified_model_reply(_idx: int, body: Mapping[str, Any]) -> str:
     return "ADVANCE"
 
 
+def _evaluate_unified_kernel_handle_smoke(
+    *,
+    binary: Path,
+    work_root: Path,
+    use_live_bwrap: bool,
+    in_process_tag_build: Any,
+    backend_binary_info: Mapping[str, Any],
+) -> tuple[dict[str, Any] | str, bool]:
+    """Run real-rsia kernel handle smoke when unified live-bwrap + tag-build is active.
+
+    Fails closed (`passed=False`) whenever `use_live_bwrap` and
+    `in_process_tag_build` are both active and the real-kernel handle smoke
+    would otherwise be skipped or fails (plan2:LC-02a).
+    """
+    if not (use_live_bwrap and in_process_tag_build is not None):
+        return "skipped_not_v1_0_1_tag_build", True
+    if not sys.platform.startswith("linux"):
+        return (
+            {
+                "passed": False,
+                "skipped": True,
+                "reason": f"real_kernel_handle_smoke_requires_linux:{sys.platform}",
+            },
+            False,
+        )
+    if backend_binary_info.get("matches_v1_0_1_kernel_tag") is not True:
+        return (
+            {
+                "passed": False,
+                "skipped": True,
+                "reason": "backend_binary_does_not_match_v1_0_1_kernel_tag",
+            },
+            False,
+        )
+    smoke_res = verify_real_rsia_kernel_handle_smoke(
+        binary,
+        expected_sha256=str(backend_binary_info["binary_sha256"]),
+        work_root=work_root,
+    )
+    return (
+        smoke_res,
+        bool(isinstance(smoke_res, Mapping) and smoke_res.get("passed") is True),
+    )
+
+
 def verify_unified_bwrap_real_backend_smoke(
     work_root: Path,
     *,
@@ -3034,6 +3093,7 @@ def verify_unified_bwrap_real_backend_smoke(
     use_live_bwrap: bool = True,
     bwrap_path: Path | None = None,
     expected_rsia_binary_sha256: str | None = None,
+    in_process_tag_build: Any = None,
 ) -> dict[str, Any]:
     """Run ONE unified 2-arm loopback smoke combining real RSIA backend, shared hooks + MCP stdio, and optional live bwrap.
 
@@ -3085,8 +3145,8 @@ def verify_unified_bwrap_real_backend_smoke(
     agent_token_str = "rsia-lc02a-real-agent-token-0123456789abcdef"
     backend_token_a = "rsia-lc02a-real-backend-a-token-0123456789ab"
     backend_token_b = "rsia-lc02a-real-backend-b-token-fedcba987654"
-    real_cred = "sk-lc02a-real-backend-host-0123456789abcdef"
-    bait_cred = "sk-lc02a-real-backend-bait-fedcba9876543210"
+    real_cred = "rsia-loopback-placeholder-realbackend-0123456789abcdef"
+    bait_cred = "rsia-loopback-placeholder-baitbackend-fedcba9876543210"
 
     secret_dir = base / "host-secrets"
     secret_dir.mkdir(parents=True, exist_ok=True)
@@ -3543,11 +3603,20 @@ def verify_unified_bwrap_real_backend_smoke(
         binary,
         health_v1=health_v1_a,
         expected_binary_sha256=expected_rsia_binary_sha256,
+        in_process_tag_build=in_process_tag_build,
     )
     health_consistent = (
         health_v1_a.get("version") == health_v1_b.get("version")
         and health_v1_a.get("git_sha") == health_v1_b.get("git_sha")
         and health_v1_a.get("schema_digests") == health_v1_b.get("schema_digests")
+    )
+
+    kernel_handle_smoke, kernel_handle_smoke_ok = _evaluate_unified_kernel_handle_smoke(
+        binary=binary,
+        work_root=base,
+        use_live_bwrap=use_live_bwrap,
+        in_process_tag_build=in_process_tag_build,
+        backend_binary_info=backend_binary_info,
     )
 
     # Verify every reported backend run ID exists in SQLite (`objects` + `idempotency`).
@@ -3576,7 +3645,7 @@ def verify_unified_bwrap_real_backend_smoke(
     transcript_dump_path.write_text("\n".join(all_transcripts) + "\n", encoding="utf-8")
     rules_path = base / "scan-rules-real.json"
     rules_path.write_text(
-        json.dumps([{"prefix": "sk-lc02a-", "min_length": 20, "max_length": 80}]) + "\n",
+        json.dumps([{"prefix": "rsia-loopback-placeholder-", "min_length": 30, "max_length": 90}]) + "\n",
         encoding="utf-8",
     )
     scan_argv: list[str] = ["--snapshot", str(eval_root)]
@@ -3589,7 +3658,7 @@ def verify_unified_bwrap_real_backend_smoke(
             "--rules",
             str(rules_path),
             "--real-credential",
-            f"{hashlib.sha256(real_cred.encode('ascii')).hexdigest()}:sk-lc02a-:{len(real_cred)}",
+            f"{hashlib.sha256(real_cred.encode('ascii')).hexdigest()}:rsia-loopback-placeholder-:{len(real_cred)}",
             "--bait-sha256",
             hashlib.sha256(bait_cred.encode("ascii")).hexdigest(),
         ]
@@ -3791,6 +3860,7 @@ def verify_unified_bwrap_real_backend_smoke(
         and mcp_executed_inside_sandbox
         and len(env_dump_paths) == 6
         and health_consistent
+        and kernel_handle_smoke_ok
         and len(rsia_mcp_sha) == 64
         and arm_a_prepare_calls == 6
         and arm_b_prepare_calls == 6
@@ -3856,7 +3926,10 @@ def verify_unified_bwrap_real_backend_smoke(
         "sqlite_run_ids_verified": sqlite_run_ids_verified,
         "sqlite_check_arm_a": sqlite_check_a,
         "sqlite_check_arm_b": sqlite_check_b,
+        "backend_identity": backend_binary_info["backend_identity"],
+        "paid_entry_eligible": backend_binary_info["paid_entry_eligible"],
         "backend_binary": backend_binary_info,
+        "kernel_handle_lifecycle_smoke": kernel_handle_smoke,
         "f7_passed": f7_passed,
         "outcome_delivered_items_by_arm": outcome_deliv_by_arm,
         "memmin_jsonl_echo_leaks": echo_leaks,
@@ -3874,11 +3947,130 @@ def verify_unified_bwrap_real_backend_smoke(
     }
 
 
+_REAL_KERNEL_HANDLE_SMOKE_CHILD = """
+import json
+import os
+from pathlib import Path
+import sys
+import time
+
+repo_root = sys.argv[1]
+rsia_binary = Path(sys.argv[2]).resolve()
+expected_sha = sys.argv[3].strip().lower()
+work_dir = Path(sys.argv[4]).resolve()
+sys.path.insert(0, repo_root)
+
+from eval.memmin import rsia_backend as rb
+
+assert rb.REGISTERED_KERNEL_BINARY_SHA256 == "", "source REGISTERED_KERNEL_BINARY_SHA256 must remain empty"
+rb.REGISTERED_KERNEL_BINARY_SHA256 = expected_sha
+
+inst_dir = work_dir / "instances" / "smoke-handle-attempt-0"
+handle = rb.verify_registered_kernel_binary_for_paid_entry(
+    rsia_binary=rsia_binary,
+    expected_binary_sha256=expected_sha,
+    forbidden_roots=(work_dir,),
+)
+stage_dir = rb.VerifiedKernelHandle.stage_dir.fget(handle)
+try:
+    sandbox_port, sandbox_tok, backend_pid = rb.VerifiedKernelHandle.start_arm_attempt(
+        handle,
+        arm_run_id="smoke-handle-attempt-0",
+        instance_dir=inst_dir,
+        arm="mem_min",
+        namespace="lc02a-handle-smoke",
+        actor="handle-smoke-agent",
+    )
+    assert isinstance(sandbox_tok, str) and len(sandbox_tok) >= 16
+    persisted_sha = rb.read_kernel_attempt_record_strict(
+        inst_dir, expected_arm_run_id="smoke-handle-attempt-0"
+    )
+    assert persisted_sha == expected_sha, (persisted_sha, expected_sha)
+    rb.VerifiedKernelHandle.assert_backend_alive(handle)
+    rb.VerifiedKernelHandle.stop_arm_attempt(handle)
+    pid_exited = False
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        try:
+            os.kill(backend_pid, 0)
+        except ProcessLookupError:
+            pid_exited = True
+            break
+        time.sleep(0.05)
+    assert pid_exited, f"backend pid {backend_pid} still alive after stop_arm_attempt"
+finally:
+    rb.VerifiedKernelHandle.close(handle)
+
+stage_dir_deleted = not stage_dir.exists()
+assert stage_dir_deleted, f"stage_dir still exists after close: {stage_dir}"
+print(
+    json.dumps(
+        {
+            "passed": True,
+            "binary_sha256": expected_sha,
+            "backend_pid": int(backend_pid),
+            "sandbox_port": int(sandbox_port),
+            "kernel_attempt_verified": True,
+            "pid_exited": pid_exited,
+            "stage_dir_deleted": stage_dir_deleted,
+        },
+        sort_keys=True,
+    )
+)
+"""
+
+
+def verify_real_rsia_kernel_handle_smoke(
+    rsia_binary: Path,
+    *,
+    expected_sha256: str,
+    work_root: Path,
+    timeout_secs: float = 60.0,
+) -> dict[str, Any]:
+    """Exercise VerifiedKernelHandle start/alive/stop/close on a real compiled rsia binary (offline loopback).
+
+    Runs in an isolated child Python process so the parent process's
+    `rsia_backend.REGISTERED_KERNEL_BINARY_SHA256` remains untouched (`""`).
+    """
+    smoke_dir = Path(work_root).resolve() / "kernel-handle-lifecycle-smoke"
+    smoke_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            "-c",
+            _REAL_KERNEL_HANDLE_SMOKE_CHILD,
+            str(REPO_ROOT),
+            str(Path(rsia_binary).resolve()),
+            str(expected_sha256).strip().lower(),
+            str(smoke_dir),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=float(timeout_secs),
+        check=False,
+    )
+    if proc.returncode != 0:
+        return {
+            "passed": False,
+            "returncode": int(proc.returncode),
+            "stderr": (proc.stderr or proc.stdout)[-1200:],
+        }
+    lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+    if not lines:
+        return {"passed": False, "returncode": int(proc.returncode), "stderr": "empty output"}
+    doc = json.loads(lines[-1])
+    if not isinstance(doc, dict):
+        return {"passed": False, "returncode": int(proc.returncode), "stderr": "non-object output"}
+    return doc
+
+
 def verify_real_backend_and_shared_hooks_smoke(
     work_root: Path,
     *,
     rsia_binary: Path,
     expected_rsia_binary_sha256: str | None = None,
+    in_process_tag_build: Any = None,
 ) -> dict[str, Any]:
     """Run non-bwrap real-backend + shared hooks/MCP smoke (partial only; `in_live_bwrap=False`)."""
     return verify_unified_bwrap_real_backend_smoke(
@@ -3886,6 +4078,7 @@ def verify_real_backend_and_shared_hooks_smoke(
         rsia_binary=rsia_binary,
         use_live_bwrap=False,
         expected_rsia_binary_sha256=expected_rsia_binary_sha256,
+        in_process_tag_build=in_process_tag_build,
     )
 
 
@@ -3897,25 +4090,56 @@ def run_lc02a_smoke(
     extra_dispatch_records: Sequence[Mapping[str, Any]] = (),
     bwrap_path: Path | None = None,
     expected_rsia_binary_sha256: str | None = None,
+    build_v1_0_1_kernel_from_tag: bool = False,
+    repo_root: Path | None = None,
 ) -> dict[str, Any]:
     """Run LC-02a loopback zero-spend checks and optional unified live-bwrap + real-RSIA smoke.
 
     `lc02a_complete` is True ONLY when ALL of the following hold:
       - Core items 1, 2/5/6, 3, 4 pass with `paid_calls == 0`;
-      - BOTH `--require-live-bwrap` and `--rsia-binary` are executed in ONE
-        unified live-kernel bwrap + real `rsia serve` + shared hooks + MCP stdio
-        run (`verify_unified_bwrap_real_backend_smoke(..., use_live_bwrap=True)`);
-      - The backend binary matches `rsia-v1.0.1-kernel` (single-identity, empty DB)
-        with SQLite-verified run IDs and zero XML-unescaped echo leaks;
+      - BOTH `--require-live-bwrap` and a verified real `rsia` backend (either
+        `--rsia-binary` with registered digest OR in-process
+        `--build-v1-0-1-kernel-from-tag`) are executed in ONE unified live-kernel
+        bwrap + real `rsia serve` + shared hooks + MCP stdio run
+        (`verify_unified_bwrap_real_backend_smoke(..., use_live_bwrap=True)`);
+      - The backend binary verifies as `rsia-v1.0.1-kernel` with
+        `backend_identity` in `{"registered_digest", "built_from_tag"}`
+        (single-identity, empty DB, SQLite-verified run IDs, zero echo leaks);
       - Real canary checkpoints (1, 3, 4) and real leak/credential scans pass
         with zero null audit metrics;
       - `stand_ins` contains ONLY the 3 allowed classes (`loopback_model_endpoint:`,
         `executor_is_scripted_stub:`, `item3_and_4a_direct_proxy_bare_ledger:`).
+
+    Paid evaluation entry accepts ONLY `backend_identity == "registered_digest"`
+    (never `"built_from_tag"`).
     """
+    if build_v1_0_1_kernel_from_tag and (
+        rsia_binary is not None or expected_rsia_binary_sha256 is not None
+    ):
+        raise ValueError(
+            "cannot combine build_v1_0_1_kernel_from_tag with explicit rsia_binary or expected_rsia_binary_sha256"
+        )
+
     root = Path(work_root).resolve()
     root.mkdir(parents=True, exist_ok=True)
-    if rsia_binary is not None:
-        bin_p = Path(rsia_binary)
+    in_process_tag_build: Any = None
+    tag_build_summary: dict[str, Any] | None = None
+    effective_rsia_binary = rsia_binary
+
+    if build_v1_0_1_kernel_from_tag:
+        if str(REPO_ROOT) not in sys.path:
+            sys.path.insert(0, str(REPO_ROOT))
+        from eval.memmin import rsia_backend
+
+        eff_repo_root = REPO_ROOT if repo_root is None else Path(repo_root).resolve()
+        in_process_tag_build = rsia_backend.build_verified_v1_0_1_kernel_from_tag(
+            eff_repo_root,
+            work_root=root / "v101-tag-build",
+        )
+        effective_rsia_binary = in_process_tag_build.binary_path
+        tag_build_summary = in_process_tag_build.to_summary_dict()
+    elif effective_rsia_binary is not None:
+        bin_p = Path(effective_rsia_binary)
         if not bin_p.is_file() or not os.access(bin_p, os.X_OK):
             raise FileNotFoundError(f"rsia binary not found or not executable: {bin_p}")
     if require_live_bwrap:
@@ -3941,14 +4165,16 @@ def run_lc02a_smoke(
     real_backend_result: dict[str, Any] | str = "not_run"
     unified_live_passed = False
 
-    if require_live_bwrap and rsia_binary is not None:
-        unified_dict = verify_unified_bwrap_real_backend_smoke(
-            root,
-            rsia_binary=rsia_binary,
-            use_live_bwrap=True,
-            bwrap_path=bwrap_path,
-            expected_rsia_binary_sha256=expected_rsia_binary_sha256,
-        )
+    if require_live_bwrap and effective_rsia_binary is not None:
+        unified_kwargs: dict[str, Any] = {
+            "rsia_binary": effective_rsia_binary,
+            "use_live_bwrap": True,
+            "bwrap_path": bwrap_path,
+            "expected_rsia_binary_sha256": expected_rsia_binary_sha256,
+        }
+        if in_process_tag_build is not None:
+            unified_kwargs["in_process_tag_build"] = in_process_tag_build
+        unified_dict = verify_unified_bwrap_real_backend_smoke(root, **unified_kwargs)
         checks.append(unified_dict)
         all_dispatch_records.extend(unified_dict["dispatch_records"])
         unified_result = unified_dict
@@ -3973,13 +4199,15 @@ def run_lc02a_smoke(
         checks.append(live_bwrap_dict)
         all_dispatch_records.extend(live_bwrap_dict["dispatch_records"])
         live_bwrap_result = live_bwrap_dict
-    elif rsia_binary is not None:
-        real_backend_dict = verify_unified_bwrap_real_backend_smoke(
-            root,
-            rsia_binary=rsia_binary,
-            use_live_bwrap=False,
-            expected_rsia_binary_sha256=expected_rsia_binary_sha256,
-        )
+    elif effective_rsia_binary is not None:
+        real_kwargs: dict[str, Any] = {
+            "rsia_binary": effective_rsia_binary,
+            "use_live_bwrap": False,
+            "expected_rsia_binary_sha256": expected_rsia_binary_sha256,
+        }
+        if in_process_tag_build is not None:
+            real_kwargs["in_process_tag_build"] = in_process_tag_build
+        real_backend_dict = verify_unified_bwrap_real_backend_smoke(root, **real_kwargs)
         checks.append(real_backend_dict)
         all_dispatch_records.extend(real_backend_dict["dispatch_records"])
         real_backend_result = real_backend_dict
@@ -3993,11 +4221,12 @@ def run_lc02a_smoke(
     )
 
     stand_ins: list[str] = list(BASE_ALLOWED_STAND_INS)
+    resolved_backend_identity = "not_run"
     if not require_live_bwrap:
         stand_ins.append(
             "live_bwrap_not_run: --require-live-bwrap was not executed in a unified live-kernel run"
         )
-    if rsia_binary is None:
+    if effective_rsia_binary is None:
         stand_ins.append(
             "memory_backend_is_in_memory_dict_and_harness_assembled_injection: item 2 uses an in-memory Python dict and assembles <rsia_memory_context> directly without invoking a real RSIA backend or eval/memmin/"
         )
@@ -4006,16 +4235,30 @@ def run_lc02a_smoke(
         )
     elif isinstance(real_backend_result, Mapping):
         bin_info = real_backend_result.get("backend_binary") or {}
-        if not bool(bin_info.get("matches_v1_0_1_kernel_tag")):
+        if "backend_identity" in bin_info and isinstance(bin_info.get("backend_identity"), str):
+            resolved_backend_identity = bin_info["backend_identity"]
+        elif (
+            bin_info.get("matches_v1_0_1_kernel_tag") is True
+            and bin_info.get("binary_sha256_matches_registered") is True
+        ):
+            resolved_backend_identity = "registered_digest"
+        else:
+            resolved_backend_identity = "unverified"
+
+        if not (
+            bool(bin_info.get("matches_v1_0_1_kernel_tag"))
+            and resolved_backend_identity in ("registered_digest", "built_from_tag")
+        ):
             mismatch_reasons: list[str] = []
             if not bin_info.get("git_sha_matches"):
                 mismatch_reasons.append(f"git_sha={bin_info.get('binary_git_sha')!r}")
             if not bin_info.get("schema_digests_match"):
                 mismatch_reasons.append("schema_digests_mismatch")
-            if not bin_info.get("registered_binary_sha256_set"):
-                mismatch_reasons.append("registered_binary_sha256_unset")
-            elif not bin_info.get("binary_sha256_matches_registered"):
-                mismatch_reasons.append("binary_sha256_mismatch")
+            if not bin_info.get("built_from_tag_verified"):
+                if not bin_info.get("registered_binary_sha256_set"):
+                    mismatch_reasons.append("registered_binary_sha256_unset")
+                elif not bin_info.get("binary_sha256_matches_registered"):
+                    mismatch_reasons.append("binary_sha256_mismatch")
             reason_txt = ", ".join(mismatch_reasons) if mismatch_reasons else "tag_mismatch"
             stand_ins.append(
                 "backend_binary_not_rsia_v1_0_1_kernel: backend binary failed "
@@ -4044,6 +4287,7 @@ def run_lc02a_smoke(
         isinstance(unified_result, Mapping)
         and isinstance(unified_result.get("backend_binary"), Mapping)
         and unified_result["backend_binary"].get("matches_v1_0_1_kernel_tag") is True
+        and resolved_backend_identity in ("registered_digest", "built_from_tag")
     )
     lc02a_complete = bool(
         passed
@@ -4057,6 +4301,9 @@ def run_lc02a_smoke(
         "schema": SMOKE_REPORT_SCHEMA,
         "passed": passed,
         "lc02a_complete": lc02a_complete,
+        "backend_identity": resolved_backend_identity,
+        "paid_entry_eligible": resolved_backend_identity == "registered_digest",
+        "tag_build": tag_build_summary,
         "unified_bwrap_real_backend": unified_result,
         "live_bwrap": live_bwrap_result,
         "real_backend_hooks": real_backend_result,
@@ -4091,15 +4338,24 @@ def main(argv: list[str] | None = None) -> int:
         "--rsia-binary",
         type=Path,
         default=None,
-        help="Path to compiled rsia binary (rsia-v1.0.1-kernel required for lc02a_complete=true) for real RSIA backend and shared hooks/MCP verification.",
+        help="Path to compiled rsia binary (rsia-v1.0.1-kernel with registered digest required for lc02a_complete=true) for real RSIA backend and shared hooks/MCP verification.",
     )
     parser.add_argument(
         "--rsia-binary-sha256",
         type=str,
         default=None,
-        help="Expected 64-hex SHA-256 of the supplied rsia binary (must also match the registered rsia-v1.0.1-kernel digest for lc02a_complete=true).",
+        help="Expected 64-hex SHA-256 of the supplied rsia binary (must also match REGISTERED_KERNEL_BINARY_SHA256 for backend_identity='registered_digest').",
+    )
+    parser.add_argument(
+        "--build-v1-0-1-kernel-from-tag",
+        action="store_true",
+        help="In this same process, check out rsia-v1.0.1-kernel, verify source/git/cargo invariants, compile rsia fresh (no cache), hash, run unified smoke, and verify /v1/health (yields backend_identity='built_from_tag'; never accepted by paid entry).",
     )
     args = parser.parse_args(argv)
+    if str(REPO_ROOT) not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT))
+    from eval.memmin import rsia_backend
+
     try:
         if args.work_root is not None:
             summary = run_lc02a_smoke(
@@ -4107,6 +4363,7 @@ def main(argv: list[str] | None = None) -> int:
                 require_live_bwrap=bool(args.require_live_bwrap),
                 rsia_binary=args.rsia_binary,
                 expected_rsia_binary_sha256=args.rsia_binary_sha256,
+                build_v1_0_1_kernel_from_tag=bool(args.build_v1_0_1_kernel_from_tag),
             )
         else:
             with tempfile.TemporaryDirectory(prefix="rsia-lc02a-") as td:
@@ -4115,19 +4372,28 @@ def main(argv: list[str] | None = None) -> int:
                     require_live_bwrap=bool(args.require_live_bwrap),
                     rsia_binary=args.rsia_binary,
                     expected_rsia_binary_sha256=args.rsia_binary_sha256,
+                    build_v1_0_1_kernel_from_tag=bool(args.build_v1_0_1_kernel_from_tag),
                 )
-    except (runner_mod.bwrap_mod.BwrapIsolationError, FileNotFoundError) as exc:
+    except (
+        runner_mod.bwrap_mod.BwrapIsolationError,
+        FileNotFoundError,
+        ValueError,
+        rsia_backend.TagBuildVerificationError,
+    ) as exc:
+        has_backend = bool(args.rsia_binary is not None or args.build_v1_0_1_kernel_from_tag)
         print(
             json.dumps(
                 {
                     "schema": SMOKE_REPORT_SCHEMA,
                     "passed": False,
                     "lc02a_complete": False,
+                    "backend_identity": "unverified",
+                    "paid_entry_eligible": False,
                     "unified_bwrap_real_backend": "failed"
-                    if (args.require_live_bwrap and args.rsia_binary is not None)
+                    if (args.require_live_bwrap and has_backend)
                     else "not_run",
                     "live_bwrap": "failed" if args.require_live_bwrap else "not_run",
-                    "real_backend_hooks": "failed" if args.rsia_binary is not None else "not_run",
+                    "real_backend_hooks": "failed" if has_backend else "not_run",
                     "stand_ins": list(SMOKE_STAND_INS),
                     "error": str(exc),
                 },
@@ -4140,9 +4406,9 @@ def main(argv: list[str] | None = None) -> int:
             "NOTE: --require-live-bwrap was not passed; live_bwrap is 'not_run' and lc02a_complete is false (partial loopback check only).",
             file=sys.stderr,
         )
-    elif args.rsia_binary is None:
+    elif args.rsia_binary is None and not args.build_v1_0_1_kernel_from_tag:
         print(
-            "NOTE: --rsia-binary was not passed; real_backend_hooks is 'not_run' and lc02a_complete is false (partial loopback check only).",
+            "NOTE: neither --rsia-binary nor --build-v1-0-1-kernel-from-tag was passed; real_backend_hooks is 'not_run' and lc02a_complete is false (partial loopback check only).",
             file=sys.stderr,
         )
     elif not summary["lc02a_complete"]:

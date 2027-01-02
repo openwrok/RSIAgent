@@ -87,7 +87,10 @@ async fn cpp_a_source_revoke_commits_the_revocation_and_names_its_cleanup() {
     );
     assert_eq!(
         after["events"],
-        json!([[cleanup_job_id.clone(), "logical_block_committed"]])
+        json!([
+            [cleanup_job_id.clone(), "logical_block_committed"],
+            [cleanup_job_id.clone(), "cleanup_rules_applied"],
+        ])
     );
     let result = &status["result"];
     assert_eq!(result["result"], json!("source_revoked"));

@@ -413,7 +413,8 @@ pub const MANAGEMENT_CATALOG: &[ManagementOperation] = &[
         AsyncJob,
         "E13"
     ),
-    // L827 source.revoke；cleanup.continue（清理另由启动流程续跑；失败重试仅Admin）
+    // L827 source.revoke; cleanup.continue (stopped cleanup jobs are only advanced by
+    // cleanup.continue, never auto-resumed on startup; failed retry is Admin-only; plan2:D-124)
     op!(
         "source.revoke",
         827,

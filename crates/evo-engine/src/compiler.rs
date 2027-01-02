@@ -1030,6 +1030,603 @@ pub fn projection_for_complete_snapshot(
     })
 }
 
+pub const AUTHENTICATED_BUNDLE_SCHEMA_V4: &str = "rsia.authenticated_bundle.v4";
+
+const CREDENTIAL_ID_PREFIX: &str = "formal-bundle-";
+const CREDENTIAL_ID_MAX_BYTES: usize = 111;
+const CANDIDATE_SUFFIX_HEX_LEN: usize = 32;
+
+/// Approved-release parent bundle carried inside `rsia.authenticated_bundle.v4`,
+/// dispatched strictly by its own `schema_version` (plan2:AM-48, plan2:D-56,
+/// plan2:D-81). Legacy v3 credentials keep `ResolvedBundleV3` unchanged.
+#[derive(Debug, Clone)]
+pub enum ApprovedReleaseParentBundle {
+    V3(evo_core::contract::ResolvedBundleV3),
+    V4(evo_core::contract::ResolvedBundleV4),
+}
+
+fn validate_v3_parent_bundle(bundle: &evo_core::contract::ResolvedBundleV3) -> Result<()> {
+    if bundle.schema_version != evo_core::contract::BUNDLE_SCHEMA_V3
+        || bundle.compiler_version != evo_core::contract::BUNDLE_COMPILER_VERSION_V3
+    {
+        return Err(Error::Conflict(
+            "current bundle requires v3 compiler/schema".into(),
+        ));
+    }
+    evo_core::identifier(&bundle.profile_id)?;
+    crate::packages::validate_digest(&bundle.parent_digest, "parent_digest")?;
+    crate::packages::validate_digest(&bundle.baseline_digest, "baseline_digest")?;
+    crate::packages::validate_digest(&bundle.digest, "digest")?;
+    bundle.skill.validate()?;
+    evo_core::Validate::validate(&bundle.improver)?;
+    if evo_core::contract::resolved_bundle_digest_v3(bundle)? != bundle.digest {
+        return Err(Error::Conflict("bundle content digest mismatch".into()));
+    }
+    if bundle.origins.len() != 8 {
+        return Err(Error::Invalid(
+            "v3 parent bundle requires exactly eight origins".into(),
+        ));
+    }
+    Ok(())
+}
+
+impl ApprovedReleaseParentBundle {
+    pub fn schema_version(&self) -> &str {
+        match self {
+            Self::V3(bundle) => &bundle.schema_version,
+            Self::V4(bundle) => &bundle.schema_version,
+        }
+    }
+
+    pub fn digest(&self) -> &str {
+        match self {
+            Self::V3(bundle) => &bundle.digest,
+            Self::V4(bundle) => &bundle.digest,
+        }
+    }
+
+    pub fn profile_id(&self) -> &str {
+        match self {
+            Self::V3(bundle) => &bundle.profile_id,
+            Self::V4(bundle) => &bundle.profile_id,
+        }
+    }
+
+    pub fn skill(&self) -> &evo_core::contract::SkillSnapshot {
+        match self {
+            Self::V3(bundle) => &bundle.skill,
+            Self::V4(bundle) => &bundle.skill,
+        }
+    }
+
+    pub fn improver(&self) -> &evo_core::Strategy {
+        match self {
+            Self::V3(bundle) => &bundle.improver,
+            Self::V4(bundle) => &bundle.improver,
+        }
+    }
+
+    pub fn memory_policy(&self) -> Option<&evo_core::memory_policy::MemoryPolicyV1> {
+        match self {
+            Self::V3(_) => None,
+            Self::V4(bundle) => bundle.memory_policy.as_ref(),
+        }
+    }
+
+    pub fn v3(&self) -> Option<&evo_core::contract::ResolvedBundleV3> {
+        match self {
+            Self::V3(bundle) => Some(bundle),
+            Self::V4(_) => None,
+        }
+    }
+
+    pub fn v4(&self) -> Option<&evo_core::contract::ResolvedBundleV4> {
+        match self {
+            Self::V4(bundle) => Some(bundle),
+            Self::V3(_) => None,
+        }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        match self {
+            Self::V3(bundle) => validate_v3_parent_bundle(bundle),
+            Self::V4(bundle) => evo_core::contract::validate_resolved_bundle_v4(bundle),
+        }
+    }
+
+    pub fn to_parent_content_v4(&self) -> evo_core::contract::ParentContentV4 {
+        match self {
+            Self::V3(bundle) => evo_core::contract::ParentContentV4::BundleV3(bundle.clone()),
+            Self::V4(bundle) => evo_core::contract::ParentContentV4::BundleV4(bundle.clone()),
+        }
+    }
+}
+
+impl Serialize for ApprovedReleaseParentBundle {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        match self {
+            Self::V3(bundle) => bundle.serialize(serializer),
+            Self::V4(bundle) => bundle.serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ApprovedReleaseParentBundle {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        let value = evo_core::contract::StrictJsonValue::deserialize(deserializer)?.0;
+        let bundle = match value
+            .get("schema_version")
+            .and_then(serde_json::Value::as_str)
+        {
+            Some(evo_core::contract::BUNDLE_SCHEMA_V3) => {
+                let parsed: evo_core::contract::ResolvedBundleV3 =
+                    serde_json::from_value(value).map_err(serde::de::Error::custom)?;
+                validate_v3_parent_bundle(&parsed).map_err(serde::de::Error::custom)?;
+                Self::V3(parsed)
+            }
+            Some(evo_core::contract::BUNDLE_SCHEMA_V4) => {
+                let parsed: evo_core::contract::ResolvedBundleV4 =
+                    serde_json::from_value(value).map_err(serde::de::Error::custom)?;
+                evo_core::contract::validate_resolved_bundle_v4(&parsed)
+                    .map_err(serde::de::Error::custom)?;
+                Self::V4(parsed)
+            }
+            _ => {
+                return Err(serde::de::Error::custom("unsupported parent bundle schema"));
+            }
+        };
+        Ok(bundle)
+    }
+}
+
+/// Parent material persisted inside `rsia.authenticated_bundle.v4` (plan2:D-81).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "authority", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ParentMaterialV4 {
+    EmptyRoot {
+        root: crate::formal_authority::EmptyRootAuthorization,
+    },
+    ApprovedRelease {
+        release_id: String,
+        bundle: ApprovedReleaseParentBundle,
+    },
+}
+
+impl ParentMaterialV4 {
+    pub fn skill(&self) -> &evo_core::contract::SkillSnapshot {
+        match self {
+            Self::EmptyRoot { root } => &root.skill,
+            Self::ApprovedRelease { bundle, .. } => bundle.skill(),
+        }
+    }
+
+    pub fn strategy(&self) -> &evo_core::Strategy {
+        match self {
+            Self::EmptyRoot { root } => &root.strategy,
+            Self::ApprovedRelease { bundle, .. } => bundle.improver(),
+        }
+    }
+
+    pub fn digest(&self) -> Result<String> {
+        match self {
+            Self::EmptyRoot { root } => root.digest(),
+            Self::ApprovedRelease { bundle, .. } => Ok(bundle.digest().to_owned()),
+        }
+    }
+
+    pub fn to_parent_content_v4(&self) -> Result<evo_core::contract::ParentContentV4> {
+        match self {
+            Self::EmptyRoot { root } => Ok(evo_core::contract::ParentContentV4::EmptyRoot(
+                crate::formal_authority::project_empty_root(root)?,
+            )),
+            Self::ApprovedRelease { bundle, .. } => Ok(bundle.to_parent_content_v4()),
+        }
+    }
+}
+
+/// Target identity scope for a formal V4 bundle credential (plan2:D-122).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CredentialIdScope<'a> {
+    ZeroSkill,
+    Candidate(&'a str),
+}
+
+impl<'a> CredentialIdScope<'a> {
+    pub fn candidate_id(self) -> Option<&'a str> {
+        match self {
+            Self::ZeroSkill => None,
+            Self::Candidate(id) => Some(id),
+        }
+    }
+}
+
+pub fn credential_id_for_scope(
+    bundle_digest: &str,
+    scope: CredentialIdScope<'_>,
+) -> Result<String> {
+    crate::candidate_id::bundle_credential_id(bundle_digest, scope.candidate_id())
+}
+
+pub fn validate_credential_id_for_scope(
+    bundle_digest: &str,
+    scope: CredentialIdScope<'_>,
+    actual_id: &str,
+) -> Result<()> {
+    crate::candidate_id::validate_bundle_credential_id(
+        bundle_digest,
+        scope.candidate_id(),
+        actual_id,
+    )
+}
+
+pub fn validate_credential_id_shape(bundle_digest: &str, actual_id: &str) -> Result<()> {
+    crate::packages::validate_digest(bundle_digest, "bundle_digest")?;
+    if actual_id.len() > CREDENTIAL_ID_MAX_BYTES || actual_id.contains(['\r', '\n']) {
+        return Err(Error::Conflict("bundle credential id mismatch".into()));
+    }
+    let prefix = format!("{CREDENTIAL_ID_PREFIX}{bundle_digest}");
+    let Some(rest) = actual_id.strip_prefix(&prefix) else {
+        return Err(Error::Conflict("bundle credential id mismatch".into()));
+    };
+    if rest.is_empty() {
+        return Ok(());
+    }
+    let Some(suffix) = rest.strip_prefix('-') else {
+        return Err(Error::Conflict("bundle credential id mismatch".into()));
+    };
+    if suffix.len() != CANDIDATE_SUFFIX_HEX_LEN
+        || !suffix
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(Error::Conflict("bundle credential id mismatch".into()));
+    }
+    Ok(())
+}
+
+fn is_zero_skill_credential_id(bundle_digest: &str, actual_id: &str) -> bool {
+    actual_id.len() == CREDENTIAL_ID_PREFIX.len() + bundle_digest.len()
+        && actual_id.starts_with(CREDENTIAL_ID_PREFIX)
+        && &actual_id[CREDENTIAL_ID_PREFIX.len()..] == bundle_digest
+}
+
+fn skill_snapshot_is_empty(skill: &evo_core::contract::SkillSnapshot) -> bool {
+    let evo_core::contract::SkillSnapshot {
+        content,
+        applicability,
+        counterexample,
+        required_capabilities,
+        dependencies,
+    } = skill;
+    content.is_empty()
+        && applicability.is_empty()
+        && counterexample.is_empty()
+        && required_capabilities.is_empty()
+        && dependencies.is_empty()
+}
+
+fn validate_zero_skill_material(
+    original_parent: &ParentMaterialV4,
+    resolved_skill: &evo_core::contract::SkillSnapshot,
+) -> Result<()> {
+    let ParentMaterialV4::EmptyRoot { root } = original_parent else {
+        return Err(Error::Conflict(
+            "zero-skill v4 credential requires empty-root parent authority".into(),
+        ));
+    };
+    if !skill_snapshot_is_empty(&root.skill) || !skill_snapshot_is_empty(resolved_skill) {
+        return Err(Error::Conflict(
+            "zero-skill v4 credential requires an empty skill snapshot".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_binding_closure_v4(
+    closure: &crate::formal_authority::TypedContentClosure,
+) -> Result<()> {
+    let bad = || Error::Conflict("authenticated v4 binding closure mismatch".into());
+    if closure.nodes.len() > 10_000
+        || closure.edges.len() > 100_000
+        || closure
+            .nodes
+            .windows(2)
+            .any(|pair| (&pair[0].kind, &pair[0].id) >= (&pair[1].kind, &pair[1].id))
+        || closure.edges.windows(2).any(|pair| pair[0] >= pair[1])
+    {
+        return Err(bad());
+    }
+    let mut nodes = std::collections::BTreeSet::new();
+    for node in &closure.nodes {
+        evo_core::identifier(&node.kind)?;
+        evo_core::identifier(&node.id)?;
+        crate::packages::validate_digest(&node.content_digest, "closure.node.content_digest")?;
+        nodes.insert((node.kind.as_str(), node.id.as_str()));
+    }
+    for edge in &closure.edges {
+        if !nodes.contains(&(edge.from_kind.as_str(), edge.from_id.as_str()))
+            || !nodes.contains(&(edge.to_kind.as_str(), edge.to_id.as_str()))
+        {
+            return Err(bad());
+        }
+    }
+    if closure.digest != fingerprint(&(&closure.nodes, &closure.edges))? {
+        return Err(bad());
+    }
+    Ok(())
+}
+
+/// Formal V4 bundle credential (`rsia.authenticated_bundle.v4`) with parent
+/// branching over V3 and V4 approved releases (plan2:A1-18, plan2:AM-48,
+/// plan2:D-81, plan2:D-107, plan2:D-122).
+#[derive(Debug, Clone, Serialize)]
+pub struct AuthenticatedBundleRecordV4 {
+    pub id: String,
+    pub schema_version: String,
+    pub bundle: evo_core::contract::ResolvedBundleV4,
+    pub input: CompilerInputRequest,
+    pub binding: crate::formal_authority::CurrentFormalCompilerInputBinding,
+    pub original_baseline: crate::formal_authority::FrozenCompilerProfileV2,
+    pub original_parent: ParentMaterialV4,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AuthenticatedBundleRecordV4Wire {
+    id: String,
+    schema_version: String,
+    bundle: evo_core::contract::ResolvedBundleV4,
+    input: CompilerInputRequest,
+    binding: crate::formal_authority::CurrentFormalCompilerInputBinding,
+    original_baseline: crate::formal_authority::FrozenCompilerProfileV2,
+    original_parent: ParentMaterialV4,
+}
+
+impl<'de> Deserialize<'de> for AuthenticatedBundleRecordV4 {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        let value = evo_core::contract::StrictJsonValue::deserialize(deserializer)?.0;
+        let wire: AuthenticatedBundleRecordV4Wire =
+            serde_json::from_value(value).map_err(serde::de::Error::custom)?;
+        let record = Self {
+            id: wire.id,
+            schema_version: wire.schema_version,
+            bundle: wire.bundle,
+            input: wire.input,
+            binding: wire.binding,
+            original_baseline: wire.original_baseline,
+            original_parent: wire.original_parent,
+        };
+        record
+            .validate_self_contained()
+            .map_err(serde::de::Error::custom)?;
+        Ok(record)
+    }
+}
+
+impl AuthenticatedBundleRecordV4 {
+    /// Self-contained structural, seal, and deterministic replay validation of
+    /// an `rsia.authenticated_bundle.v4` record without live session state.
+    pub fn validate_self_contained(&self) -> Result<()> {
+        if self.schema_version != AUTHENTICATED_BUNDLE_SCHEMA_V4 {
+            return Err(Error::Conflict(
+                "authenticated v4 credential requires rsia.authenticated_bundle.v4".into(),
+            ));
+        }
+        evo_core::contract::validate_resolved_bundle_v4(&self.bundle)?;
+        validate_credential_id_shape(&self.bundle.digest, &self.id)?;
+        if is_zero_skill_credential_id(&self.bundle.digest, &self.id) {
+            validate_zero_skill_material(&self.original_parent, &self.bundle.skill)?;
+        }
+        evo_core::identifier(&self.original_baseline.namespace)?;
+        if self.original_baseline.schema_version != crate::formal_authority::PROFILE_SCHEMA_V2 {
+            return Err(Error::Conflict(
+                "authenticated v4 credential requires frozen compiler profile v2".into(),
+            ));
+        }
+        let baseline_content =
+            crate::formal_authority::project_complete_frozen_profile(&self.original_baseline)?;
+        match &self.original_parent {
+            ParentMaterialV4::EmptyRoot { root } => {
+                evo_core::identifier(&root.id)?;
+                if root.schema_version != crate::formal_authority::ROOT_SCHEMA {
+                    return Err(Error::Conflict(
+                        "authenticated v4 empty root schema mismatch".into(),
+                    ));
+                }
+            }
+            ParentMaterialV4::ApprovedRelease { release_id, bundle } => {
+                evo_core::identifier(release_id)?;
+                bundle.validate()?;
+            }
+        }
+        let parent_content = self.original_parent.to_parent_content_v4()?;
+        let proof = evo_core::contract::CompleteProfileContentProofV4::from_content(
+            self.input.profile.clone(),
+            parent_content,
+            baseline_content,
+        )?;
+        evo_core::contract::replay_complete_resolved_bundle_v4(
+            &self.bundle,
+            &proof,
+            &std::collections::BTreeSet::new(),
+        )?;
+
+        let parent_skill = self.original_parent.skill();
+        let parent_strategy = self.original_parent.strategy();
+        crate::formal_authority::require_builtin_parent_strategy(parent_strategy)?;
+        crate::formal_authority::require_resolved_strategy(&self.bundle.improver, parent_strategy)?;
+        let expected_parent_strategy = fingerprint(parent_strategy)?;
+
+        if self.binding.schema_version != crate::formal_authority::CURRENT_BINDING_SCHEMA {
+            return Err(Error::Conflict(
+                "authenticated v4 binding schema mismatch".into(),
+            ));
+        }
+        validate_binding_closure_v4(&self.binding.closure)?;
+        let seal =
+            crate::formal_authority::ReadCompilerBinding::from_current(self.binding.clone())?;
+        let sequence = seal
+            .watermark
+            .as_ref()
+            .map(|v| u64::try_from(v.0))
+            .transpose()
+            .map_err(|_| Error::Conflict("unknown watermark".into()))?
+            .unwrap_or(0);
+        if !seal.seal_is_valid()?
+            || seal.namespace != self.original_baseline.namespace
+            || !self.input.profile.evolution_enabled
+            || self.input.profile.id != self.bundle.profile_id
+            || self.input.profile.baseline_digest != self.bundle.baseline_digest
+            || self.input.profile.parent_digest != self.bundle.parent_digest
+            || self.input.expected_parent_strategy_digest.as_deref()
+                != Some(expected_parent_strategy.as_str())
+            || self.input.environment_digest != self.original_baseline.environment_digest
+            || self.input.purpose != self.original_baseline.purpose
+            || self.input.revoke_watermark != sequence
+            || fingerprint(&self.input.baseline)?
+                != fingerprint(&self.original_baseline.baseline_skill)?
+            || fingerprint(&self.input.baseline_strategy)?
+                != fingerprint(&self.original_baseline.baseline_strategy)?
+            || fingerprint(&self.input.capabilities)?
+                != fingerprint(&self.original_baseline.capabilities)?
+            || fingerprint(&self.input.search_parent)? != fingerprint(&self.bundle.skill)?
+            || fingerprint(&self.input.search_parent_strategy)?
+                != fingerprint(&self.bundle.improver)?
+            || seal.profile_registration_id != self.original_baseline.id
+            || seal.profile_digest != fingerprint(&self.original_baseline)?
+            || seal.parent_digest != self.bundle.parent_digest
+            || seal.baseline_digest != self.bundle.baseline_digest
+            || seal.parent_skill_digest != fingerprint(parent_skill)?
+            || seal.parent_strategy_digest != expected_parent_strategy
+            || seal.search_parent_skill_digest != fingerprint(&self.input.search_parent)?
+            || seal.search_parent_strategy_digest
+                != fingerprint(&self.input.search_parent_strategy)?
+            || seal.baseline_skill_digest != fingerprint(&self.original_baseline.baseline_skill)?
+            || seal.baseline_strategy_digest
+                != fingerprint(&self.original_baseline.baseline_strategy)?
+            || seal.capabilities_digest != fingerprint(&self.original_baseline.capabilities)?
+            || seal.environment_digest != self.original_baseline.environment_digest
+            || seal.purpose != self.original_baseline.purpose
+            || seal.application_order != self.original_baseline.application_order
+        {
+            return Err(Error::Conflict(
+                "authenticated v4 original P/B/input seal differs".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Validates the credential id against the expected zero-skill or candidate
+    /// scope and replays the V4 bundle against its embedded baseline and parent.
+    pub fn validate_and_replay(&self, scope: CredentialIdScope<'_>) -> Result<()> {
+        validate_credential_id_for_scope(&self.bundle.digest, scope, &self.id)?;
+        if matches!(scope, CredentialIdScope::ZeroSkill) {
+            validate_zero_skill_material(&self.original_parent, &self.bundle.skill)?;
+        }
+        self.validate_self_contained()
+    }
+}
+
+/// Deterministic compilation and sealing of an `rsia.authenticated_bundle.v4`
+/// credential from verified baseline, parent, and binding material.
+pub fn compile_authenticated_bundle_v4_from_material(
+    original_baseline: &crate::formal_authority::FrozenCompilerProfileV2,
+    original_parent: ParentMaterialV4,
+    base_binding: &crate::formal_authority::CurrentFormalCompilerInputBinding,
+    skill_patch: &evo_core::contract::SkillPatch,
+    improver_patch: &evo_core::contract::ImproverPatch,
+    memory_policy_patch: &evo_core::memory_policy::MemoryPolicyPatch,
+    scope: CredentialIdScope<'_>,
+) -> Result<AuthenticatedBundleRecordV4> {
+    if base_binding.schema_version != crate::formal_authority::CURRENT_BINDING_SCHEMA {
+        return Err(Error::Conflict(
+            "authenticated v4 base binding schema mismatch".into(),
+        ));
+    }
+    validate_binding_closure_v4(&base_binding.closure)?;
+    if !crate::formal_authority::ReadCompilerBinding::from_current(base_binding.clone())?
+        .seal_is_valid()?
+    {
+        return Err(Error::Conflict(
+            "authenticated v4 base binding seal invalid".into(),
+        ));
+    }
+    let baseline_digest = fingerprint(original_baseline)?;
+    let parent_digest = original_parent.digest()?;
+    let profile = evo_core::contract::Profile {
+        id: original_baseline.profile_id.clone(),
+        evolution_enabled: true,
+        parent_digest: parent_digest.clone(),
+        baseline_digest: baseline_digest.clone(),
+    };
+    let baseline_content =
+        crate::formal_authority::project_complete_frozen_profile(original_baseline)?;
+    let parent_content = original_parent.to_parent_content_v4()?;
+    let proof = evo_core::contract::CompleteProfileContentProofV4::from_content(
+        profile.clone(),
+        parent_content,
+        baseline_content,
+    )?;
+    let bundle = evo_core::contract::compile_complete_bundle_v4(
+        evo_core::contract::CompleteCompilePartsV4 {
+            content: &proof,
+            skill_patch,
+            improver_patch,
+            memory_policy_patch,
+            revoked: &std::collections::BTreeSet::new(),
+        },
+    )?;
+    if matches!(scope, CredentialIdScope::ZeroSkill) {
+        validate_zero_skill_material(&original_parent, &bundle.skill)?;
+    }
+    let parent_strategy = original_parent.strategy();
+    crate::formal_authority::require_builtin_parent_strategy(parent_strategy)?;
+    crate::formal_authority::require_resolved_strategy(&bundle.improver, parent_strategy)?;
+    let parent_strategy_digest = fingerprint(parent_strategy)?;
+    let sequence = base_binding
+        .watermark
+        .as_ref()
+        .map(|v| u64::try_from(v.0))
+        .transpose()
+        .map_err(|_| Error::Conflict("unknown watermark".into()))?
+        .unwrap_or(0);
+    let input = CompilerInputRequest {
+        profile,
+        search_parent: bundle.skill.clone(),
+        baseline: original_baseline.baseline_skill.clone(),
+        search_parent_strategy: bundle.improver.clone(),
+        expected_parent_strategy_digest: Some(parent_strategy_digest),
+        baseline_strategy: original_baseline.baseline_strategy.clone(),
+        capabilities: original_baseline.capabilities.clone(),
+        environment_digest: original_baseline.environment_digest.clone(),
+        purpose: original_baseline.purpose,
+        revoke_watermark: sequence,
+    };
+    let mut binding = base_binding.clone();
+    binding.search_parent_skill_digest = fingerprint(&input.search_parent)?;
+    binding.search_parent_strategy_digest = fingerprint(&input.search_parent_strategy)?;
+    binding.binding_digest.clear();
+    binding.binding_digest = fingerprint(&binding)?;
+    let record = AuthenticatedBundleRecordV4 {
+        id: credential_id_for_scope(&bundle.digest, scope)?,
+        schema_version: AUTHENTICATED_BUNDLE_SCHEMA_V4.into(),
+        bundle,
+        input,
+        binding,
+        original_baseline: original_baseline.clone(),
+        original_parent,
+    };
+    record.validate_and_replay(scope)?;
+    Ok(record)
+}
+
 #[cfg(test)]
 pub(crate) mod current_carrier_content_controls {
     use super::*;

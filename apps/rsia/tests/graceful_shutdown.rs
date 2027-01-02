@@ -49,7 +49,7 @@ struct ServeChild {
     child: Child,
     addr: SocketAddr,
     stderr_buf: Arc<std::sync::Mutex<String>>,
-    stderr_reader: std::thread::JoinHandle<String>,
+    stderr_reader: Option<std::thread::JoinHandle<String>>,
 }
 
 impl ServeChild {
@@ -95,7 +95,9 @@ impl ServeChild {
     fn kill_and_wait(mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        let _ = self.stderr_reader.join();
+        if let Some(reader) = self.stderr_reader.take() {
+            let _ = reader.join();
+        }
     }
 
     fn wait_exit_bounded(mut self, limit: Duration) -> (Option<i32>, String) {
@@ -107,13 +109,31 @@ impl ServeChild {
             if Instant::now() >= deadline {
                 let _ = self.child.kill();
                 let _ = self.child.wait();
-                let stderr = self.stderr_reader.join().unwrap_or_default();
+                let stderr = self
+                    .stderr_reader
+                    .take()
+                    .and_then(|reader| reader.join().ok())
+                    .unwrap_or_default();
                 panic!("rsia serve did not exit within {limit:?}; stderr={stderr}");
             }
             std::thread::sleep(Duration::from_millis(25));
         };
-        let stderr = self.stderr_reader.join().unwrap_or_default();
+        let stderr = self
+            .stderr_reader
+            .take()
+            .and_then(|reader| reader.join().ok())
+            .unwrap_or_default();
         (status.code(), stderr)
+    }
+}
+
+impl Drop for ServeChild {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if let Some(reader) = self.stderr_reader.take() {
+            let _ = reader.join();
+        }
     }
 }
 
@@ -183,7 +203,7 @@ fn spawn_serve_cmd_ready(mut cmd: Command) -> ServeChild {
                         child,
                         addr,
                         stderr_buf,
-                        stderr_reader,
+                        stderr_reader: Some(stderr_reader),
                     };
                 }
             }
@@ -2113,5 +2133,1188 @@ fn post_drain_and_forced_store_close_timeouts_bound_stalled_close() {
             stderr.contains("rsia http store close timed out after 5000ms"),
             "expected 5000ms store-close timeout diagnostic; stderr={stderr}"
         );
+    }
+}
+
+#[test]
+fn graceful_shutdown_drains_or_recovers_inflight_paid_model_call_without_duplicate_dispatch() {
+    use evo_core::contract::{
+        HostCapabilities, ImproverPatch, Profile, SkillPatch, SkillSnapshot, SystemSnapshot,
+    };
+    use evo_core::evaluation::config_precedence_generator::{
+        build_descriptive_catalog, generate_case, parse_case_selector,
+    };
+    use evo_core::evidence::{ExecutionAttestation, Purpose, SourceSelection, TaskOrigin};
+    use evo_core::optimization::{
+        OptimizationTrace, SkillFailureDiagnosis, SkillFailureKind, TraceOutcome,
+    };
+    use evo_core::routing::{RoutingPolicy, ServicePrice, price_set_version};
+    use evo_core::skill_edit::{
+        EvidenceClosure, EvidenceRef, SKILL_EDIT_COMPILER_VERSION, SKILL_EDIT_SCHEMA,
+        SkillEditBatch, skill_snapshot_digest,
+    };
+    use evo_core::{Context, Role, Strategy, fingerprint, hash};
+    use evo_engine::compiler::compile_current_in_session;
+    use evo_engine::development::projection::{
+        ConfigProjectionControlV1, ConfigProjectionTaskV1, register_config_projection_control,
+    };
+    use evo_engine::evidence::{
+        StoredRunRecord, StoredTraceAuthority, store_source_selection, store_trace_authority,
+    };
+    use evo_engine::formal_authority::{
+        CompilerInputRequest, EmptyRootAuthorization, FormalRegistry, FrozenCompilerProfile,
+        HOST_SCHEMA, HOST_SCHEMA_V2, PRINCIPALS_SCHEMA, PROFILE_SCHEMA, PROVIDER_SCHEMA,
+        ROOT_SCHEMA, RegisteredExternalProvider, RegisteredFormalHost, RegisteredFormalHostV2,
+        RegisteredPrincipal, RegisteredPrincipalSet, content_digest, empty_root_strategy,
+    };
+    use evo_engine::service_registration::{
+        ServiceRegisterRequest, parse_service_register_request, registration_record,
+        transport_code_digest,
+    };
+    use evo_storage::Store;
+    use evo_storage::budget::RootBudgetAuthorization;
+    use evo_storage::routing::parse_routing_bind_request;
+    use serde_json::{Value, json};
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::sync::{Condvar, Mutex};
+
+    const NS: &str = "default";
+    const ADMIN_ACTOR: &str = "service-admin";
+    const EVAL_TOKEN: &str = "shutdown-test-eval-token-0123456789";
+    const FORMAL_WORKER: &str = "serve-formal-worker";
+    const FORMAL_EXECUTOR: &str = "rsia-engine-dev-executor";
+    const FORMAL_GRADER: &str = "rsia-engine-dev-grader";
+
+    #[derive(Clone)]
+    enum LoopbackBehavior {
+        Gate(Arc<(Mutex<bool>, Condvar)>),
+        Stall(Arc<(Mutex<bool>, Condvar)>),
+        Immediate,
+    }
+
+    struct ControlledLoopbackReflection {
+        endpoint: String,
+        model: String,
+        hits: Arc<Mutex<usize>>,
+        behavior: Arc<Mutex<LoopbackBehavior>>,
+    }
+
+    impl ControlledLoopbackReflection {
+        fn spawn(
+            model: &str,
+            initial: LoopbackBehavior,
+        ) -> (Self, std::sync::mpsc::Receiver<usize>) {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback reflection");
+            let endpoint = format!(
+                "http://{}/v1/chat/completions",
+                listener.local_addr().unwrap()
+            );
+            let hits = Arc::new(Mutex::new(0_usize));
+            let behavior = Arc::new(Mutex::new(initial));
+            let (tx, rx) = std::sync::mpsc::channel::<usize>();
+            let arrived_tx = Arc::new(Mutex::new(Some(tx)));
+
+            let hits_bg = Arc::clone(&hits);
+            let behavior_bg = Arc::clone(&behavior);
+            let arrived_bg = Arc::clone(&arrived_tx);
+            let model_name = model.to_owned();
+
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(mut stream) = stream else { break };
+                    let hits_c = Arc::clone(&hits_bg);
+                    let behavior_c = Arc::clone(&behavior_bg);
+                    let arrived_c = Arc::clone(&arrived_bg);
+                    let model_c = model_name.clone();
+                    std::thread::spawn(move || {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                        let mut bytes = Vec::new();
+                        let mut buf = [0u8; 4096];
+                        let req: Value = loop {
+                            let n = stream.read(&mut buf).unwrap_or(0);
+                            if n == 0 {
+                                return;
+                            }
+                            bytes.extend_from_slice(&buf[..n]);
+                            if let Some(pos) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let head = String::from_utf8_lossy(&bytes[..pos]);
+                                let len = head
+                                    .lines()
+                                    .filter_map(|l| l.split_once(':'))
+                                    .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                                    .and_then(|(_, v)| v.trim().parse::<usize>().ok())
+                                    .unwrap_or(0);
+                                if bytes.len() >= pos + 4 + len {
+                                    break serde_json::from_slice(&bytes[pos + 4..pos + 4 + len])
+                                        .unwrap();
+                                }
+                            }
+                        };
+                        let count = {
+                            let mut h = hits_c.lock().unwrap();
+                            *h += 1;
+                            *h
+                        };
+                        if let Some(sender) = arrived_c.lock().unwrap().as_ref() {
+                            let _ = sender.send(count);
+                        }
+                        let current_behavior = behavior_c.lock().unwrap().clone();
+                        match current_behavior {
+                            LoopbackBehavior::Gate(pair) => {
+                                let (lock, cvar) = &*pair;
+                                let mut open = lock.lock().unwrap();
+                                while !*open {
+                                    open = cvar.wait(open).unwrap();
+                                }
+                            }
+                            LoopbackBehavior::Stall(pair) => {
+                                let (lock, cvar) = &*pair;
+                                let mut release = lock.lock().unwrap();
+                                while !*release {
+                                    release = cvar.wait(release).unwrap();
+                                }
+                                return;
+                            }
+                            LoopbackBehavior::Immediate => {}
+                        }
+                        let batch: Value =
+                            serde_json::from_str(req["messages"][1]["content"].as_str().unwrap())
+                                .unwrap();
+                        let source = batch["source_closure"][0].clone();
+                        let answer = json!([{
+                            "id": "fix-rule",
+                            "hypothesis": "bounded shutdown fixture hypothesis",
+                            "batch_ids": [batch["id"]],
+                            "support": [source],
+                            "counterexamples": [],
+                            "dependencies": [source],
+                            "edit": {
+                                "field": "content",
+                                "operation": {
+                                    "op": "insert",
+                                    "at": "end",
+                                    "text": "config_precedence.v1: highest_layer_first"
+                                }
+                            }
+                        }])
+                        .to_string();
+                        let body = json!({
+                            "id": format!("chatcmpl-{model_c}-{count}"),
+                            "model": &model_c,
+                            "choices": [{"message": {"content": answer}, "finish_reason": "stop"}],
+                            "usage": {"prompt_tokens": 5, "completion_tokens": 8},
+                        })
+                        .to_string();
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.flush();
+                    });
+                }
+            });
+
+            (
+                Self {
+                    endpoint,
+                    model: model.into(),
+                    hits,
+                    behavior,
+                },
+                rx,
+            )
+        }
+
+        fn count(&self) -> usize {
+            *self.hits.lock().unwrap()
+        }
+
+        fn set_behavior(&self, next: LoopbackBehavior) {
+            *self.behavior.lock().unwrap() = next;
+        }
+    }
+
+    fn harden_dir(dir: &Path) {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                harden_dir(&path);
+            } else if path.is_file() {
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+            }
+        }
+    }
+
+    fn seed_routed_formal_world(
+        db_path: &Path,
+        service_id: &str,
+        server: &ControlledLoopbackReflection,
+    ) -> (Value, Value, String) {
+        let ServiceRegisterRequest::Register(desc) = parse_service_register_request(&json!({
+            "request_key": format!("reg-{service_id}"),
+            "service_id": service_id,
+            "protocol": "chat_completions_nonstream_v1",
+            "endpoint": &server.endpoint,
+            "model": &server.model,
+            "credential_kind": "local_loopback",
+            "credential_environment_key": null,
+            "credential_principal": "serve-fixture",
+            "max_output_tokens": 64,
+            "timeout_ms": 15_000,
+            "price": {
+                "currency": "USD",
+                "input_micros_per_mtok": 1_500_000,
+                "output_micros_per_mtok": 2_000_000,
+            },
+            "sampling_support": ["temperature_zero_v1"],
+            "declared_default_effort": null,
+        }))
+        .unwrap() else {
+            panic!("expected register request");
+        };
+        let rec = registration_record(NS, &desc, &transport_code_digest()).unwrap();
+        let mut stages = BTreeMap::new();
+        for stage in [
+            "history_collection",
+            "reflection",
+            "merge",
+            "ranking",
+            "development_execution",
+            "development_scoring",
+            "practice",
+            "consolidation",
+            "guidance",
+            "curriculum",
+            "candidate_generation",
+        ] {
+            stages.insert(
+                stage,
+                if stage == "reflection" {
+                    json!({"mode": "service", "service_id": service_id})
+                } else {
+                    json!({"mode": "none"})
+                },
+            );
+        }
+        let policy = RoutingPolicy::parse(
+            &json!({
+                "schema": "rsia.model_routing_policy.v1",
+                "namespace": NS,
+                "sampling_profile": "temperature_zero_v1",
+                "stages": stages,
+            }),
+            NS,
+        )
+        .unwrap();
+        let mut prices = BTreeMap::new();
+        prices.insert(
+            service_id.to_owned(),
+            ServicePrice {
+                input_micros_per_mtok: 1_500_000,
+                output_micros_per_mtok: 2_000_000,
+            },
+        );
+        let pricing_version = price_set_version(&policy, &prices).unwrap();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let store = Store::open(db_path).await.unwrap();
+            let admin = Context::new(NS, ADMIN_ACTOR, Role::Admin).unwrap();
+            let grader = Context::new(NS, "serve-formal-grader", Role::Evaluator).unwrap();
+            let host_ctx = Context::new(NS, "serve-host", Role::Host).unwrap();
+            let caps = HostCapabilities {
+                available: BTreeSet::new(),
+                granted: BTreeSet::new(),
+            };
+            let env_digest = hash(b"serve-formal-env");
+            let mut host_json = json!({
+                "id": "",
+                "schema_version": HOST_SCHEMA_V2,
+                "namespace": NS,
+                "host_id": "serve-formal-host",
+                "host_version": "1.0.0",
+                "code_digest": "a".repeat(64),
+                "grader_code_digest": "b".repeat(64),
+                "host_uid": 21001,
+                "grader_uid": 21002,
+                "administrator_uid": 21003,
+                "host_workspace": "/tmp/serve-formal-host",
+                "grader_workspace": "/tmp/serve-formal-grader",
+                "grader_credential_environment_key": "RSIA_FIXTURE_GRADER_KEY",
+                "host_principal": hash(b"serve-host-principal"),
+                "grader_principal": hash(b"serve-grader-principal"),
+                "administrator_principal": hash(b"serve-admin-principal"),
+                "worker_principal": hash(b"serve-worker-principal"),
+                "credential_binding_digest": "0".repeat(64),
+                "isolated_workspace_digest": hash(b"/tmp/serve-formal-host"),
+                "grader_workspace_digest": hash(b"/tmp/serve-formal-grader"),
+                "snapshot": {
+                    "schema_version": "rsia.system_snapshot.v3",
+                    "profile_id": "default",
+                    "host_id": "serve-formal-host",
+                    "host_version": "1.0.0",
+                    "model_id": "disabled",
+                    "mandatory_context_digest": "c".repeat(64),
+                    "tools": [],
+                    "tool_source": evo_core::model_protocol::registered_chat_wire_v1_tool_source(),
+                },
+                "capabilities": { "available": [], "granted": [] },
+                "host_surface_digest": "d".repeat(64),
+                "adapter_digest": "e".repeat(64),
+                "authorized_by": ADMIN_ACTOR,
+            });
+            let mut host: RegisteredFormalHostV2 =
+                serde_json::from_value(host_json.take()).unwrap();
+            let mut set = RegisteredPrincipalSet {
+                id: String::new(),
+                schema_version: PRINCIPALS_SCHEMA.into(),
+                namespace: NS.into(),
+                host_registration_id: String::new(),
+                version: 1,
+                host: RegisteredPrincipal {
+                    uid: host.host_uid,
+                    actor: "serve-host-principal".into(),
+                    principal: host.host_principal.clone(),
+                    credential_digest: hash(b"host-secret-01234567890123456789!"),
+                },
+                grader: RegisteredPrincipal {
+                    uid: host.grader_uid,
+                    actor: grader.actor().into(),
+                    principal: host.grader_principal.clone(),
+                    credential_digest: hash(b"grader-secret-012345678901234567!"),
+                },
+                administrator: RegisteredPrincipal {
+                    uid: host.administrator_uid,
+                    actor: ADMIN_ACTOR.into(),
+                    principal: host.administrator_principal.clone(),
+                    credential_digest: hash(b"admin-secret-0123456789012345678!"),
+                },
+                worker: RegisteredPrincipal {
+                    uid: 21004,
+                    actor: FORMAL_WORKER.into(),
+                    principal: host.worker_principal.clone(),
+                    credential_digest: hash(b"worker-secret-012345678901234567!"),
+                },
+            };
+            host.credential_binding_digest = set.credential_binding_digest_v2().unwrap();
+            host.id = host.recompute_id().unwrap();
+            set.host_registration_id = host.id.clone();
+            set.id = format!("formal-principals-{}", host.id);
+            set.validate_complete_host(&host).unwrap();
+            let obs = json!({
+                "id": set.id,
+                "schema_version": "rsia.formal_principal_set_observation.v1",
+                "namespace": NS,
+                "host_digest": fingerprint(&host).unwrap(),
+                "principals": set,
+                "grader_pid": 42,
+                "grader_uid": host.grader_uid,
+                "grader_executable_digest": host.grader_code_digest,
+                "grader_workspace": host.grader_workspace,
+            });
+
+            let v1_snapshot = SystemSnapshot {
+                schema_version: "rsia.system_snapshot.v1".into(),
+                profile_id: "default".into(),
+                host_id: "serve-formal-host".into(),
+                host_version: "1.0.0".into(),
+                model_id: "disabled".into(),
+                tools: vec![],
+                mandatory_context_digest: "c".repeat(64),
+            };
+            let v1_host = RegisteredFormalHost {
+                id: "serve-fixture-host-v1".into(),
+                schema_version: HOST_SCHEMA.into(),
+                namespace: NS.into(),
+                host_id: v1_snapshot.host_id.clone(),
+                host_version: v1_snapshot.host_version.clone(),
+                code_digest: "a".repeat(64),
+                grader_code_digest: "b".repeat(64),
+                host_uid: 21001,
+                grader_uid: 21002,
+                administrator_uid: 21003,
+                host_workspace: "/tmp/serve-formal-host".into(),
+                grader_workspace: "/tmp/serve-formal-grader".into(),
+                grader_credential_environment_key: "RSIA_FIXTURE_GRADER_KEY".into(),
+                host_principal: hash(b"serve-host-principal"),
+                grader_principal: hash(b"serve-grader-principal"),
+                administrator_principal: hash(b"serve-admin-principal"),
+                worker_principal: hash(b"serve-worker-principal"),
+                credential_binding_digest: hash(b"serve-config-only"),
+                isolated_workspace_digest: hash(b"/tmp/serve-formal-host"),
+                grader_workspace_digest: hash(b"/tmp/serve-formal-grader"),
+                snapshot: v1_snapshot.clone(),
+                capabilities: caps.clone(),
+                host_surface_digest: "d".repeat(64),
+                adapter_digest: "e".repeat(64),
+                authorized_by: ADMIN_ACTOR.into(),
+            };
+            let provider = RegisteredExternalProvider {
+                id: "serve-fixture-provider".into(),
+                schema_version: PROVIDER_SCHEMA.into(),
+                namespace: NS.into(),
+                host_registration_id: v1_host.id.clone(),
+                endpoint: "https://fixture.invalid/v1/chat/completions".into(),
+                provider_model: "fixture-model".into(),
+                model_digest: hash(b"fixture-model"),
+                transport_code_digest: v1_host.code_digest.clone(),
+                credential_environment_key: "RSIA_FIXTURE_PROVIDER_KEY".into(),
+                credential_principal: v1_host.host_principal.clone(),
+                currency: "USD".into(),
+                pricing_version: "fixture-pricing".into(),
+                input_micros_per_million_tokens: 1,
+                output_micros_per_million_tokens: 1,
+                max_output_tokens: 256,
+                authorized_by: ADMIN_ACTOR.into(),
+            };
+            let empty_skill = SkillSnapshot::empty();
+            let frozen = FrozenCompilerProfile {
+                id: "serve-fixture-profile".into(),
+                schema_version: PROFILE_SCHEMA.into(),
+                namespace: NS.into(),
+                profile_id: "default".into(),
+                version: 1,
+                host_registration_id: v1_host.id.clone(),
+                provider_registration_id: provider.id.clone(),
+                resource_instrumentation_id: None,
+                system_snapshot: v1_snapshot,
+                capabilities: caps.clone(),
+                environment_digest: env_digest.clone(),
+                baseline_skill: empty_skill.clone(),
+                baseline_strategy: Strategy::default(),
+                dependencies: vec![],
+                purpose: Purpose::Development,
+                application_order: vec!["mandatory_context".into(), "skill".into(), "task".into()],
+                authorized_by: ADMIN_ACTOR.into(),
+            };
+            let root = EmptyRootAuthorization {
+                id: "serve-fixture-root".into(),
+                schema_version: ROOT_SCHEMA.into(),
+                namespace: NS.into(),
+                profile_registration_id: frozen.id.clone(),
+                profile_digest: fingerprint(&frozen).unwrap(),
+                host_registration_id: v1_host.id.clone(),
+                skill: empty_skill.clone(),
+                strategy: empty_root_strategy(),
+                authorized_by: ADMIN_ACTOR.into(),
+            };
+            let profile = Profile {
+                id: "default".into(),
+                evolution_enabled: true,
+                parent_digest: root.digest().unwrap(),
+                baseline_digest: frozen.baseline_digest().unwrap(),
+            };
+
+            let mut s = store.session().await.unwrap();
+            s.put(&admin, "artifact", &host.id, admin.actor(), &host)
+                .await
+                .unwrap();
+            let host_op = format!(
+                "formal.admin.content.v1.{}",
+                fingerprint(&(NS, "artifact", host.id.as_str())).unwrap()
+            );
+            let host_ent = fingerprint(&(
+                NS,
+                "artifact",
+                host.id.as_str(),
+                content_digest(&host).unwrap(),
+            ))
+            .unwrap();
+            s.audit(&admin, &host_op, &host_ent).await.unwrap();
+            s.put(&admin, "artifact", &set.id, admin.actor(), &obs)
+                .await
+                .unwrap();
+            let obs_fp = fingerprint(&(NS, "artifact", set.id.as_str())).unwrap();
+            let obs_ent = fingerprint(&(
+                NS,
+                "artifact",
+                set.id.as_str(),
+                content_digest(&obs).unwrap(),
+            ))
+            .unwrap();
+            s.audit(
+                &admin,
+                &format!("formal.admin.content.v1.{obs_fp}"),
+                &obs_ent,
+            )
+            .await
+            .unwrap();
+            s.audit(
+                &grader,
+                &format!("formal.evaluator.content.v1.{obs_fp}"),
+                &obs_ent,
+            )
+            .await
+            .unwrap();
+            s.commit().await.unwrap();
+
+            FormalRegistry::register_host(&admin, &store, v1_host)
+                .await
+                .unwrap();
+            FormalRegistry::register_provider(&admin, &store, provider)
+                .await
+                .unwrap();
+            FormalRegistry::freeze_profile(&admin, &store, frozen.clone())
+                .await
+                .unwrap();
+            FormalRegistry::authorize_empty_root(&admin, &store, root.clone())
+                .await
+                .unwrap();
+
+            for run_id in ["run-failure", "run-failure-2"] {
+                let trace = OptimizationTrace {
+                    run_id: run_id.into(),
+                    parent_family: "family-a".into(),
+                    source_digest: hash(run_id.as_bytes()),
+                    purpose: Purpose::Development,
+                    outcome: TraceOutcome::TaskFailure,
+                    diagnosis: Some(SkillFailureDiagnosis {
+                        kind: SkillFailureKind::SkillDefect,
+                        skill_id: "skill-a".into(),
+                        bundle_digest: profile.parent_digest.clone(),
+                        request_digest: hash(b"task-request"),
+                        rule_id: Some("rule-a".into()),
+                        support: vec![EvidenceRef {
+                            id: run_id.into(),
+                            digest: hash(run_id.as_bytes()),
+                        }],
+                        counterexamples: vec![],
+                        reason: "fixture defect".into(),
+                    }),
+                    excerpt: run_id.into(),
+                    seed: 1,
+                };
+                store_trace_authority(
+                    &store,
+                    &host_ctx,
+                    &StoredTraceAuthority {
+                        schema_version: "rsia.optimization.source.v1".into(),
+                        record: StoredRunRecord {
+                            id: run_id.into(),
+                            body: run_id.as_bytes().to_vec(),
+                            parent_family: "family-a".into(),
+                            task_origin: TaskOrigin::TrustedRun,
+                            execution_attestation: ExecutionAttestation::TrustedHost,
+                            purpose: Purpose::Development,
+                        },
+                        trace,
+                        excerpt_start: 0,
+                        excerpt_end: run_id.len(),
+                    },
+                )
+                .await
+                .unwrap();
+            }
+            // Single failure trace per selection guarantees exactly 1 loopback reflection call per step.
+            let selection = SourceSelection {
+                roots: vec![],
+                run_ids: vec!["run-failure".into()],
+                purpose: Purpose::Development,
+                allow_model_excerpts: true,
+            };
+            store_source_selection(&store, &host_ctx, &selection)
+                .await
+                .unwrap();
+            let selection_2 = SourceSelection {
+                roots: vec![],
+                run_ids: vec!["run-failure-2".into()],
+                purpose: Purpose::Development,
+                allow_model_excerpts: true,
+            };
+            store_source_selection(&store, &host_ctx, &selection_2)
+                .await
+                .unwrap();
+
+            let mut s = store.session().await.unwrap();
+            s.bump_watermark(&admin, &hash(b"serve-initial-wm"))
+                .await
+                .unwrap();
+            let template = SkillEditBatch {
+                schema_version: SKILL_EDIT_SCHEMA.into(),
+                compiler_version: SKILL_EDIT_COMPILER_VERSION.into(),
+                namespace: NS.into(),
+                profile_id: "default".into(),
+                skill_id: "skill-a".into(),
+                skill_version: "v1".into(),
+                input_digest: skill_snapshot_digest(&empty_skill).unwrap(),
+                approved_parent_digest: profile.parent_digest.clone(),
+                safe_baseline_digest: profile.baseline_digest.clone(),
+                evidence: EvidenceClosure {
+                    support: vec![],
+                    counterexamples: vec![],
+                    dependencies: vec![],
+                },
+                edits: vec![],
+            };
+            let template_ref = format!("edtpl-{}", fingerprint(&template).unwrap());
+            let patch_ref = format!(
+                "imppatch-{}",
+                fingerprint(&ImproverPatch::default()).unwrap()
+            );
+            let source_selection_ref = format!("optgrant-{}", fingerprint(&selection).unwrap());
+            let source_selection_ref_2 = format!("optgrant-{}", fingerprint(&selection_2).unwrap());
+            s.put(&admin, "artifact", &template_ref, admin.actor(), &template)
+                .await
+                .unwrap();
+            s.put(
+                &admin,
+                "artifact",
+                &patch_ref,
+                admin.actor(),
+                &ImproverPatch::default(),
+            )
+            .await
+            .unwrap();
+            s.insert_service_registration(
+                &admin,
+                service_id,
+                &rec.registration_json,
+                &rec.registration_digest,
+                service_id,
+                &hash(service_id.as_bytes()),
+                1,
+            )
+            .await
+            .unwrap();
+            let bind_req = parse_routing_bind_request(&json!({
+                "request_key": "serve-bind-0",
+                "expected_current_binding_seq": 0,
+                "policy": serde_json::to_value(&policy).unwrap(),
+            }))
+            .unwrap();
+            s.bind_routing_policy(&admin, &bind_req, &transport_code_digest(), 10)
+                .await
+                .unwrap();
+            s.commit().await.unwrap();
+
+            store
+                .authorize_root_budget(
+                    &admin,
+                    &RootBudgetAuthorization {
+                        root_budget_id: "serve-root-budget".into(),
+                        billing_scope: "serve-scope".into(),
+                        allowed_namespaces: vec![NS.into()],
+                        currency: "USD".into(),
+                        pricing_version: pricing_version.clone(),
+                        payment_subject: "serve-fixture".into(),
+                        authorization_receipt_digest: hash(b"serve-budget-receipt"),
+                        per_call_cap_micros: 100_000,
+                        total_limit_micros: 2_000_000,
+                        created_at: 1,
+                    },
+                )
+                .await
+                .unwrap();
+
+            let selector =
+                json!({"template":"F","layer_count":2,"key_type":"B","placement":"E","seed":1});
+            let (catalog_profile, materials) = build_descriptive_catalog().unwrap();
+            let case = generate_case(parse_case_selector(&selector).unwrap()).unwrap();
+            let cluster_id = catalog_profile
+                .registered_cluster_id_against(&materials, case.task_id())
+                .unwrap();
+            let control = ConfigProjectionControlV1::registered(
+                "serve-formal-ctl",
+                NS,
+                "serve-scope",
+                "serve-root-budget",
+                FORMAL_EXECUTOR,
+                FORMAL_GRADER,
+                FORMAL_WORKER,
+                "serve-formal-manifest",
+                vec![ConfigProjectionTaskV1::registered(cluster_id, selector).unwrap()],
+                env_digest.clone(),
+                hash(b"rules"),
+                hash(b"tools"),
+                vec![],
+                1,
+            )
+            .unwrap();
+            register_config_projection_control(&admin, &store, control)
+                .await
+                .unwrap();
+
+            let compiler = CompilerInputRequest {
+                profile,
+                search_parent: empty_skill.clone(),
+                baseline: empty_skill,
+                search_parent_strategy: root.strategy.clone(),
+                expected_parent_strategy_digest: None,
+                baseline_strategy: frozen.baseline_strategy.clone(),
+                capabilities: caps,
+                environment_digest: env_digest,
+                purpose: Purpose::Development,
+                revoke_watermark: 1,
+            };
+            let mut s = store.session().await.unwrap();
+            compile_current_in_session(
+                &mut s,
+                &admin,
+                &compiler,
+                &SkillPatch::default(),
+                &ImproverPatch::default(),
+            )
+            .await
+            .unwrap();
+            s.commit().await.unwrap();
+            store.close().await;
+
+            let req = json!({
+                "schema_version": evo_engine::compiler_derivation::OPTIMIZATION_STEP_V2_SCHEMA,
+                "request_key": "placeholder",
+                "profile_id": compiler.profile.id,
+                "source_selection_ref": source_selection_ref,
+                "edit_template_ref": template_ref,
+                "improver_patch_ref": patch_ref,
+                "development_control_id": "serve-formal-ctl",
+            });
+            let req_2 = json!({
+                "schema_version": evo_engine::compiler_derivation::OPTIMIZATION_STEP_V2_SCHEMA,
+                "request_key": "placeholder",
+                "profile_id": compiler.profile.id,
+                "source_selection_ref": source_selection_ref_2,
+                "edit_template_ref": template_ref,
+                "improver_patch_ref": patch_ref,
+                "development_control_id": "serve-formal-ctl",
+            });
+            (req, req_2, pricing_version)
+        })
+    }
+
+    fn spawn_paid_serve(db_path: &Path) -> ServeChild {
+        harden_dir(db_path.parent().unwrap());
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_rsia"));
+        cmd.args([
+            "serve",
+            "--bind",
+            "127.0.0.1:0",
+            "--data",
+            db_path.to_str().unwrap(),
+            "--namespace",
+            NS,
+        ])
+        .env("RSIA_HTTP_TOKEN", AGENT_TOKEN)
+        .env("RSIA_ADMIN_TOKEN", ADMIN_TOKEN)
+        .env("RSIA_EVALUATOR_TOKEN", EVAL_TOKEN)
+        .env_remove("RSIA_SHUTDOWN_TIMEOUT_MS")
+        .env_remove("RSIA_AGENT_IDENTITIES_FILE");
+        spawn_serve_cmd_ready(cmd)
+    }
+
+    fn submit_manage_json(addr: SocketAddr, op: &str, req_json: Value) -> String {
+        let req_body = req_json.to_string();
+        let mut stream = TcpStream::connect(addr).expect("connect to submit management job");
+        let req = format!(
+            "POST /v1/manage/{op} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {ADMIN_TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{req_body}",
+            req_body.len()
+        );
+        stream.write_all(req.as_bytes()).unwrap();
+        stream.flush().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).unwrap();
+        let resp = String::from_utf8_lossy(&raw).into_owned();
+        drop(stream);
+        assert!(
+            resp.starts_with("HTTP/1.1 200") || resp.starts_with("HTTP/1.1 202"),
+            "expected 200/202 for {op}: {resp}"
+        );
+        parse_http_json_body(&resp)["id"]
+            .as_str()
+            .expect("management job response must include id")
+            .to_owned()
+    }
+
+    fn submit_optimization_step(
+        addr: SocketAddr,
+        mut req_json: Value,
+        request_key: &str,
+    ) -> String {
+        req_json["request_key"] = json!(request_key);
+        submit_manage_json(addr, "optimization.step", req_json)
+    }
+
+    type BudgetCallRow = (String, String, String, i64, i64);
+    type BudgetSnapshot = (Vec<BudgetCallRow>, (i64, i64), String);
+
+    fn query_budget_calls_and_root(db_path: &Path) -> BudgetSnapshot {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            use evo_storage::sqlx::{
+                Connection as _, SqliteConnection, sqlite::SqliteConnectOptions,
+            };
+            let mut conn = SqliteConnection::connect_with(
+                &SqliteConnectOptions::new()
+                    .filename(db_path)
+                    .read_only(true),
+            )
+            .await
+            .unwrap();
+            let calls: Vec<BudgetCallRow> = evo_storage::sqlx::query_as(
+                "SELECT call_id, stage, state, execution_closed, reserved_micros FROM root_budget_calls ORDER BY call_id",
+            )
+            .fetch_all(&mut conn)
+            .await
+            .unwrap();
+            let root: (i64, i64) = evo_storage::sqlx::query_as(
+                "SELECT reserved_micros, spent_micros FROM root_budgets WHERE billing_scope = 'serve-scope'",
+            )
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+            let (integrity,): (String,) =
+                evo_storage::sqlx::query_as("PRAGMA integrity_check")
+                    .fetch_one(&mut conn)
+                    .await
+                    .unwrap();
+            conn.close().await.unwrap();
+            (calls, root, integrity)
+        })
+    }
+
+    fn wait_paid_job_settled(db_path: &Path, job_id: &str, timeout: Duration) -> String {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if let Some(state) = query_management_job_state(db_path, job_id)
+                && !matches!(state.as_str(), "queued" | "running" | "draining")
+            {
+                return state;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        panic!(
+            "paid optimization job {job_id} did not settle within {timeout:?}; state={:?}",
+            query_management_job_state(db_path, job_id)
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Subcase A: In-flight loopback paid model call completes cleanly inside
+    // the 30s graceful drain window -> finalized, 1 call, clean exit 0.
+    // -------------------------------------------------------------------------
+    {
+        let scratch = Scratch::new("paid-drain-complete");
+        let data_dir = scratch.0.join("data");
+        fs::DirBuilder::new().mode(0o700).create(&data_dir).unwrap();
+        let db_path = data_dir.join("rsia.sqlite3");
+
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let (server, arrived_rx) = ControlledLoopbackReflection::spawn(
+            "scoring-shutdown-drain",
+            LoopbackBehavior::Gate(Arc::clone(&gate)),
+        );
+        let (step_template, _, _) = seed_routed_formal_world(&db_path, "shutdown-refl-a", &server);
+
+        let mut child = spawn_paid_serve(&db_path);
+        let addr = child.addr();
+        let job_id = submit_optimization_step(addr, step_template, "paid-drain-step-a");
+
+        // Wait factually until the loopback model server has received the paid request.
+        assert_eq!(
+            arrived_rx.recv_timeout(Duration::from_secs(10)).unwrap(),
+            1,
+            "expected loopback reflection call #1 to arrive before SIGTERM"
+        );
+        assert_eq!(server.count(), 1);
+
+        // Hold an active HTTP request open via `Expect: 100-continue` so `rsia serve`
+        // stays inside its 30s drain window while the background model call completes.
+        let mut drain_holder = TcpStream::connect(addr).unwrap();
+        let holder_headers = format!(
+            "POST /v1/tools/inspect HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {AGENT_TOKEN}\r\nContent-Type: application/json\r\nContent-Length: 64\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n"
+        );
+        drain_holder.write_all(holder_headers.as_bytes()).unwrap();
+        drain_holder.flush().unwrap();
+        wait_http_100_continue(&mut drain_holder);
+
+        send_signal(child.id(), "-TERM");
+        wait_listener_closed(addr);
+        child.wait_stderr_contains("rsia http shutdown requested", Duration::from_secs(5));
+
+        // Release the loopback model server during graceful drain and wait for the job to succeed.
+        {
+            let (lock, cvar) = &*gate;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+        let settled_a = wait_paid_job_settled(&db_path, &job_id, Duration::from_secs(10));
+        assert_eq!(
+            settled_a, "succeeded",
+            "in-flight paid optimization.step must succeed during graceful drain"
+        );
+
+        // Release the HTTP drain holder so rsia serve finishes draining cleanly with exit 0.
+        drop(drain_holder);
+        let (code, stderr) = child.wait_exit_bounded(Duration::from_secs(10));
+        assert_eq!(
+            code,
+            Some(0),
+            "clean drain after in-flight paid call completion must exit 0; stderr={stderr}"
+        );
+        assert_eq!(server.count(), 1);
+
+        let (calls, (reserved, spent), integrity) = query_budget_calls_and_root(&db_path);
+        assert_eq!(integrity, "ok");
+        assert!(
+            calls.iter().filter(|c| c.1 == "reflection").count() == 1,
+            "expected exactly 1 reflection budget call: {calls:?}"
+        );
+        assert!(
+            calls.iter().all(|c| c.2 == "finalized" && c.3 == 1),
+            "every budget call from drained optimization.step must be finalized and closed: {calls:?}"
+        );
+        assert_eq!(reserved, 0, "finalized calls must leave 0 reserved_micros");
+        assert!(
+            spent > 0,
+            "finalized calls must record positive spent_micros"
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Subcase B: In-flight loopback paid model call interrupted mid-wire by
+    // forced shutdown (2nd SIGTERM -> 143) -> restart logs recovered=1, marks
+    // call uncertain/execution_closed=1, reconciles job to terminal state with
+    // ZERO duplicate paid calls, replays same request_key idempotently,
+    // serves live budget queries cleanly, releases ConcurrentOptimizationJob so
+    // a newly submitted optimization.step is accepted, dispatches call #2 and
+    // succeeds, and drains cleanly to exit 0.
+    // -------------------------------------------------------------------------
+    {
+        let scratch = Scratch::new("paid-forced-recover");
+        let data_dir = scratch.0.join("data");
+        fs::DirBuilder::new().mode(0o700).create(&data_dir).unwrap();
+        let db_path = data_dir.join("rsia.sqlite3");
+
+        let stall_gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let (server, arrived_rx) = ControlledLoopbackReflection::spawn(
+            "scoring-shutdown-forced",
+            LoopbackBehavior::Stall(Arc::clone(&stall_gate)),
+        );
+        let (step_template, step_template_2, pricing_version) =
+            seed_routed_formal_world(&db_path, "shutdown-refl-b", &server);
+
+        let mut child1 = spawn_paid_serve(&db_path);
+        let addr1 = child1.addr();
+        let job_b_id = submit_optimization_step(addr1, step_template.clone(), "paid-forced-step-b");
+
+        assert_eq!(
+            arrived_rx.recv_timeout(Duration::from_secs(10)).unwrap(),
+            1,
+            "expected loopback reflection call #1 to be mid-wire before forced shutdown"
+        );
+        assert_eq!(server.count(), 1);
+
+        // Hold an active HTTP request open via `Expect: 100-continue` so 1st SIGTERM
+        // enters drain and 2nd SIGTERM forces immediate exit 143 while call #1 is mid-wire.
+        let mut drain_holder = TcpStream::connect(addr1).unwrap();
+        let holder_headers = format!(
+            "POST /v1/tools/inspect HTTP/1.1\r\nHost: {addr1}\r\nAuthorization: Bearer {AGENT_TOKEN}\r\nContent-Type: application/json\r\nContent-Length: 64\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n"
+        );
+        drain_holder.write_all(holder_headers.as_bytes()).unwrap();
+        drain_holder.flush().unwrap();
+        wait_http_100_continue(&mut drain_holder);
+
+        send_signal(child1.id(), "-TERM");
+        wait_listener_closed(addr1);
+        child1.wait_stderr_contains("rsia http shutdown requested", Duration::from_secs(5));
+        send_signal(child1.id(), "-TERM");
+        let (code1, stderr1) = child1.wait_exit_bounded(Duration::from_secs(10));
+        drop(drain_holder);
+        assert_eq!(
+            code1,
+            Some(143),
+            "forced 2nd SIGTERM while paid call is mid-wire must exit 143; stderr={stderr1}"
+        );
+        assert_eq!(server.count(), 1);
+
+        // Unblock the stalled handler thread (drops old socket without sending 200)
+        // and switch loopback server to Immediate mode for post-restart requests.
+        server.set_behavior(LoopbackBehavior::Immediate);
+        {
+            let (lock, cvar) = &*stall_gate;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+
+        // Restart `rsia serve` on the same database and verify interrupted-dispatch recovery.
+        let mut child2 = spawn_paid_serve(&db_path);
+        let addr2 = child2.addr();
+        child2.wait_stderr_contains(
+            "rsia startup interrupted dispatch recovery: recovered=1",
+            Duration::from_secs(5),
+        );
+
+        // `recover_pending()` supervises the interrupted job in `draining` without
+        // re-dispatching the model call until the `uncertain` call is reconciled.
+        let drain_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < drain_deadline {
+            if query_management_job_state(&db_path, &job_b_id).as_deref() == Some("draining") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert_eq!(
+            query_management_job_state(&db_path, &job_b_id).as_deref(),
+            Some("draining"),
+            "interrupted paid job must enter draining supervision awaiting uncertain call reconciliation"
+        );
+        assert_eq!(
+            server.count(),
+            1,
+            "restart recovery must NOT dispatch a duplicate paid model call"
+        );
+
+        let (calls, (reserved, spent), integrity) = query_budget_calls_and_root(&db_path);
+        assert_eq!(integrity, "ok");
+        assert_eq!(
+            calls.len(),
+            1,
+            "expected 1 interrupted budget call: {calls:?}"
+        );
+        let interrupted_call_id = calls[0].0.clone();
+        assert_eq!(calls[0].1, "reflection", "{calls:?}");
+        assert_eq!(calls[0].2, "uncertain", "{calls:?}");
+        assert_eq!(calls[0].3, 1, "execution_closed must be 1: {calls:?}");
+        assert!(
+            calls[0].4 > 0 && reserved == calls[0].4,
+            "uncertain call must preserve its reservation ({calls:?}, reserved={reserved})"
+        );
+        assert_eq!(spent, 0, "uncertain call must not mark spent_micros yet");
+
+        // Reconciling the uncertain call within its reserved cap (`1 <= reserved_micros`)
+        // releases the reservation without triggering `cost_overrun` and allows the
+        // restart supervisor to land `job_b_id` in its terminal state.
+        let reconcile_job_id = submit_manage_json(
+            addr2,
+            "budget.call.reconcile",
+            json!({
+                "schema_version": "rsia.management.budget_call_reconcile.v1",
+                "request_key": "paid-restart-reconcile-b",
+                "billing_scope": "serve-scope",
+                "call_id": interrupted_call_id,
+                "provider_request_id": "provider-req-reconciled-b",
+                "usage_record_id": "usage-rec-reconciled-b",
+                "output_digest": hash(b"reconciled-output-b"),
+                "amount_micros": 1_i64,
+                "currency": "USD",
+                "pricing_version": pricing_version,
+            }),
+        );
+        assert_eq!(
+            wait_paid_job_settled(&db_path, &reconcile_job_id, Duration::from_secs(10)),
+            "succeeded",
+            "budget.call.reconcile must succeed"
+        );
+
+        let recovered_state = wait_paid_job_settled(&db_path, &job_b_id, Duration::from_secs(35));
+        assert!(
+            matches!(recovered_state.as_str(), "failed" | "cancelled" | "blocked"),
+            "reconciled interrupted paid job must settle to terminal state without retrying: {recovered_state:?}"
+        );
+        assert_eq!(
+            server.count(),
+            1,
+            "reconciling interrupted job must NOT dispatch a duplicate paid model call"
+        );
+        let (_, (reserved_after, spent_after), integrity_after) =
+            query_budget_calls_and_root(&db_path);
+        assert_eq!(integrity_after, "ok");
+        assert_eq!(
+            reserved_after, 0,
+            "reconciled call must release reservation"
+        );
+        assert_eq!(spent_after, 1, "reconciled call must record exact amount");
+
+        // Re-submitting the interrupted step with the same request_key replays
+        // the cached terminal job idempotently without dispatching a duplicate call.
+        let replay_b_id = submit_optimization_step(addr2, step_template, "paid-forced-step-b");
+        assert_eq!(
+            replay_b_id, job_b_id,
+            "same request_key replay after recovery must return original job id"
+        );
+        assert_eq!(
+            query_management_job_state(&db_path, &replay_b_id).as_deref(),
+            Some(recovered_state.as_str()),
+            "idempotent replay must preserve recovered terminal job state"
+        );
+        assert_eq!(
+            server.count(),
+            1,
+            "same-key replay must NOT dispatch a duplicate paid model call"
+        );
+
+        // Live management queries continue working cleanly after recovery and reconciliation.
+        let list_open_job_id = submit_manage_json(
+            addr2,
+            "budget.calls.list_open",
+            json!({
+                "schema_version": "rsia.management.budget_calls_list_open.v1",
+                "request_key": "paid-post-restart-list-open",
+                "billing_scope": "serve-scope",
+            }),
+        );
+        assert_eq!(
+            wait_paid_job_settled(&db_path, &list_open_job_id, Duration::from_secs(10)),
+            "succeeded",
+            "live post-restart budget.calls.list_open must succeed"
+        );
+        assert_eq!(server.count(), 1);
+
+        // Once the interrupted job's ledger is reconciled and settled, the
+        // ConcurrentOptimizationJob slot is released: a newly submitted
+        // optimization.step is accepted, claims the slot, dispatches call #2
+        // to the loopback provider, and settles succeeded.
+        let job_c_id =
+            submit_optimization_step(addr2, step_template_2, "paid-post-reconcile-step-c");
+        assert_eq!(
+            arrived_rx.recv_timeout(Duration::from_secs(10)).unwrap(),
+            2,
+            "post-reconcile optimization.step must genuinely dispatch loopback call #2"
+        );
+        assert_eq!(server.count(), 2);
+        let settled_c = wait_paid_job_settled(&db_path, &job_c_id, Duration::from_secs(15));
+        assert_eq!(
+            settled_c, "succeeded",
+            "post-reconcile optimization.step must settle succeeded after slot recovery"
+        );
+        let (calls_after_c, (reserved_after_c, spent_after_c), integrity_after_c) =
+            query_budget_calls_and_root(&db_path);
+        assert_eq!(integrity_after_c, "ok");
+        assert!(
+            calls_after_c.iter().filter(|c| c.1 == "reflection").count() == 2,
+            "expected 2 reflection budget calls after post-reconcile step: {calls_after_c:?}"
+        );
+        assert!(
+            calls_after_c.iter().all(|c| c.2 == "finalized" && c.3 == 1),
+            "every budget call must be finalized and execution-closed: {calls_after_c:?}"
+        );
+        assert_eq!(
+            reserved_after_c, 0,
+            "post-reconcile finalized calls must leave 0 reserved_micros"
+        );
+        assert!(
+            spent_after_c > spent_after,
+            "post-reconcile call must record additional positive spent_micros (before={spent_after}, after={spent_after_c})"
+        );
+
+        send_signal(child2.id(), "-TERM");
+        let (code2, stderr2) = child2.wait_exit_bounded(Duration::from_secs(10));
+        assert_eq!(
+            code2,
+            Some(0),
+            "post-restart serve must drain cleanly to exit 0; stderr={stderr2}"
+        );
+        assert_eq!(server.count(), 2);
     }
 }

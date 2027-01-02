@@ -424,6 +424,22 @@ pub const fn current_supported_platform() -> Option<&'static str> {
     }
 }
 
+/// Evaluates all four plan2:D-49 conditions for `self_approval_prevented`
+/// against an explicit verified-platform slice (plan2:D-49, plan2:MT-13).
+#[must_use]
+pub fn evaluate_self_approval_prevented_with_verified_platforms(
+    admin_digest_only: bool,
+    reachability_item2_clean: bool,
+    startup_selfcheck_passed: bool,
+    platform: Option<&str>,
+    verified_platforms: &[&str],
+) -> bool {
+    admin_digest_only
+        && reachability_item2_clean
+        && startup_selfcheck_passed
+        && platform.is_some_and(|p| verified_platforms.contains(&p))
+}
+
 /// Evaluates all four plan2:D-49 conditions for `self_approval_prevented`.
 /// Always returns `false` while [`PRESENCE_VERIFIED_PLATFORMS`] is empty.
 #[must_use]
@@ -433,10 +449,13 @@ pub fn evaluate_self_approval_prevented(
     startup_selfcheck_passed: bool,
     platform: Option<&str>,
 ) -> bool {
-    admin_digest_only
-        && reachability_item2_clean
-        && startup_selfcheck_passed
-        && platform.is_some_and(|p| PRESENCE_VERIFIED_PLATFORMS.contains(&p))
+    evaluate_self_approval_prevented_with_verified_platforms(
+        admin_digest_only,
+        reachability_item2_clean,
+        startup_selfcheck_passed,
+        platform,
+        PRESENCE_VERIFIED_PLATFORMS,
+    )
 }
 
 #[cfg(unix)]
@@ -581,12 +600,16 @@ pub struct ReachabilityState {
     clock: Arc<dyn Fn() -> i64 + Send + Sync>,
     emitted: Arc<Mutex<BTreeSet<ReachabilityReasonClass>>>,
     sink: Arc<dyn Fn(ReachabilityReasonClass) + Send + Sync>,
+    admin_digest_only: bool,
+    startup_selfcheck_passed: bool,
 }
 
 impl fmt::Debug for ReachabilityState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ReachabilityState")
             .field("loaded_ok", &self.loaded.is_ok())
+            .field("admin_digest_only", &self.admin_digest_only)
+            .field("startup_selfcheck_passed", &self.startup_selfcheck_passed)
             .finish()
     }
 }
@@ -609,6 +632,8 @@ impl ReachabilityState {
                 clock,
                 emitted: Arc::new(Mutex::new(BTreeSet::new())),
                 sink,
+                admin_digest_only: false,
+                startup_selfcheck_passed: false,
             };
             state.emit_once(ReachabilityReasonClass::ReachabilityFileInvalidPermissions);
             return state;
@@ -639,11 +664,42 @@ impl ReachabilityState {
             clock,
             emitted: Arc::new(Mutex::new(BTreeSet::new())),
             sink,
+            admin_digest_only: false,
+            startup_selfcheck_passed: false,
         };
         if let Err(reason) = *state.loaded {
             state.emit_once(reason);
         }
         state
+    }
+
+    /// Attaches startup credential-storage and OS keychain self-test results
+    /// for live `self_approval_prevented` and `ApprovalPresence` evaluation
+    /// (plan2:D-49, plan2:MT-13).
+    #[must_use]
+    pub const fn with_presence_posture(
+        mut self,
+        admin_digest_only: bool,
+        startup_selfcheck_passed: bool,
+    ) -> Self {
+        self.admin_digest_only = admin_digest_only;
+        self.startup_selfcheck_passed = startup_selfcheck_passed;
+        self
+    }
+
+    /// Whether `rsia serve` loaded Admin credentials exclusively by SHA-256
+    /// digest (`RSIA_ADMIN_TOKEN_SHA256`, plan2:D-49).
+    #[must_use]
+    pub const fn admin_digest_only(&self) -> bool {
+        self.admin_digest_only
+    }
+
+    /// Whether the non-interactive startup OS keychain self-test passed for
+    /// both `rsia-admin:<namespace>` and `rsia-formal:<namespace>`
+    /// (plan2:D-49, plan2:MT-13).
+    #[must_use]
+    pub const fn startup_selfcheck_passed(&self) -> bool {
+        self.startup_selfcheck_passed
     }
 
     fn emit_once(&self, class: ReachabilityReasonClass) {
@@ -681,18 +737,38 @@ impl ReachabilityState {
     }
 
     /// Evaluates live `ApprovalPresence` against the current clock using
-    /// `PRESENCE_VERIFIED_PLATFORMS` and condition 2 from this startup-loaded
-    /// reachability state so `GET /v2/health` and `host_surface.register`
-    /// share one authoritative source (plan2:AM-34, plan2:D-49, plan2:H2-10,
-    /// plan2:MT-11).
+    /// `PRESENCE_VERIFIED_PLATFORMS`, the startup presence posture, and live
+    /// condition-2 reachability from this state so `GET /v2/health` and
+    /// `host_surface.register` share one authoritative source (plan2:AM-34,
+    /// plan2:D-49, plan2:H2-10, plan2:MT-11, plan2:MT-13).
     #[must_use]
     pub fn evaluate_approval_presence(
         &self,
         identity_host_classes: &BTreeSet<String>,
     ) -> evo_engine::host_certification::ApprovalPresence {
+        self.evaluate_approval_presence_for_verified_platforms(
+            identity_host_classes,
+            PRESENCE_VERIFIED_PLATFORMS,
+        )
+    }
+
+    /// Evaluates live `ApprovalPresence` using this state's stored startup
+    /// presence posture and live condition-2 reachability against an explicit
+    /// verified-platform slice (plan2:D-49, plan2:MT-13).
+    #[must_use]
+    pub fn evaluate_approval_presence_for_verified_platforms(
+        &self,
+        identity_host_classes: &BTreeSet<String>,
+        verified_platforms: &[&str],
+    ) -> evo_engine::host_certification::ApprovalPresence {
         let (_, item2_ok) = self.evaluate(identity_host_classes);
-        let prevented =
-            evaluate_self_approval_prevented(false, item2_ok, false, current_supported_platform());
+        let prevented = evaluate_self_approval_prevented_with_verified_platforms(
+            self.admin_digest_only,
+            item2_ok,
+            self.startup_selfcheck_passed,
+            current_supported_platform(),
+            verified_platforms,
+        );
         evo_engine::host_certification::approval_presence_from_health(prevented)
     }
 

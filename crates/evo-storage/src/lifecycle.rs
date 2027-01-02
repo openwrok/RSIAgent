@@ -1,6 +1,7 @@
 //! Resumable cleanup derived from the authoritative tombstone, watermark and typed edges.
 
 use super::{Store, internal};
+use crate::memory::run_archive::{SERVICE_RUN_ARCHIVE_SCHEMA, service_run_archive_body};
 use evo_core::evidence::RevocableSourceKind;
 use evo_core::{Context, Error, Result, Role, fingerprint, identifier};
 use serde::{Deserialize, Serialize};
@@ -18,15 +19,58 @@ use tokio::sync::OwnedRwLockWriteGuard;
 
 pub const REVOKE_TOMBSTONE_SCHEMA: &str = "rsia.revoke_tombstone.v1";
 pub const MAX_CLEANUP_EDGE_PAGE: usize = 1_000;
-pub const BACKUP_SCHEMA: &str = "rsia.backup.v2";
+pub const BACKUP_SCHEMA: &str = "rsia.backup.v3";
+pub const BACKUP_SCHEMA_V2: &str = "rsia.backup.v2";
+pub const CURRENT_BACKUP_MIGRATIONS: [i64; 9] = [1, 2, 4, 5, 6, 7, 8, 9, 10];
+pub const V2_BACKUP_MIGRATIONS: [i64; 7] = [1, 2, 4, 5, 6, 7, 8];
+pub const V2_MIN_BACKUP_MIGRATION: i64 = 5;
+pub const V2_MAX_BACKUP_MIGRATION: i64 = 8;
 /// Monotonic cleanup rules version recorded in `cleanup_rules_applied` events
 /// at the start of every full cleanup sweep (plan2:D-124, plan2:AM-58, plan2:LC-07).
 /// Jobs without a `cleanup_rules_applied` event (Phase-1 jobs) have version 0.
+/// Increment by 1 whenever cleanup expands to clear an additional content class.
 /// History:
 /// - 1: initial Phase-2 baseline
 /// - 2: (a) formal evaluation capture and execution-output cleanup (plan2:D-124)
 /// - 3: (d) indirect `rsia.budget_call_ref.v1` ledger redaction (plan2:D-124)
 pub const CLEANUP_RULES_VERSION: u64 = 3;
+
+/// Selects the manifest `schema_version` from a database's migration ledger
+/// (`plan2:A1-03`, `plan2:AM-59`): highest version `<= 0008` writes
+/// `rsia.backup.v2`; otherwise `rsia.backup.v3`. Shared by `Store::backup`
+/// and `rsia upgrade-snapshot`.
+pub fn backup_schema_for_migrations(migrations: &[BackupMigrationEntry]) -> &'static str {
+    let max_version = migrations
+        .iter()
+        .map(|entry| entry.version)
+        .max()
+        .unwrap_or(0);
+    if max_version <= V2_MAX_BACKUP_MIGRATION {
+        BACKUP_SCHEMA_V2
+    } else {
+        BACKUP_SCHEMA
+    }
+}
+
+/// Whether `(schema_version, versions)` is an accepted backup manifest pair
+/// (`plan2:A1-03`), matching `scripts/restore_backup.py::valid_backup_schema_for_versions`:
+/// - `versions` must be a non-empty contiguous prefix of [`CURRENT_BACKUP_MIGRATIONS`];
+/// - `rsia.backup.v2` accepts `0001..N` with `5 <= N <= 8`;
+/// - `rsia.backup.v3` accepts any contiguous prefix of the current set containing `0009`.
+pub fn valid_backup_schema_for_versions(schema_version: &str, versions: &[i64]) -> bool {
+    if versions.is_empty()
+        || versions.len() > CURRENT_BACKUP_MIGRATIONS.len()
+        || versions != &CURRENT_BACKUP_MIGRATIONS[..versions.len()]
+    {
+        return false;
+    }
+    let last = *versions.last().expect("non-empty versions");
+    match schema_version {
+        BACKUP_SCHEMA_V2 => (V2_MIN_BACKUP_MIGRATION..=V2_MAX_BACKUP_MIGRATION).contains(&last),
+        BACKUP_SCHEMA => last >= 9,
+        _ => false,
+    }
+}
 
 /// A single validated component beneath this Store's fixed backup root.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -511,7 +555,7 @@ impl PreparingBackup {
         let mut blobs = copy_backup_blobs(&self.store, &self.temp).await?;
         blobs.sort_by(|left, right| left.path.cmp(&right.path));
         let manifest = BackupManifest {
-            schema_version: BACKUP_SCHEMA.into(),
+            schema_version: backup_schema_for_migrations(&migrations).into(),
             complete: true,
             database,
             blobs,
@@ -713,8 +757,24 @@ pub(crate) async fn write_backup_member(path: &Path, bytes: &[u8]) -> Result<()>
     file.sync_all().await.map_err(internal)
 }
 
+/// Whether a backup manifest carries a supported schema version paired with
+/// an allowed migration ledger (`plan2:A1-03`):
+/// - every entry must have `success == true`;
+/// - `(schema_version, versions)` must satisfy [`valid_backup_schema_for_versions`].
+pub fn valid_backup_manifest_schema(manifest: &BackupManifest) -> bool {
+    if !manifest.migrations.iter().all(|entry| entry.success) {
+        return false;
+    }
+    let versions: Vec<i64> = manifest
+        .migrations
+        .iter()
+        .map(|entry| entry.version)
+        .collect();
+    valid_backup_schema_for_versions(&manifest.schema_version, &versions)
+}
+
 pub(crate) async fn verify_backup_members(root: &Path, manifest: &BackupManifest) -> Result<()> {
-    if manifest.schema_version != BACKUP_SCHEMA
+    if !valid_backup_manifest_schema(manifest)
         || !manifest.complete
         || manifest.database.path != "rsia.sqlite3"
     {
@@ -806,6 +866,35 @@ impl CleanupState {
             _ => Err(Error::Internal),
         }
     }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Running => "running",
+            Self::Complete => "complete",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReopenedCleanupJob {
+    pub namespace: String,
+    pub job_id: String,
+    pub source_kind: String,
+    pub source_id: String,
+    pub from_version: u64,
+    pub to_version: u64,
+    pub previous_state: CleanupState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CleanupReopenReport {
+    pub current_rules_version: u64,
+    pub jobs_scanned: u64,
+    pub reopened: Vec<ReopenedCleanupJob>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1097,14 +1186,13 @@ impl LifecycleStore {
         session
             .put(ctx, "tombstone", &source.id, ctx.actor(), &tombstone)
             .await?;
-        let job_hash = fingerprint(&(
+        let job_id = revoke_cleanup_job_id(
             ctx.namespace(),
             &source.kind,
             &source.id,
             watermark_seq,
             &watermark_digest,
-        ))?;
-        let job_id = format!("revoke-{}", &job_hash[..32]);
+        )?;
         sqlx::query(
             "INSERT INTO revoke_cleanup_jobs(
                namespace,job_id,source_kind,source_id,watermark_seq,watermark_digest,
@@ -1153,6 +1241,16 @@ impl LifecycleStore {
             "logical_block_committed",
             now,
             json!({"watermark_seq":watermark_seq,"watermark_digest":watermark_digest}),
+        )
+        .await?;
+        insert_cleanup_event(
+            &mut session.tx,
+            ctx.namespace(),
+            &job_id,
+            Some(&source),
+            "cleanup_rules_applied",
+            now,
+            json!({"rules_version": CLEANUP_RULES_VERSION}),
         )
         .await?;
         load_status(&mut session.tx, ctx.namespace(), &job_id)
@@ -1374,6 +1472,219 @@ impl LifecycleStore {
         tx.commit().await.map_err(internal)?;
         Ok(status)
     }
+
+    /// Startup scan before binding the serving port: reopens every cleanup job
+    /// across all namespaces and all states (`pending`, `running`, `failed`,
+    /// `complete`) whose latest `cleanup_rules_applied` event version is below
+    /// [`CLEANUP_RULES_VERSION`], resetting it to `pending` with
+    /// `processed_nodes = 0`, `last_error = NULL`, and every frontier row
+    /// unexpanded with cleared cursors (plan2:D-124, plan2:LC-07).
+    ///
+    /// Performs zero writes when all existing jobs are already at or above the
+    /// current rules version. Never writes audit rows, never modifies tombstones,
+    /// watermarks, objects, or protected control-plane facts, and never
+    /// auto-resumes cleanup steps.
+    pub async fn reopen_outdated_cleanup_jobs(
+        store: &Store,
+        now: i64,
+    ) -> Result<CleanupReopenReport> {
+        Self::reopen_outdated_cleanup_jobs_filtered(store, CLEANUP_RULES_VERSION, now, true).await
+    }
+
+    /// Version-parameterized companion to [`Self::reopen_outdated_cleanup_jobs`]
+    /// for deterministic multi-version upgrade verification.
+    pub async fn reopen_outdated_cleanup_jobs_to_version(
+        store: &Store,
+        target_version: u64,
+        now: i64,
+    ) -> Result<CleanupReopenReport> {
+        Self::reopen_outdated_cleanup_jobs_filtered(store, target_version, now, true).await
+    }
+
+    /// Offline restore-scrub pre-pass: resets and stamps [`CLEANUP_RULES_VERSION`]
+    /// on every non-`complete` cleanup job (`pending`, `running`, `failed`) whose
+    /// latest `cleanup_rules_applied` event version lags behind the current build,
+    /// while leaving older-version `complete` jobs untouched for first startup
+    /// (`plan2:D-124`, `plan2:AM-58`, `plan2:LC-07`).
+    pub async fn reopen_outdated_incomplete_cleanup_jobs(
+        store: &Store,
+        now: i64,
+    ) -> Result<CleanupReopenReport> {
+        Self::reopen_outdated_cleanup_jobs_filtered(store, CLEANUP_RULES_VERSION, now, false).await
+    }
+
+    async fn reopen_outdated_cleanup_jobs_filtered(
+        store: &Store,
+        target_version: u64,
+        now: i64,
+        include_complete: bool,
+    ) -> Result<CleanupReopenReport> {
+        valid_time(now)?;
+        if target_version == 0 {
+            return Err(Error::Invalid("cleanup rules version must be >= 1".into()));
+        }
+        // Read-only pre-check: guarantee zero SQLite writes when nothing is outdated.
+        let mut read_conn = store.pool.acquire().await.map_err(internal)?;
+        let (jobs_scanned, outdated) =
+            find_outdated_cleanup_jobs(&mut read_conn, target_version, include_complete).await?;
+        drop(read_conn);
+        if outdated.is_empty() {
+            return Ok(CleanupReopenReport {
+                current_rules_version: target_version,
+                jobs_scanned,
+                reopened: Vec::new(),
+            });
+        }
+
+        let mut tx = store
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(internal)?;
+        let (jobs_scanned, outdated) =
+            find_outdated_cleanup_jobs(&mut tx, target_version, include_complete).await?;
+        let mut reopened = Vec::with_capacity(outdated.len());
+        for job in outdated {
+            sqlx::query(
+                "UPDATE revoke_cleanup_jobs
+                 SET state='pending', processed_nodes=0, last_error=NULL, updated_at=?
+                 WHERE namespace=? AND job_id=?",
+            )
+            .bind(now)
+            .bind(&job.namespace)
+            .bind(&job.job_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(internal)?;
+            sqlx::query(
+                "UPDATE revoke_cleanup_frontier
+                 SET expanded=0, cursor_src_kind=NULL, cursor_src_id=NULL
+                 WHERE namespace=? AND job_id=?",
+            )
+            .bind(&job.namespace)
+            .bind(&job.job_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(internal)?;
+            insert_cleanup_event(
+                &mut tx,
+                &job.namespace,
+                &job.job_id,
+                Some(&job.source),
+                "cleanup_resweep_reopened",
+                now,
+                json!({
+                    "from_version": job.from_version,
+                    "to_version": target_version,
+                    "previous_state": job.previous_state.as_str(),
+                }),
+            )
+            .await?;
+            insert_cleanup_event(
+                &mut tx,
+                &job.namespace,
+                &job.job_id,
+                Some(&job.source),
+                "cleanup_rules_applied",
+                now,
+                json!({"rules_version": target_version}),
+            )
+            .await?;
+            reopened.push(ReopenedCleanupJob {
+                namespace: job.namespace,
+                job_id: job.job_id,
+                source_kind: job.source.kind,
+                source_id: job.source.id,
+                from_version: job.from_version,
+                to_version: target_version,
+                previous_state: job.previous_state,
+            });
+        }
+        tx.commit().await.map_err(internal)?;
+        Ok(CleanupReopenReport {
+            current_rules_version: target_version,
+            jobs_scanned,
+            reopened,
+        })
+    }
+}
+
+struct OutdatedCleanupJob {
+    namespace: String,
+    job_id: String,
+    source: TypedObjectRef,
+    previous_state: CleanupState,
+    from_version: u64,
+}
+
+fn parse_cleanup_rules_applied_version(raw: Option<&str>) -> u64 {
+    let Some(raw) = raw else {
+        return 0;
+    };
+    let Ok(value) = parse_strict_json(raw) else {
+        return 0;
+    };
+    let Some(obj) = value.as_object() else {
+        return 0;
+    };
+    if obj.len() != 1 {
+        return 0;
+    }
+    obj.get("rules_version")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0)
+}
+
+async fn find_outdated_cleanup_jobs(
+    conn: &mut sqlx::SqliteConnection,
+    target_version: u64,
+    include_complete: bool,
+) -> Result<(u64, Vec<OutdatedCleanupJob>)> {
+    let rows = sqlx::query(
+        "SELECT namespace, job_id, source_kind, source_id, state
+         FROM revoke_cleanup_jobs
+         ORDER BY namespace, job_id",
+    )
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(internal)?;
+    let scanned = u64::try_from(rows.len()).map_err(|_| Error::Internal)?;
+    let mut outdated = Vec::new();
+    for row in rows {
+        let namespace: String = row.try_get("namespace").map_err(internal)?;
+        let job_id: String = row.try_get("job_id").map_err(internal)?;
+        let source_kind: String = row.try_get("source_kind").map_err(internal)?;
+        let source_id: String = row.try_get("source_id").map_err(internal)?;
+        let state_raw: String = row.try_get("state").map_err(internal)?;
+        let previous_state = CleanupState::parse(&state_raw)?;
+        if !include_complete && previous_state == CleanupState::Complete {
+            continue;
+        }
+        let latest_details: Option<String> = sqlx::query_scalar(
+            "SELECT details FROM revoke_cleanup_events
+             WHERE namespace=? AND job_id=? AND event_kind='cleanup_rules_applied'
+             ORDER BY seq DESC LIMIT 1",
+        )
+        .bind(&namespace)
+        .bind(&job_id)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(internal)?;
+        let from_version = parse_cleanup_rules_applied_version(latest_details.as_deref());
+        if from_version < target_version {
+            outdated.push(OutdatedCleanupJob {
+                namespace,
+                job_id,
+                source: TypedObjectRef {
+                    kind: source_kind,
+                    id: source_id,
+                },
+                previous_state,
+                from_version,
+            });
+        }
+    }
+    Ok((scanned, outdated))
 }
 
 /// An explicit Admin retry is a new verification round over the same frontier.
@@ -1395,6 +1706,16 @@ async fn prepare_failed_cleanup_retry(
         now,
         json!({"previous_processed_nodes":status.processed_nodes,
             "previous_pending_nodes":status.pending_nodes,"previous_last_error":status.last_error}),
+    )
+    .await?;
+    insert_cleanup_event(
+        tx,
+        ctx.namespace(),
+        &status.job_id,
+        Some(&status.source),
+        "cleanup_rules_applied",
+        now,
+        json!({"rules_version": CLEANUP_RULES_VERSION}),
     )
     .await?;
     sqlx::query(
@@ -5217,7 +5538,8 @@ async fn cleanup_node_content(
             "rsia.monitoring.consolidation_scope.v1"
             | "rsia.monitoring.consolidation_run.v1"
             | "rsia.monitoring.environment_drift.v1"
-            | "rsia.finding_ack.v1",
+            | "rsia.finding_ack.v1"
+            | "rsia.instance_kind.v1",
             _,
         ) => true,
         // E12 curriculum facts that are control registration, scheduling or quota:
@@ -5282,6 +5604,11 @@ async fn cleanup_node_content(
         // redacted below), so a job survives a source revocation. Revocation must
         // not erase a performed action.
         ("job", "rsia.management_job.v1" | "rsia.management_job.v2", _) => true,
+        // An archived service run holds no goal or capabilities, only ids,
+        // times and the digest of the replaced body. It stays a source.
+        ("artifact", SERVICE_RUN_ARCHIVE_SCHEMA, _) => {
+            service_run_archive_body(&value).is_some_and(|run| run.id == node.id)
+        }
         (
             "artifact",
             "rsia.registered_formal_host.v3"
@@ -5304,21 +5631,49 @@ async fn cleanup_node_content(
     };
     let redact = match schema {
         "rsia.redacted.v1" => {
-            // A candidate cleared by an earlier build can still have its bundle.
-            if matches!(
-                value["original_schema"].as_str(),
-                Some("rsia.release_candidate.v1" | "rsia.release_candidate.v2")
-            ) {
-                crate::projection::mark_candidate_projection_revoked(tx, ctx.namespace(), &node.id)
+            // A candidate cleared by an earlier build can still have its bundle
+            // (plan2:AM-58, plan2:D-124). Unrecognized candidate schema versions
+            // fail closed instead of silently reporting complete.
+            match value["original_schema"].as_str() {
+                Some(
+                    "rsia.release_candidate.v1"
+                    | "rsia.release_candidate.v2"
+                    | "rsia.release_candidate.v3",
+                ) => {
+                    crate::projection::mark_candidate_projection_revoked(
+                        tx,
+                        ctx.namespace(),
+                        &node.id,
+                    )
                     .await?;
-                let digest = value["metadata"]["bundle_digest"].as_str();
-                Box::pin(redact_candidate_bundle(tx, ctx, job_id, digest, now)).await?;
-            } else if value["original_schema"].as_str() == Some("rsia.typed_artifact_envelope.v1")
-                && value["metadata"]["record_kind"].as_str() == Some("formal_evaluation_v2")
-                && let Some(report_id) = value["metadata"]["report_id"].as_str()
-            {
-                crate::projection::mark_report_projection_revoked(tx, ctx.namespace(), report_id)
-                    .await?;
+                    let digest = value["metadata"]["bundle_digest"].as_str();
+                    Box::pin(redact_candidate_bundle(tx, ctx, job_id, digest, now)).await?;
+                }
+                Some(other) if other.starts_with("rsia.release_candidate.") => {
+                    return mark_unknown_scope(
+                        tx,
+                        ctx,
+                        job_id,
+                        node,
+                        &format!("blocked_unknown_scope:redacted_candidate_schema:{other}"),
+                        now,
+                    )
+                    .await;
+                }
+                Some("rsia.typed_artifact_envelope.v1")
+                    if value["metadata"]["record_kind"].as_str()
+                        == Some("formal_evaluation_v2") =>
+                {
+                    if let Some(report_id) = value["metadata"]["report_id"].as_str() {
+                        crate::projection::mark_report_projection_revoked(
+                            tx,
+                            ctx.namespace(),
+                            report_id,
+                        )
+                        .await?;
+                    }
+                }
+                _ => {}
             }
             return Ok(());
         }
@@ -5381,7 +5736,7 @@ async fn cleanup_node_content(
     .await?;
     if matches!(
         schema,
-        "rsia.release_candidate.v1" | "rsia.release_candidate.v2"
+        "rsia.release_candidate.v1" | "rsia.release_candidate.v2" | "rsia.release_candidate.v3"
     ) {
         crate::projection::mark_candidate_projection_revoked(tx, ctx.namespace(), &node.id).await?;
         let digest = value["bundle_digest"].as_str();
@@ -5441,7 +5796,11 @@ pub(crate) async fn clears_run_content(
     Ok(load_node_object(tx, ctx, node)
         .await?
         .is_some_and(|(_, value, _)| {
-            value["schema_version"] == "rsia.redacted.v1" || redacts_content(node, &value)
+            value["schema_version"] == "rsia.redacted.v1"
+                || redacts_content(node, &value)
+                // Archiving cleared the body; the patches of its rounds remain.
+                || (node.kind == "artifact"
+                    && service_run_archive_body(&value).is_some_and(|run| run.id == node.id))
         }))
 }
 
@@ -5503,7 +5862,7 @@ fn redacts_content(node: &TypedObjectRef, value: &serde_json::Value) -> bool {
         ("artifact", "rsia.exploration_artifact_envelope.v1", "meta_trial_v1") => true,
         ("artifact", "rsia.repair_template.v1" | "rsia.exploration_reset_receipt.v1", _) => true,
         ("candidate" | "artifact", "rsia.release_candidate.v1", _) => true,
-        ("artifact", "rsia.release_candidate.v2", _) => true,
+        ("artifact", "rsia.release_candidate.v2" | "rsia.release_candidate.v3", _) => true,
         ("artifact", "rsia.run_application.v1", _)
         | ("artifact", "rsia.run_application.v2", _)
         | ("artifact", "rsia.run_application.v3", _)
@@ -5883,7 +6242,8 @@ async fn redact_candidate_bundle(
         "SELECT EXISTS(SELECT 1 FROM objects
          WHERE namespace=? AND kind IN ('artifact','candidate')
            AND json_extract(body,'$.schema_version') IN (
-             'rsia.release_candidate.v1','rsia.release_candidate.v2')
+             'rsia.release_candidate.v1','rsia.release_candidate.v2',
+             'rsia.release_candidate.v3')
            AND json_extract(body,'$.bundle_digest')=?)",
     )
     .bind(ctx.namespace())
@@ -6455,9 +6815,34 @@ pub const PROTECTED_ACTION_SCHEMA_VERSIONS: [&str; 14] = [
     "rsia.practice_attempt_set.v2",
 ];
 
+/// Archiving is a performed action that a restore must not undo: a backup that
+/// holds the run in its present form is behind the anchor (plan2:AM-50).
+/// `restore_backup.py` lists it with the two sets above.
+pub const PROTECTED_ARCHIVE_SCHEMA_VERSIONS: [&str; 1] = [SERVICE_RUN_ARCHIVE_SCHEMA];
+
 fn is_protected_schema(schema: &str) -> bool {
     PROTECTED_SCHEMA_VERSIONS.contains(&schema)
         || PROTECTED_ACTION_SCHEMA_VERSIONS.contains(&schema)
+        || PROTECTED_ARCHIVE_SCHEMA_VERSIONS.contains(&schema)
+}
+
+/// Deterministic cleanup job identifier shared by `begin_revoke_in_session`,
+/// `scripts/restore_backup.py::replay_delta`, and `startup_gate::compare_facts`.
+pub fn revoke_cleanup_job_id(
+    namespace: &str,
+    source_kind: &str,
+    source_id: &str,
+    watermark_seq: u64,
+    watermark_digest: &str,
+) -> Result<String> {
+    let job_hash = fingerprint(&(
+        namespace,
+        source_kind,
+        source_id,
+        watermark_seq,
+        watermark_digest,
+    ))?;
+    Ok(format!("revoke-{}", &job_hash[..32]))
 }
 
 /// The exact table selector `restore_backup.py::protected_facts` uses. SQLite
@@ -6466,6 +6851,52 @@ fn is_protected_schema(schema: &str) -> bool {
 pub const ROOT_BUDGET_TABLE_QUERY: &str =
     "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'root_budget%'";
 
+/// Immutable identity and digest columns of the 0009 read-only projection
+/// tables (`view_candidate_index`, `view_report_index`) compared before scrub;
+/// mutable `state` is verified post-scrub (`plan2:AM-47`, `plan2:A1-03`).
+pub const PROJECTION_IMMUTABLE_TABLES: [(&str, &[&str]); 2] = [
+    (
+        "view_candidate_index",
+        &[
+            "namespace",
+            "seq",
+            "candidate_id",
+            "parent_digest",
+            "bundle_digest",
+            "edit_manifest_digest",
+            "report_id",
+            "report_digest",
+            "profile_id",
+            "proposer_actor",
+            "created_at_ms",
+        ],
+    ),
+    (
+        "view_report_index",
+        &[
+            "namespace",
+            "seq",
+            "report_id",
+            "report_digest",
+            "record_kind",
+            "report_kind",
+            "verdict",
+            "grader_isolation",
+            "applicable_config_json",
+            "model_unverified",
+            "created_at_ms",
+        ],
+    ),
+];
+
+/// The three 0010 routing and service registration tables included in
+/// [`ControlPlaneFacts`] (`plan2:A1-03`).
+pub const ROUTING_TABLES: [&str; 3] = [
+    "model_routing_policies",
+    "model_routing_bindings",
+    "model_service_registrations",
+];
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WatermarkFact {
     pub seq: i64,
@@ -6473,7 +6904,7 @@ pub struct WatermarkFact {
 }
 
 /// One database's recovery-relevant facts, read through a read-only connection.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Eq)]
 pub struct ControlPlaneFacts {
     /// Every namespace present in `revoke_watermark`, `objects`, or `audit`
     /// (`restore_backup.py::database_namespaces`; plan2:D-119).
@@ -6495,6 +6926,29 @@ pub struct ControlPlaneFacts {
     /// comma-joined SQLite `quote()` of its columns, so value types are part of
     /// the fact (integer 1 and text '1' differ).
     pub root_budget_tables: BTreeMap<String, Vec<String>>,
+    /// Immutable columns of the 0009 projection tables (`view_candidate_index`,
+    /// `view_report_index`), sorted canonical rows (`quote()`-joined).
+    pub projection_tables: BTreeMap<String, Vec<String>>,
+    /// All columns of the three 0010 routing/service tables, sorted canonical
+    /// rows (`quote()`-joined).
+    pub routing_tables: BTreeMap<String, Vec<String>>,
+    /// `(namespace, source_id)` of tombstones stored under `owner = 'restore'`.
+    /// Read in the same transaction as the facts above so the startup gate can
+    /// bind exempted `source.revoke` jobs without TOCTOU; deliberately excluded
+    /// from [`PartialEq`] because tombstone owner differs on replayed rows.
+    pub restore_owned_tombstones: BTreeSet<(String, String)>,
+}
+
+impl PartialEq for ControlPlaneFacts {
+    fn eq(&self, other: &Self) -> bool {
+        self.namespaces == other.namespaces
+            && self.watermarks == other.watermarks
+            && self.tombstones == other.tombstones
+            && self.protected_objects == other.protected_objects
+            && self.root_budget_tables == other.root_budget_tables
+            && self.projection_tables == other.projection_tables
+            && self.routing_tables == other.routing_tables
+    }
 }
 
 /// Read the recovery facts of `path` without `Store::open`.
@@ -6636,9 +7090,10 @@ async fn read_facts_from(
     let namespaces: BTreeSet<String> = namespace_rows.into_iter().collect();
 
     let mut tombstones = BTreeMap::new();
+    let mut restore_owned_tombstones = BTreeSet::new();
     let mut protected_objects = BTreeMap::new();
     let rows = sqlx::query(
-        "SELECT namespace,kind,id,body,
+        "SELECT namespace,kind,id,owner,body,
          CASE WHEN objects.kind='artifact' AND json_valid(objects.body)
          THEN EXISTS (
              SELECT 1 FROM json_each(objects.body) AS member
@@ -6656,6 +7111,7 @@ async fn read_facts_from(
             .map_err(unreadable("object namespace"))?;
         let kind: String = row.try_get("kind").map_err(unreadable("object kind"))?;
         let id: String = row.try_get("id").map_err(unreadable("object id"))?;
+        let owner: String = row.try_get("owner").map_err(unreadable("object owner"))?;
         let body: String = row.try_get("body").map_err(unreadable("object body"))?;
         let current_host_surface: i64 = row
             .try_get("current_host_surface")
@@ -6696,6 +7152,9 @@ async fn read_facts_from(
             }
         }
         if kind == "tombstone" {
+            if owner == "restore" {
+                restore_owned_tombstones.insert((namespace.clone(), id.clone()));
+            }
             tombstones.insert((namespace.clone(), id.clone()), value.clone());
         }
         if PROTECTED_OBJECT_KINDS.contains(&kind.as_str())
@@ -6741,6 +7200,73 @@ async fn read_facts_from(
         rows.sort();
         root_budget_tables.insert(table, rows);
     }
+
+    let mut projection_tables = BTreeMap::new();
+    for (table, columns) in PROJECTION_IMMUTABLE_TABLES {
+        let existing: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM pragma_table_info(?) ORDER BY cid")
+                .bind(table)
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(unreadable("projection table columns unreadable"))?;
+        if existing.is_empty()
+            || columns
+                .iter()
+                .any(|column| !existing.iter().any(|name| name == column))
+        {
+            return Err(Error::Invalid(format!(
+                "projection table {table} is missing expected immutable columns"
+            )));
+        }
+        let quoted = columns
+            .iter()
+            .map(|column| format!("quote({})", quote_identifier(column)))
+            .collect::<Vec<_>>()
+            .join("||','||");
+        // Audited: table and column names come from compiled constants and are
+        // quoted as SQL identifiers.
+        let mut rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT {quoted} FROM {}",
+            quote_identifier(table)
+        )))
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(unreadable("projection table rows unreadable"))?;
+        rows.sort();
+        projection_tables.insert(table.to_owned(), rows);
+    }
+
+    let mut routing_tables = BTreeMap::new();
+    for table in ROUTING_TABLES {
+        let columns: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM pragma_table_info(?) ORDER BY cid")
+                .bind(table)
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(unreadable("model routing table columns unreadable"))?;
+        if columns.is_empty() {
+            return Err(Error::Invalid(format!(
+                "model routing table {table} has no columns"
+            )));
+        }
+        let quoted = columns
+            .iter()
+            .map(|column| format!("quote({})", quote_identifier(column)))
+            .collect::<Vec<_>>()
+            .join("||','||");
+        // Audited: table name comes from a compiled constant and column names
+        // come from pragma_table_info, each quoted as an SQL identifier.
+        let mut rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT {quoted} FROM {}",
+            quote_identifier(table)
+        )))
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(unreadable("model routing table rows unreadable"))?;
+        rows.sort();
+        routing_tables.insert(table.to_owned(), rows);
+    }
+
     tx.rollback()
         .await
         .map_err(unreadable("cannot end read transaction"))?;
@@ -6750,6 +7276,9 @@ async fn read_facts_from(
         tombstones,
         protected_objects,
         root_budget_tables,
+        projection_tables,
+        routing_tables,
+        restore_owned_tombstones,
     })
 }
 
