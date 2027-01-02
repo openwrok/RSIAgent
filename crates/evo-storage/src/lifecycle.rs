@@ -1285,27 +1285,59 @@ impl LifecycleStore {
             && formal_caught_up
             && !closure_is_open(tx, ctx, job_id, &status.source, edge_page_limit, now).await?
         {
-            let completed = sqlx::query(
-                "UPDATE revoke_cleanup_jobs SET state='complete',last_error=NULL,updated_at=?
-                 WHERE namespace=? AND job_id=? AND state='running'",
+            let oversized_refs: Vec<String> = sqlx::query_scalar(
+                "SELECT node_id FROM revoke_cleanup_frontier
+                 WHERE namespace=? AND job_id=? AND node_kind='__oversized_budget_ref'
+                 ORDER BY seq ASC",
             )
-            .bind(now)
             .bind(ctx.namespace())
             .bind(job_id)
-            .execute(&mut **tx)
+            .fetch_all(&mut **tx)
             .await
             .map_err(internal)?;
-            if completed.rows_affected() == 1 {
-                insert_cleanup_event(
-                    tx,
-                    ctx.namespace(),
-                    job_id,
-                    None,
-                    "cleanup_complete",
-                    now,
-                    json!({}),
+            if !oversized_refs.is_empty() {
+                for failed_id in oversized_refs {
+                    let target_kind = if failed_id.starts_with("budget-ref-") {
+                        "artifact"
+                    } else {
+                        "reservation"
+                    };
+                    mark_unknown_scope(
+                        tx,
+                        ctx,
+                        job_id,
+                        &TypedObjectRef {
+                            kind: target_kind.into(),
+                            id: failed_id,
+                        },
+                        "blocked_unknown_scope:budget_call_ref_binding",
+                        now,
+                    )
+                    .await?;
+                }
+            } else {
+                let completed = sqlx::query(
+                    "UPDATE revoke_cleanup_jobs SET state='complete',last_error=NULL,updated_at=?
+                     WHERE namespace=? AND job_id=? AND state='running'",
                 )
-                .await?;
+                .bind(now)
+                .bind(ctx.namespace())
+                .bind(job_id)
+                .execute(&mut **tx)
+                .await
+                .map_err(internal)?;
+                if completed.rows_affected() == 1 {
+                    insert_cleanup_event(
+                        tx,
+                        ctx.namespace(),
+                        job_id,
+                        None,
+                        "cleanup_complete",
+                        now,
+                        json!({}),
+                    )
+                    .await?;
+                }
             }
         }
         load_status(tx, ctx.namespace(), job_id)
@@ -1639,9 +1671,10 @@ async fn redact_late_budget_calls(
             let closure =
                 budget_call_source_closure(tx, ctx, &billing_scope, &call_id, &schema, &body)
                     .await?;
-            let source_ids = match closure {
-                BudgetRequestSources::Named(source_ids) => source_ids,
-                BudgetRequestSources::Unknown(error) => {
+            let (source_ids, has_oversized_ref) = match closure {
+                BudgetCallClosure::Named(source_ids) => (source_ids, false),
+                BudgetCallClosure::NamedWithOversizedRef(source_ids) => (source_ids, true),
+                BudgetCallClosure::Unknown(error) => {
                     mark_unknown_scope(
                         tx,
                         ctx,
@@ -1659,16 +1692,23 @@ async fn redact_late_budget_calls(
                 }
             };
             if !source_ids.contains(&source.id) {
+                if has_oversized_ref {
+                    record_oversized_budget_ref_sentinel(tx, ctx, job_id, &call_id, now).await?;
+                }
                 continue;
             }
-            let reference = crate::budget::index_budget_call_ref_in_tx(
-                tx,
-                ctx,
-                &billing_scope,
-                &call_id,
-                &source_ids,
-            )
-            .await?;
+            let reference = if has_oversized_ref {
+                None
+            } else {
+                crate::budget::index_budget_call_ref_in_tx(
+                    tx,
+                    ctx,
+                    &billing_scope,
+                    &call_id,
+                    &source_ids,
+                )
+                .await?
+            };
             crate::budget::redact_budget_call_content_in_tx(
                 tx,
                 ctx,
@@ -1692,41 +1732,7 @@ async fn redact_late_budget_calls(
                     .map_err(internal)?;
                 }
                 None => {
-                    mark_unknown_scope(
-                        tx,
-                        ctx,
-                        job_id,
-                        &TypedObjectRef {
-                            kind: "reservation".into(),
-                            id: call_id.clone(),
-                        },
-                        "blocked_unknown_scope:budget_call_ref_binding",
-                        now,
-                    )
-                    .await?;
-                    let inserted = sqlx::query(
-                        "INSERT OR IGNORE INTO revoke_cleanup_frontier(
-                           namespace,job_id,node_kind,node_id,expanded
-                         ) VALUES(?,?,'__oversized_budget_ref',?,1)",
-                    )
-                    .bind(ctx.namespace())
-                    .bind(job_id)
-                    .bind(&call_id)
-                    .execute(&mut **tx)
-                    .await
-                    .map_err(internal)?;
-                    if inserted.rows_affected() == 1 {
-                        sqlx::query(
-                            "UPDATE revoke_cleanup_jobs SET processed_nodes=processed_nodes+1,updated_at=?
-                             WHERE namespace=? AND job_id=?",
-                        )
-                        .bind(now)
-                        .bind(ctx.namespace())
-                        .bind(job_id)
-                        .execute(&mut **tx)
-                        .await
-                        .map_err(internal)?;
-                    }
+                    record_oversized_budget_ref_sentinel(tx, ctx, job_id, &call_id, now).await?;
                 }
             }
             redacted += 1;
@@ -1793,6 +1799,50 @@ pub(crate) enum BudgetRequestSources {
 /// rest of its namespace, because an error here would roll the whole step back and
 /// leave the job running with no diagnostic, unreachable by a retry (AG-096). The
 /// answers differ on purpose.
+/// Records a persistent per-job sentinel in `revoke_cleanup_frontier` so an
+/// oversized or unverifiable `rsia.budget_call_ref.v1` forces the cleanup job
+/// to transition to `Failed` (`blocked_unknown_scope:budget_call_ref_binding`)
+/// only after the current sweep finishes redacting all remaining reachable
+/// frontier nodes and late budget calls (`plan2:D-124`).
+async fn record_oversized_budget_ref_sentinel(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    ctx: &Context,
+    job_id: &str,
+    node_id: &str,
+    now: i64,
+) -> Result<()> {
+    let inserted = sqlx::query(
+        "INSERT OR IGNORE INTO revoke_cleanup_frontier(
+           namespace,job_id,node_kind,node_id,expanded
+         ) VALUES(?,?,'__oversized_budget_ref',?,1)",
+    )
+    .bind(ctx.namespace())
+    .bind(job_id)
+    .bind(node_id)
+    .execute(&mut **tx)
+    .await
+    .map_err(internal)?;
+    if inserted.rows_affected() == 1 {
+        sqlx::query(
+            "UPDATE revoke_cleanup_jobs SET processed_nodes=processed_nodes+1,updated_at=?
+             WHERE namespace=? AND job_id=?",
+        )
+        .bind(now)
+        .bind(ctx.namespace())
+        .bind(job_id)
+        .execute(&mut **tx)
+        .await
+        .map_err(internal)?;
+    }
+    Ok(())
+}
+
+enum BudgetCallClosure {
+    Named(Vec<String>),
+    NamedWithOversizedRef(Vec<String>),
+    Unknown(String),
+}
+
 async fn budget_call_source_closure(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     ctx: &Context,
@@ -1800,19 +1850,31 @@ async fn budget_call_source_closure(
     call_id: &str,
     schema: &str,
     body: &str,
-) -> Result<BudgetRequestSources> {
+) -> Result<BudgetCallClosure> {
     match crate::budget::registered_call_source_ids(tx, ctx.namespace(), billing_scope, call_id)
         .await?
     {
         crate::budget::RegisteredCallSources::Named(source_ids) => {
-            Ok(BudgetRequestSources::Named(source_ids))
+            Ok(BudgetCallClosure::Named(source_ids))
         }
         crate::budget::RegisteredCallSources::Missing => {
-            Ok(budget_request_source_ids(schema, body))
+            match budget_request_source_ids(schema, body) {
+                BudgetRequestSources::Named(source_ids) => Ok(BudgetCallClosure::Named(source_ids)),
+                BudgetRequestSources::Unknown(error) => Ok(BudgetCallClosure::Unknown(error)),
+            }
+        }
+        crate::budget::RegisteredCallSources::Oversized => {
+            match budget_request_source_ids(schema, body) {
+                BudgetRequestSources::Named(source_ids) => {
+                    Ok(BudgetCallClosure::NamedWithOversizedRef(source_ids))
+                }
+                BudgetRequestSources::Unknown(_) => Ok(BudgetCallClosure::Unknown(format!(
+                    "unreadable_budget_call_ref:{schema}"
+                ))),
+            }
         }
         crate::budget::RegisteredCallSources::Unqualified(_)
-        | crate::budget::RegisteredCallSources::Oversized
-        | crate::budget::RegisteredCallSources::Undecodable => Ok(BudgetRequestSources::Unknown(
+        | crate::budget::RegisteredCallSources::Undecodable => Ok(BudgetCallClosure::Unknown(
             format!("unreadable_budget_call_ref:{schema}"),
         )),
     }
@@ -2205,18 +2267,6 @@ async fn expand_frontier(
         return Ok(true);
     }
     if node_kind == "__oversized_budget_ref" {
-        mark_unknown_scope(
-            tx,
-            ctx,
-            job_id,
-            &TypedObjectRef {
-                kind: "reservation".into(),
-                id: node_id,
-            },
-            "blocked_unknown_scope:budget_call_ref_binding",
-            now,
-        )
-        .await?;
         sqlx::query("UPDATE revoke_cleanup_frontier SET expanded=1 WHERE seq=?")
             .bind(seq)
             .execute(&mut **tx)
@@ -3296,9 +3346,10 @@ async fn expand_budget_scan(
         let body: String = row.try_get("request_artifact_body").map_err(internal)?;
         let closure =
             budget_call_source_closure(tx, ctx, &billing_scope, &call_id, &schema, &body).await?;
-        let source_ids = match closure {
-            BudgetRequestSources::Named(source_ids) => source_ids,
-            BudgetRequestSources::Unknown(error) => {
+        let (source_ids, has_oversized_ref) = match closure {
+            BudgetCallClosure::Named(source_ids) => (source_ids, false),
+            BudgetCallClosure::NamedWithOversizedRef(source_ids) => (source_ids, true),
+            BudgetCallClosure::Unknown(error) => {
                 mark_unknown_scope(
                     tx,
                     ctx,
@@ -3315,14 +3366,18 @@ async fn expand_budget_scan(
             }
         };
         if source_ids.iter().any(|value| value == &source.id) {
-            let reference = crate::budget::index_budget_call_ref_in_tx(
-                tx,
-                ctx,
-                &billing_scope,
-                &call_id,
-                &source_ids,
-            )
-            .await?;
+            let reference = if has_oversized_ref {
+                None
+            } else {
+                crate::budget::index_budget_call_ref_in_tx(
+                    tx,
+                    ctx,
+                    &billing_scope,
+                    &call_id,
+                    &source_ids,
+                )
+                .await?
+            };
             crate::budget::redact_budget_call_content_in_tx(
                 tx,
                 ctx,
@@ -3346,43 +3401,11 @@ async fn expand_budget_scan(
                     .map_err(internal)?;
                 }
                 None => {
-                    mark_unknown_scope(
-                        tx,
-                        ctx,
-                        job_id,
-                        &TypedObjectRef {
-                            kind: "reservation".into(),
-                            id: call_id.clone(),
-                        },
-                        "blocked_unknown_scope:budget_call_ref_binding",
-                        now,
-                    )
-                    .await?;
-                    let inserted = sqlx::query(
-                        "INSERT OR IGNORE INTO revoke_cleanup_frontier(
-                           namespace,job_id,node_kind,node_id,expanded
-                         ) VALUES(?,?,'__oversized_budget_ref',?,1)",
-                    )
-                    .bind(ctx.namespace())
-                    .bind(job_id)
-                    .bind(&call_id)
-                    .execute(&mut **tx)
-                    .await
-                    .map_err(internal)?;
-                    if inserted.rows_affected() == 1 {
-                        sqlx::query(
-                            "UPDATE revoke_cleanup_jobs SET processed_nodes=processed_nodes+1,updated_at=?
-                             WHERE namespace=? AND job_id=?",
-                        )
-                        .bind(now)
-                        .bind(ctx.namespace())
-                        .bind(job_id)
-                        .execute(&mut **tx)
-                        .await
-                        .map_err(internal)?;
-                    }
+                    record_oversized_budget_ref_sentinel(tx, ctx, job_id, &call_id, now).await?;
                 }
             }
+        } else if has_oversized_ref {
+            record_oversized_budget_ref_sentinel(tx, ctx, job_id, &call_id, now).await?;
         }
     }
     if has_more {
@@ -5015,18 +5038,10 @@ async fn cleanup_node_content(
                 return Ok(());
             }
             crate::budget::VerifiedBudgetCallRef::Oversized => {
-                // Oversized `rsia.budget_call_ref.v1` bodies (> 256 KiB) always
-                // fail closed here without deferring to `__budget_scan`
-                // (`plan2:D-124`).
-                return mark_unknown_scope(
-                    tx,
-                    ctx,
-                    job_id,
-                    node,
-                    "blocked_unknown_scope:budget_call_ref_binding",
-                    now,
-                )
-                .await;
+                // Defer marking the cleanup job `Failed` until the sweep finishes
+                // redacting reachable request bodies and late calls (`plan2:D-124`).
+                record_oversized_budget_ref_sentinel(tx, ctx, job_id, &node.id, now).await?;
+                return Ok(());
             }
             crate::budget::VerifiedBudgetCallRef::Unverifiable {
                 owned_by_live_unredacted_request_call,

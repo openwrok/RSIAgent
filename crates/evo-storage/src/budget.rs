@@ -4378,7 +4378,12 @@ pub(crate) async fn index_budget_call_ref_in_tx(
     call_id: &str,
     source_ids: &[String],
 ) -> Result<Option<BudgetCallRef>> {
-    let source_ids = canonical_source_ids(source_ids)?;
+    let mut source_ids = source_ids.to_vec();
+    for value in &source_ids {
+        identifier(value)?;
+    }
+    source_ids.sort();
+    source_ids.dedup();
     let call = load_call(tx, billing_scope, call_id)
         .await?
         .ok_or(Error::NotFound)?;
@@ -7909,6 +7914,119 @@ mod budget_call_ref_limit_tests {
             );
             session.commit().await.unwrap();
         }
+
+        store.close().await;
+    }
+
+    /// During revocation cleanup, `index_budget_call_ref_in_tx` must return
+    /// `Ok(None)` (never `Err(Conflict)`) when a pre-existing `budget-ref-*`
+    /// row's decoded `BudgetCallRef` differs from the caller-derived reference,
+    /// leaving the stored object untouched so cleanup still redacts the call
+    /// body and marks the job `Failed`; duplicate source IDs in a legacy
+    /// closure are deduplicated cleanly before comparison (`plan2:D-124`).
+    #[tokio::test]
+    async fn mismatched_preexisting_budget_call_ref_returns_none_during_cleanup_indexing() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("rsia.sqlite3")).await.unwrap();
+        let ns = "n";
+        let scope = "scope-mismatch";
+        let admin = Context::new(ns, "admin", Role::Admin).unwrap();
+        let host = Context::new(ns, "broker", Role::Host).unwrap();
+
+        store
+            .authorize_root_budget(
+                &admin,
+                &RootBudgetAuthorization {
+                    root_budget_id: "root-mismatch".into(),
+                    billing_scope: scope.into(),
+                    allowed_namespaces: vec![ns.into()],
+                    currency: "USD".into(),
+                    pricing_version: "price-v1".into(),
+                    payment_subject: "payer-1".into(),
+                    authorization_receipt_digest: hash(b"authorization"),
+                    per_call_cap_micros: 100,
+                    total_limit_micros: 1_000,
+                    created_at: 1,
+                },
+            )
+            .await
+            .unwrap();
+
+        let call_id = "call-mismatched-ref";
+        let reservation = BudgetCallReservation {
+            billing_scope: scope.into(),
+            call_id: call_id.into(),
+            dispatch_group_id: "group-mismatch".into(),
+            stage: BudgetStage::Reflection,
+            actual_input_digest: hash(b"input-mismatch"),
+            request_artifact: None,
+            max_cost_micros: 20,
+            lease_token: "lease-mismatch".into(),
+            lease_until: 100,
+            now: 10,
+        };
+        store
+            .reserve_budget_call_with_sources(&host, &reservation, &["run-a".to_owned()])
+            .await
+            .expect("initial reservation with run-a succeeds");
+
+        let ref_digest = fingerprint(&("rsia.budget_call_ref.v1", ns, scope, call_id)).unwrap();
+        let ref_id = format!("budget-ref-{}", &ref_digest[..32]);
+        let before_body: String = sqlx::query_scalar(
+            "SELECT body FROM objects WHERE namespace=? AND kind='artifact' AND id=?",
+        )
+        .bind(ns)
+        .bind(&ref_id)
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+
+        // Duplicate identical source IDs resolve to the existing reference.
+        {
+            let mut tx = store.pool.begin().await.unwrap();
+            let dup_result = index_budget_call_ref_in_tx(
+                &mut tx,
+                &admin,
+                scope,
+                call_id,
+                &["run-a".to_owned(), "run-a".to_owned()],
+            )
+            .await
+            .expect("duplicate identical source IDs must deduplicate without Conflict");
+            let dup_ref = dup_result.expect("matching deduplicated ref returns Some");
+            assert_eq!(dup_ref.source_ids, vec!["run-a".to_owned()]);
+            tx.commit().await.unwrap();
+        }
+
+        // Mismatched source list against existing budget-ref-* returns Ok(None),
+        // never Err(Conflict), and preserves the stored object bytes.
+        {
+            let mut tx = store.pool.begin().await.unwrap();
+            let mismatch_result = index_budget_call_ref_in_tx(
+                &mut tx,
+                &admin,
+                scope,
+                call_id,
+                &["run-a".to_owned(), "run-b".to_owned()],
+            )
+            .await
+            .expect("mismatched existing ref must return Ok(None), not Err");
+            assert!(
+                mismatch_result.is_none(),
+                "mismatched existing ref must return Ok(None), got {mismatch_result:?}"
+            );
+            tx.commit().await.unwrap();
+        }
+
+        let after_body: String = sqlx::query_scalar(
+            "SELECT body FROM objects WHERE namespace=? AND kind='artifact' AND id=?",
+        )
+        .bind(ns)
+        .bind(&ref_id)
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+        assert_eq!(after_body, before_body);
 
         store.close().await;
     }

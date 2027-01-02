@@ -1203,3 +1203,424 @@ async fn unindexed_call_with_oversized_source_closure_redacts_body_fails_cleanup
         assert_eq!(count_budget_ref_rows(&path).await, (0, 0));
     }
 }
+
+fn oversized_2801_sources() -> Vec<String> {
+    let mut ids = Vec::with_capacity(2_801);
+    ids.push(SOURCE.to_owned());
+    for i in 1..2_801 {
+        ids.push(format!(
+            "run-oversized-preexisting-{i:04}-{}",
+            "z".repeat(69)
+        ));
+    }
+    assert_eq!(ids.len(), 2_801);
+    assert!(ids[1].len() >= 100);
+    ids
+}
+
+async fn read_call_request_row(path: &Path, call_id: &str) -> (String, String) {
+    let mut conn =
+        SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(path).read_only(true))
+            .await
+            .unwrap();
+    let row: (String, String) = sqlx::query_as(
+        "SELECT request_artifact_schema, request_artifact_body
+         FROM root_budget_calls
+         WHERE namespace='n' AND billing_scope=? AND call_id=?",
+    )
+    .bind(SCOPE)
+    .bind(call_id)
+    .fetch_one(&mut conn)
+    .await
+    .unwrap();
+    conn.close().await.unwrap();
+    row
+}
+
+async fn count_secret_in_db(path: &Path, secret: &str) -> (i64, i64) {
+    let mut conn =
+        SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(path).read_only(true))
+            .await
+            .unwrap();
+    let in_calls: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM root_budget_calls WHERE instr(COALESCE(request_artifact_body, ''), ?) > 0",
+    )
+    .bind(secret)
+    .fetch_one(&mut conn)
+    .await
+    .unwrap();
+    let in_objects: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM objects WHERE instr(body, ?) > 0")
+            .bind(secret)
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+    conn.close().await.unwrap();
+    (in_calls, in_objects)
+}
+
+async fn insert_preexisting_oversized_budget_ref(
+    path: &Path,
+    call_id: &str,
+    sources: &[String],
+) -> String {
+    let digest = fingerprint(&("rsia.budget_call_ref.v1", "n", SCOPE, call_id)).unwrap();
+    let ref_id = format!("budget-ref-{}", &digest[..32]);
+    let mut sorted = sources.to_vec();
+    sorted.sort();
+    let body = serde_json::to_string(&json!({
+        "id": ref_id,
+        "schema_version": "rsia.budget_call_ref.v1",
+        "namespace": "n",
+        "billing_scope": SCOPE,
+        "call_id": call_id,
+        "source_ids": sorted,
+    }))
+    .unwrap();
+    assert!(
+        body.len() > 262_144,
+        "pre-existing budget_call_ref must exceed 256 KiB (got {} bytes)",
+        body.len()
+    );
+    let mut conn = SqliteConnection::connect_with(
+        &SqliteConnectOptions::new()
+            .filename(path)
+            .create_if_missing(false),
+    )
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO objects(namespace,kind,id,owner,body) VALUES('n','artifact',?,'broker',?)",
+    )
+    .bind(&ref_id)
+    .bind(&body)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT OR IGNORE INTO dependencies(namespace,src_kind,src_id,dst_kind,dst_id)
+         VALUES('n','artifact',?,'run',?)",
+    )
+    .bind(&ref_id)
+    .bind(SOURCE)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    conn.close().await.unwrap();
+    ref_id
+}
+
+async fn advance_past_budget_scan(store: &Store, path: &Path, job_id: &str) -> i64 {
+    let dep_art = "art-late-anchor-node";
+    raw_put(
+        store,
+        "artifact",
+        dep_art,
+        &json!({"schema_version": "rsia.optimization.stage_fact.v1", "kind": "step_completed"}),
+    )
+    .await;
+    {
+        let mut session = store.session().await.unwrap();
+        session
+            .put_edge(&admin(), "artifact", dep_art, "run", SOURCE)
+            .await
+            .unwrap();
+        session.commit().await.unwrap();
+    }
+    let mut t = 10_i64;
+    loop {
+        let step = LifecycleStore::cleanup_step(&admin(), store, job_id, 1, t)
+            .await
+            .unwrap();
+        t += 1;
+        let mut conn = SqliteConnection::connect_with(
+            &SqliteConnectOptions::new().filename(path).read_only(true),
+        )
+        .await
+        .unwrap();
+        let scan_done: i64 = sqlx::query_scalar(
+            "SELECT expanded FROM revoke_cleanup_frontier
+             WHERE namespace='n' AND job_id=? AND node_kind='__budget_scan'",
+        )
+        .bind(job_id)
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        conn.close().await.unwrap();
+        if scan_done == 1 {
+            assert_ne!(
+                step.state,
+                CleanupState::Complete,
+                "job should stay open before late calls arrive"
+            );
+            return t;
+        }
+        assert!(t < 40, "expected __budget_scan to expand");
+    }
+}
+
+/// A legacy database that already holds an oversized (> 256 KiB)
+/// `rsia.budget_call_ref.v1` row and `dependencies` edge to the revoked run
+/// must still fall back to the request body's own source list, redact the
+/// request body to `rsia.redacted.v1`, and settle the cleanup job as `Failed`
+/// (`blocked_unknown_scope:budget_call_ref_binding`) on both the initial
+/// `__budget_scan` path and the late `redact_late_budget_calls` path (`plan2:D-124`).
+#[tokio::test]
+async fn preexisting_oversized_budget_call_ref_redacts_body_and_fails_on_initial_and_late_paths() {
+    let worker = Context::new("n", "worker", Role::Worker).unwrap();
+    let sources = oversized_2801_sources();
+    let source_refs: Vec<&str> = sources.iter().map(String::as_str).collect();
+
+    // Subcase A: initial `__budget_scan` path with pre-existing 288 KiB `budget-ref-*` + edge.
+    {
+        let (_dir, path, store) = database().await;
+        put_run(&store, SOURCE).await;
+        put_run(&store, LIVE).await;
+        authorize(&store).await;
+
+        let call_id = "call-preexisting-oversized-scan";
+        let secret = format!("BUDGET-SECRET-{call_id}");
+        let req = model_request(call_id, &source_refs);
+        let call = store
+            .reserve_budget_call(&host(), &reservation(call_id, Some(req)))
+            .await
+            .expect("bare reservation succeeds");
+        assert_eq!(call.state, BudgetCallState::Reserved);
+        let _ref_id = insert_preexisting_oversized_budget_ref(&path, call_id, &sources).await;
+
+        let job = revoke(&store, "run", SOURCE).await;
+        let mut status = None;
+        for step_now in 10..20 {
+            let st = LifecycleStore::cleanup_step(&admin(), &store, &job.job_id, 1, step_now)
+                .await
+                .expect("cleanup_step must not error on pre-existing oversized ref");
+            if st.state == CleanupState::Failed && st.pending_nodes == 0 {
+                status = Some(st);
+                break;
+            }
+            assert_ne!(st.state, CleanupState::Complete);
+        }
+        let status = status.expect("initial scan must settle to Failed");
+        assert_eq!(
+            status.last_error.as_deref(),
+            Some("blocked_unknown_scope:budget_call_ref_binding")
+        );
+        let (schema_after, body_after) = read_call_request_row(&path, call_id).await;
+        assert_eq!(schema_after, REDACTED_SCHEMA);
+        assert!(!body_after.contains(&secret));
+        assert_eq!(count_secret_in_db(&path, &secret).await, (0, 0));
+
+        // Worker and Admin reruns keep Failed and redacted unchanged.
+        let w_rerun = LifecycleStore::cleanup_step(&worker, &store, &job.job_id, 64, 30)
+            .await
+            .unwrap();
+        assert_eq!(w_rerun.state, CleanupState::Failed);
+        assert_eq!(w_rerun.last_error, status.last_error);
+        let a_rerun = LifecycleStore::cleanup_step(&admin(), &store, &job.job_id, 64, 31)
+            .await
+            .unwrap();
+        assert_eq!(a_rerun.state, CleanupState::Failed);
+        assert_eq!(a_rerun.last_error, status.last_error);
+        let (schema_rerun, _) = read_call_request_row(&path, call_id).await;
+        assert_eq!(schema_rerun, REDACTED_SCHEMA);
+    }
+
+    // Subcase B: late `redact_late_budget_calls` path with pre-existing 288 KiB `budget-ref-*` + edge.
+    {
+        let (_dir, path, store) = database().await;
+        put_run(&store, SOURCE).await;
+        put_run(&store, LIVE).await;
+        authorize(&store).await;
+
+        let job = revoke(&store, "run", SOURCE).await;
+        let t = advance_past_budget_scan(&store, &path, &job.job_id).await;
+
+        let call_id = "call-preexisting-oversized-late";
+        let secret = format!("BUDGET-SECRET-{call_id}");
+        let req = model_request(call_id, &source_refs);
+        store
+            .reserve_budget_call(&host(), &reservation(call_id, Some(req)))
+            .await
+            .expect("late bare reservation succeeds");
+        let _ref_id = insert_preexisting_oversized_budget_ref(&path, call_id, &sources).await;
+
+        let mut status = None;
+        for step_now in t..t + 25 {
+            let st = LifecycleStore::cleanup_step(&worker, &store, &job.job_id, 1, step_now)
+                .await
+                .expect("late cleanup_step must not error on pre-existing oversized ref");
+            if st.state == CleanupState::Failed && st.pending_nodes == 0 {
+                status = Some(st);
+                break;
+            }
+            assert_ne!(st.state, CleanupState::Complete);
+        }
+        let status = status.expect("late path must settle to Failed");
+        assert_eq!(
+            status.last_error.as_deref(),
+            Some("blocked_unknown_scope:budget_call_ref_binding")
+        );
+        let (schema_after, body_after) = read_call_request_row(&path, call_id).await;
+        assert_eq!(schema_after, REDACTED_SCHEMA);
+        assert!(!body_after.contains(&secret));
+        assert_eq!(count_secret_in_db(&path, &secret).await, (0, 0));
+
+        // Admin rerun stays Failed and redacted.
+        let a_rerun = LifecycleStore::cleanup_step(&admin(), &store, &job.job_id, 64, t + 40)
+            .await
+            .unwrap();
+        assert_eq!(a_rerun.state, CleanupState::Failed);
+        assert_eq!(a_rerun.last_error, status.last_error);
+        let (schema_rerun, _) = read_call_request_row(&path, call_id).await;
+        assert_eq!(schema_rerun, REDACTED_SCHEMA);
+    }
+}
+
+/// A legacy unindexed budget call whose `source_closure` repeats the same
+/// valid source ID with identical digest must deduplicate cleanly during
+/// revocation cleanup without failing with `Conflict` or leaving batch
+/// neighbors unredacted (`plan2:D-124`).
+#[tokio::test]
+async fn legacy_request_with_duplicate_identical_source_ids_redacts_and_completes() {
+    let (_dir, path, store) = database().await;
+    put_run(&store, SOURCE).await;
+    put_run(&store, LIVE).await;
+    authorize(&store).await;
+
+    let dup_call_id = "call-dup-sources-1";
+    let dup_secret = format!("BUDGET-SECRET-{dup_call_id}");
+    let dup_req = model_request(dup_call_id, &[SOURCE, LIVE, SOURCE]);
+    store
+        .reserve_budget_call(&host(), &reservation(dup_call_id, Some(dup_req)))
+        .await
+        .expect("bare reservation with repeated identical source succeeds");
+
+    let neighbor_call_id = "call-dup-neighbor-2";
+    let neighbor_secret = format!("BUDGET-SECRET-{neighbor_call_id}");
+    let neighbor_req = model_request(neighbor_call_id, &[SOURCE]);
+    store
+        .reserve_budget_call(&host(), &reservation(neighbor_call_id, Some(neighbor_req)))
+        .await
+        .expect("neighbor bare reservation succeeds");
+
+    let job = revoke(&store, "run", SOURCE).await;
+    let mut final_status = None;
+    for step_now in 10..30 {
+        let st = LifecycleStore::cleanup_step(&admin(), &store, &job.job_id, 64, step_now)
+            .await
+            .expect("duplicate identical sources in legacy closure must not abort with Conflict");
+        if st.state == CleanupState::Complete {
+            final_status = Some(st);
+            break;
+        }
+        assert_ne!(st.state, CleanupState::Failed, "unexpected failure: {st:?}");
+    }
+    let status = final_status.expect("cleanup must reach Complete");
+    assert_eq!(status.state, CleanupState::Complete);
+    assert_eq!(status.pending_nodes, 0);
+
+    for (cid, secret) in [
+        (dup_call_id, &dup_secret),
+        (neighbor_call_id, &neighbor_secret),
+    ] {
+        let (schema_after, body_after) = read_call_request_row(&path, cid).await;
+        assert_eq!(schema_after, REDACTED_SCHEMA);
+        assert!(!body_after.contains(secret));
+        assert_eq!(count_secret_in_db(&path, secret).await, (0, 0));
+    }
+
+    let digest = fingerprint(&("rsia.budget_call_ref.v1", "n", SCOPE, dup_call_id)).unwrap();
+    let ref_id = format!("budget-ref-{}", &digest[..32]);
+    let mut conn = SqliteConnection::connect_with(
+        &SqliteConnectOptions::new().filename(&path).read_only(true),
+    )
+    .await
+    .unwrap();
+    let ref_body: String = sqlx::query_scalar(
+        "SELECT body FROM objects WHERE namespace='n' AND kind='artifact' AND id=?",
+    )
+    .bind(&ref_id)
+    .fetch_one(&mut conn)
+    .await
+    .unwrap();
+    conn.close().await.unwrap();
+    let parsed: Value = serde_json::from_str(&ref_body).unwrap();
+    assert_eq!(parsed["source_ids"], json!([LIVE, SOURCE]));
+}
+
+/// On the late-call path with `edge_page_limit = 1`, encountering an oversized
+/// call must NOT mark the cleanup job `Failed` prematurely while remaining late
+/// calls still need redaction: `Role::Worker` stepping alone with `limit = 1`
+/// must redact all 5 late calls before transitioning the job to `Failed`
+/// (`plan2:D-124`).
+#[tokio::test]
+async fn late_oversized_calls_at_limit_one_let_worker_redact_all_five_late_calls_before_failing() {
+    let (_dir, path, store) = database().await;
+    put_run(&store, SOURCE).await;
+    put_run(&store, LIVE).await;
+    authorize(&store).await;
+
+    let worker = Context::new("n", "worker", Role::Worker).unwrap();
+    let sources = oversized_2801_sources();
+    let source_refs: Vec<&str> = sources.iter().map(String::as_str).collect();
+
+    let job = revoke(&store, "run", SOURCE).await;
+    let mut t = advance_past_budget_scan(&store, &path, &job.job_id).await;
+
+    let late_specs = [
+        ("call-late-1-oversized-unindexed", true, false),
+        ("call-late-2-normal", false, false),
+        ("call-late-3-oversized-preindexed", true, true),
+        ("call-late-4-normal", false, false),
+        ("call-late-5-oversized-unindexed", true, false),
+    ];
+    for (call_id, is_oversized, preindex) in late_specs {
+        let req = if is_oversized {
+            model_request(call_id, &source_refs)
+        } else {
+            model_request(call_id, &[SOURCE, LIVE])
+        };
+        store
+            .reserve_budget_call(&host(), &reservation(call_id, Some(req)))
+            .await
+            .expect("late reservation succeeds");
+        if preindex {
+            let _ = insert_preexisting_oversized_budget_ref(&path, call_id, &sources).await;
+        }
+    }
+
+    // Drive exclusively as Role::Worker with edge_page_limit = 1.
+    let mut final_status = None;
+    for _ in 0..40 {
+        let st = LifecycleStore::cleanup_step(&worker, &store, &job.job_id, 1, t)
+            .await
+            .expect("worker limit=1 step succeeds");
+        t += 1;
+        if st.state == CleanupState::Failed && st.pending_nodes == 0 {
+            final_status = Some(st);
+            break;
+        }
+        assert_ne!(
+            st.state,
+            CleanupState::Complete,
+            "oversized late calls must never complete cleanly"
+        );
+    }
+    let status = final_status.expect("worker must finish all 5 late calls and settle to Failed");
+    assert_eq!(status.state, CleanupState::Failed);
+    assert_eq!(
+        status.last_error.as_deref(),
+        Some("blocked_unknown_scope:budget_call_ref_binding")
+    );
+
+    for (call_id, _, _) in late_specs {
+        let secret = format!("BUDGET-SECRET-{call_id}");
+        let (schema_after, body_after) = read_call_request_row(&path, call_id).await;
+        assert_eq!(
+            schema_after, REDACTED_SCHEMA,
+            "late call {call_id} must be redacted by Worker without Admin retry"
+        );
+        assert!(!body_after.contains(&secret));
+        assert_eq!(count_secret_in_db(&path, &secret).await, (0, 0));
+    }
+}
