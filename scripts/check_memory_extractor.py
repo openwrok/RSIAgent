@@ -7,6 +7,7 @@ rule that disagrees with the code shows up on one side or the other.
 from __future__ import annotations
 
 import argparse
+import datetime
 import json
 import re
 import string
@@ -16,6 +17,71 @@ import unicodedata
 from pathlib import Path
 
 RULES = "governance/memory-extractor.toml"
+UPSTREAM_SOURCES = "governance/upstream-sources.toml"
+UPSTREAM_SOURCE_KEYS = {
+    "name",
+    "repository",
+    "commit",
+    "commit_date",
+    "first_public_commit",
+    "license",
+    "license_file",
+    "license_blob",
+    "license_sha256",
+    "notice_file",
+    "code_copied",
+    "used_in",
+    "anchor",
+    "mechanism",
+}
+UPSTREAM_MECHANISM_KEYS = {"name", "paths", "taken", "differs"}
+UPSTREAM_PATH_KEYS = {"path", "blob"}
+UPSTREAM_ALLOWED_LICENSES = {
+    "Apache-2.0",
+    "MIT",
+    "MIT OR Apache-2.0",
+    "Apache-2.0 OR MIT",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+}
+PINNED_UPSTREAM_SOURCES: dict[str, dict[str, object]] = {
+    "Hy-Memory": {
+        "repository": "https://github.com/Tencent-Hunyuan/Hy-Memory",
+        "commit": "adee09a832e0791b1d1e1631cf8393af2186721a",
+        "commit_date": "2026-12-24",
+        "first_public_commit": "fba347ad8d04eefbc51a466fa4cbd7d4e1936109",
+        "license": "Apache-2.0",
+        "license_file": "LICENSE",
+        "license_blob": "fbcfb3ce24c5eed11aebe84a37f4480bb9834c4e",
+        "license_sha256": "cb0bf7a8bfb3d8ad32ef3f4223820ca977fa78b78828459ec30af335fb2b60dd",
+        "notice_file": "",
+        "code_copied": False,
+        "used_in": ["crates/evo-storage/migrations/", "crates/evo-storage/src/memory/"],
+        "anchor": "plan2:AM-18",
+        "mechanisms": {
+            "fact records": [
+                ("hy_memory/coding/repository_schema.py", "76321ae7308dac9bb50c6b53e6e2d31134d270ab"),
+                ("hy_memory/coding/fact_reconciler.py", "7bf9ef905336e0503a9925916f89c4f316ad7335"),
+                ("hy_memory/coding/extractor.py", "db168e00880c171a7745f56aa36507f56157ed40"),
+            ],
+            "code version chain": [
+                ("hy_memory/coding/chain_repository.py", "89ba5ac009e27020888b92c2258ac0e4708adcd2"),
+                ("hy_memory/coding/chain_store.py", "5a57d9c3ec26faeba9b0b7924fb5673d96b66574"),
+            ],
+            "extraction input": [
+                ("hy_memory/coding/preproc.py", "260bd714099bd6dc8205c457f5fcc0d3c1977ecd"),
+            ],
+            "word matching": [
+                ("hy_memory/coding/lexical.py", "9a77d84e7a0e318702e42b3335cfe0ea9120a12e"),
+                ("hy_memory/pipelines/_retrieval/bm25.py", "9d08ba9bede00848c398acafe4340551cab15acc"),
+            ],
+        },
+    },
+}
+HEX40 = re.compile(r"^[0-9a-f]{40}\Z")
+HEX64 = re.compile(r"^[0-9a-f]{64}\Z")
+PLAN2_ANCHOR = re.compile(r"^plan2:[A-Z][A-Z0-9]*-[0-9]+\Z")
+HTTPS_REPO_URL = re.compile(r"^https://[A-Za-z0-9.-]+/[A-Za-z0-9._/-]+\Z")
 VECTORS = (
     "docs/phase2/norms/n5-memory-manage-ops/vectors/signal-normalization.json",
     "crates/evo-storage/tests/vectors/memory-signal-boundaries.json",
@@ -524,6 +590,230 @@ def check_admission_word_list(rules: dict) -> list[str]:
     return failures
 
 
+def _valid_rel_posix(value: object, *, allow_trailing_slash: bool = False) -> bool:
+    if not isinstance(value, str) or not value or "\x00" in value or "\\" in value:
+        return False
+    if value.startswith("/") or ":" in value:
+        return False
+    trimmed = value[:-1] if allow_trailing_slash and value.endswith("/") else value
+    if not trimmed:
+        return False
+    parts = trimmed.split("/")
+    return not any(part in ("", ".", "..") for part in parts)
+
+
+def check_upstream_sources(root: Path) -> list[str]:
+    """Validate governance/upstream-sources.toml fail-closed (plan2:AM-18)."""
+    failures: list[str] = []
+    root_resolved = root.resolve()
+    target = root / UPSTREAM_SOURCES
+    if target.is_symlink() or not target.is_file():
+        return [f"{UPSTREAM_SOURCES}: missing or non-regular provenance register"]
+    try:
+        target.resolve().relative_to(root_resolved)
+    except ValueError:
+        return [f"{UPSTREAM_SOURCES}: escapes repository root"]
+    try:
+        data = tomllib.loads(target.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        return [f"{UPSTREAM_SOURCES}: invalid UTF-8 TOML ({exc})"]
+
+    if not isinstance(data, dict) or set(data.keys()) != {"source"}:
+        return [f"{UPSTREAM_SOURCES}: top-level keys must be exactly ['source']"]
+    sources = data.get("source")
+    if not isinstance(sources, list) or not sources:
+        return [f"{UPSTREAM_SOURCES}: [[source]] must be a non-empty array"]
+
+    seen_names: set[str] = set()
+    for idx, entry in enumerate(sources):
+        label = f"{UPSTREAM_SOURCES}: source[{idx}]"
+        if not isinstance(entry, dict) or set(entry.keys()) != UPSTREAM_SOURCE_KEYS:
+            failures.append(f"{label}: keys must equal {sorted(UPSTREAM_SOURCE_KEYS)}")
+            continue
+        name = entry["name"]
+        if not isinstance(name, str) or not name.strip():
+            failures.append(f"{label}: name must be a non-empty string")
+        else:
+            if name in seen_names:
+                failures.append(f"{label}: duplicate source name {name!r}")
+            seen_names.add(name)
+
+        repo = entry["repository"]
+        if (
+            not isinstance(repo, str)
+            or not HTTPS_REPO_URL.fullmatch(repo)
+            or "@" in repo
+            or ".." in repo
+        ):
+            failures.append(f"{label}: repository must be a clean https:// URL")
+
+        for field in ("commit", "first_public_commit", "license_blob"):
+            val = entry[field]
+            if not isinstance(val, str) or not HEX40.fullmatch(val):
+                failures.append(f"{label}: {field} must be 40-char lowercase hex")
+
+        commit_date = entry["commit_date"]
+        if not isinstance(commit_date, str) or not re.fullmatch(
+            r"[0-9]{4}-[0-9]{2}-[0-9]{2}", commit_date
+        ):
+            failures.append(f"{label}: commit_date must be YYYY-MM-DD")
+        else:
+            try:
+                datetime.date.fromisoformat(commit_date)
+            except ValueError:
+                failures.append(f"{label}: commit_date is not a valid calendar date")
+
+        lic = entry["license"]
+        if not isinstance(lic, str) or lic not in UPSTREAM_ALLOWED_LICENSES:
+            failures.append(f"{label}: unapproved license {lic!r}")
+
+        if not _valid_rel_posix(entry["license_file"]):
+            failures.append(f"{label}: license_file must be a relative POSIX path")
+
+        notice = entry["notice_file"]
+        if notice != "" and not _valid_rel_posix(notice):
+            failures.append(f"{label}: notice_file must be empty or a relative POSIX path")
+
+        lic_sha = entry["license_sha256"]
+        if not isinstance(lic_sha, str) or not HEX64.fullmatch(lic_sha):
+            failures.append(f"{label}: license_sha256 must be 64-char lowercase hex")
+
+        if type(entry["code_copied"]) is not bool or entry["code_copied"] is not False:
+            failures.append(f"{label}: code_copied must be boolean false")
+
+        anchor = entry["anchor"]
+        if not isinstance(anchor, str) or not PLAN2_ANCHOR.fullmatch(anchor):
+            failures.append(f"{label}: anchor must be a valid plan2 clause id")
+        elif name == "Hy-Memory" and anchor != "plan2:AM-18":
+            failures.append(f"{label}: Hy-Memory anchor must be 'plan2:AM-18'")
+
+        used_in = entry["used_in"]
+        if not isinstance(used_in, list) or not used_in:
+            failures.append(f"{label}: used_in must be a non-empty list")
+        else:
+            seen_used: set[str] = set()
+            for rel_used in used_in:
+                if not _valid_rel_posix(rel_used, allow_trailing_slash=True):
+                    failures.append(f"{label}: invalid used_in path {rel_used!r}")
+                    continue
+                if rel_used in seen_used:
+                    failures.append(f"{label}: duplicate used_in path {rel_used!r}")
+                    continue
+                seen_used.add(rel_used)
+                resolved_used = (root_resolved / rel_used.rstrip("/")).resolve()
+                try:
+                    resolved_used.relative_to(root_resolved)
+                except ValueError:
+                    failures.append(f"{label}: used_in path {rel_used!r} escapes root")
+                    continue
+                if rel_used.endswith("/"):
+                    if not resolved_used.is_dir():
+                        failures.append(f"{label}: used_in directory missing: {rel_used}")
+                elif not resolved_used.exists():
+                    failures.append(f"{label}: used_in path missing: {rel_used}")
+
+        mechanisms = entry["mechanism"]
+        if not isinstance(mechanisms, list) or not mechanisms:
+            failures.append(f"{label}: mechanism must be a non-empty list")
+        else:
+            seen_mechs: set[str] = set()
+            for midx, mech in enumerate(mechanisms):
+                mlabel = f"{label}.mechanism[{midx}]"
+                if not isinstance(mech, dict) or set(mech.keys()) != UPSTREAM_MECHANISM_KEYS:
+                    failures.append(
+                        f"{mlabel}: keys must equal {sorted(UPSTREAM_MECHANISM_KEYS)}"
+                    )
+                    continue
+                mname = mech["name"]
+                if not isinstance(mname, str) or not mname.strip():
+                    failures.append(f"{mlabel}: name must be a non-empty string")
+                else:
+                    if mname in seen_mechs:
+                        failures.append(f"{mlabel}: duplicate mechanism name {mname!r}")
+                    seen_mechs.add(mname)
+                for text_field in ("taken", "differs"):
+                    tval = mech[text_field]
+                    if not isinstance(tval, str) or not tval.strip():
+                        failures.append(f"{mlabel}: {text_field} must be non-empty")
+                mpaths = mech["paths"]
+                if not isinstance(mpaths, list) or not mpaths:
+                    failures.append(f"{mlabel}: paths must be a non-empty list")
+                else:
+                    seen_mpaths: set[str] = set()
+                    for pidx, pitem in enumerate(mpaths):
+                        plabel = f"{mlabel}.paths[{pidx}]"
+                        if not isinstance(pitem, dict) or set(pitem.keys()) != UPSTREAM_PATH_KEYS:
+                            failures.append(
+                                f"{plabel}: keys must equal {sorted(UPSTREAM_PATH_KEYS)}"
+                            )
+                            continue
+                        ppath = pitem["path"]
+                        pblob = pitem["blob"]
+                        if not _valid_rel_posix(ppath):
+                            failures.append(f"{plabel}: path must be a relative POSIX path")
+                        elif ppath in seen_mpaths:
+                            failures.append(f"{plabel}: duplicate path {ppath!r}")
+                        else:
+                            seen_mpaths.add(ppath)
+                        if not isinstance(pblob, str) or not HEX40.fullmatch(pblob):
+                            failures.append(f"{plabel}: blob must be 40-char lowercase hex")
+
+        if isinstance(name, str) and name in PINNED_UPSTREAM_SOURCES:
+            pinned = PINNED_UPSTREAM_SOURCES[name]
+            for field in (
+                "repository",
+                "commit",
+                "commit_date",
+                "first_public_commit",
+                "license",
+                "license_file",
+                "license_blob",
+                "license_sha256",
+                "notice_file",
+                "code_copied",
+                "used_in",
+                "anchor",
+            ):
+                if entry.get(field) != pinned[field]:
+                    failures.append(
+                        f"{label}: {field} drifted from pinned provenance value"
+                    )
+            pinned_mechs = pinned["mechanisms"]
+            assert isinstance(pinned_mechs, dict)
+            if isinstance(mechanisms, list):
+                observed_mechs: dict[str, list[tuple[object, object]]] = {}
+                for mech in mechanisms:
+                    if isinstance(mech, dict) and isinstance(mech.get("name"), str):
+                        mpaths = mech.get("paths")
+                        if isinstance(mpaths, list):
+                            observed_mechs[mech["name"]] = [
+                                (p.get("path"), p.get("blob"))
+                                for p in mpaths
+                                if isinstance(p, dict)
+                            ]
+                if set(observed_mechs.keys()) != set(pinned_mechs.keys()):
+                    failures.append(
+                        f"{label}: mechanism set {sorted(observed_mechs.keys())} "
+                        f"must equal pinned {sorted(pinned_mechs.keys())}"
+                    )
+                for mname, expected_paths in pinned_mechs.items():
+                    if mname in observed_mechs and observed_mechs[mname] != expected_paths:
+                        failures.append(
+                            f"{label}: mechanism {mname!r} paths/blobs drifted from pinned provenance"
+                        )
+        elif isinstance(name, str) and name.strip():
+            failures.append(
+                f"{label}: unpinned upstream source {name!r}; review and pin in PINNED_UPSTREAM_SOURCES"
+            )
+
+    for required_name in sorted(PINNED_UPSTREAM_SOURCES):
+        if required_name not in seen_names:
+            failures.append(
+                f"{UPSTREAM_SOURCES}: missing required pinned provenance entry {required_name!r}"
+            )
+    return failures
+
+
 def check(root: Path) -> list[str]:
     rules = tomllib.loads((root / RULES).read_text(encoding="utf-8"))
     failures = []
@@ -538,6 +828,7 @@ def check(root: Path) -> list[str]:
                 failures.append(f"{path}: {case['name']}: {got!r}")
     failures.extend(check_admit_policy_scope(root))
     failures.extend(check_extraction_permit_scope(root))
+    failures.extend(check_upstream_sources(root))
     return failures
 
 

@@ -26,7 +26,8 @@ use evo_http::{
     HealthControl, HealthResponseV1, HealthResponseV2, HttpState, IDENTITIES_SCHEMA_V1,
     PRESENCE_VERIFIED_PLATFORMS, ReachabilityChannel, ReachabilityCredential, ReachabilityPlatform,
     ReachabilityReasonClass, ReachabilityResultItem, ReachabilityState, ServeAuthEnv,
-    current_effective_uid, evaluate_freshness, load_reachability_file_with_hooks,
+    current_effective_uid, evaluate_freshness, evaluate_self_approval_prevented,
+    evaluate_self_approval_prevented_with_verified_platforms, load_reachability_file_with_hooks,
     load_serve_auth_registry_with_euid, parse_reachability_bytes, parse_rfc3339_utc_seconds,
     presence_item2_satisfied, router_with_health, typed_route_tool_source,
 };
@@ -1308,5 +1309,420 @@ async fn same_process_reachability_expiry_flips_v2_health_and_certification_regi
     )
     .await;
     assert_eq!(st, StatusCode::OK, "{body}");
+    store.close().await;
+}
+
+/// Verifies `AuthRegistry::is_admin_digest_only`, `ReachabilityState` live
+/// 4-condition presence posture wiring, and that empty
+/// `PRESENCE_VERIFIED_PLATFORMS` forces `self_approval_prevented = false` and
+/// `approval_presence = unenforced` across `/v2/health` and
+/// `host_surface.register` even when all three runtime conditions hold
+/// (plan2:D-49, plan2:MT-13).
+#[tokio::test]
+async fn mt13a_presence_verified_platforms_empty_forces_false_while_wiring_all_four_conditions() {
+    assert!(
+        PRESENCE_VERIFIED_PLATFORMS.is_empty(),
+        "PRESENCE_VERIFIED_PLATFORMS must start empty (plan2:D-49, plan2:MT-13)"
+    );
+    assert!(!evaluate_self_approval_prevented(
+        true,
+        true,
+        true,
+        Some("macos-aarch64"),
+    ));
+    assert!(!evaluate_self_approval_prevented(
+        true,
+        true,
+        true,
+        Some("linux-x86_64"),
+    ));
+    assert!(evaluate_self_approval_prevented_with_verified_platforms(
+        true,
+        true,
+        true,
+        Some("macos-aarch64"),
+        &["macos-aarch64", "linux-x86_64"],
+    ));
+    assert!(!evaluate_self_approval_prevented_with_verified_platforms(
+        false,
+        true,
+        true,
+        Some("macos-aarch64"),
+        &["macos-aarch64", "linux-x86_64"],
+    ));
+    assert!(!evaluate_self_approval_prevented_with_verified_platforms(
+        true,
+        false,
+        true,
+        Some("macos-aarch64"),
+        &["macos-aarch64", "linux-x86_64"],
+    ));
+    assert!(!evaluate_self_approval_prevented_with_verified_platforms(
+        true,
+        true,
+        false,
+        Some("macos-aarch64"),
+        &["macos-aarch64", "linux-x86_64"],
+    ));
+    assert!(!evaluate_self_approval_prevented_with_verified_platforms(
+        true,
+        true,
+        true,
+        Some("macos-aarch64"),
+        &[],
+    ));
+
+    let dir = private_tempdir();
+    let euid = current_effective_uid().unwrap();
+    let store = Store::open(&dir.path().join("mt13a-posture.sqlite3"))
+        .await
+        .unwrap();
+
+    let admin_secret = format!("mt13-admin-{}", "0123456789abcdef");
+    let agent_secret = format!("mt13-agent-{}", "fedcba9876543210");
+    let admin_digest = hash(admin_secret.as_bytes());
+
+    let tok_agent = dir.path().join("mt13-agent.secret");
+    write_mode(&tok_agent, agent_secret.as_bytes(), 0o600);
+    let ids_path = dir.path().join("mt13-identities.json");
+    write_mode(
+        &ids_path,
+        serde_json::to_string_pretty(&json!({
+            "schema": IDENTITIES_SCHEMA_V1,
+            "namespace": NS,
+            "identities": [{
+                "actor": "agent-mt13",
+                "role": "agent",
+                "token_file": tok_agent.to_string_lossy(),
+                "host_class": "claude-code",
+                "ingress": "http"
+            }]
+        }))
+        .unwrap()
+        .as_bytes(),
+        0o600,
+    );
+
+    // 1. Admin loaded exclusively via RSIA_ADMIN_TOKEN_SHA256 -> digest-only true.
+    let digest_env = ServeAuthEnv {
+        identities_file: Some(ids_path.as_os_str().to_os_string()),
+        http_token: None,
+        host_token: None,
+        admin_token: None,
+        admin_token_sha256: Some(admin_digest.clone().into()),
+        evaluator_token: None,
+    };
+    let auth_digest =
+        load_serve_auth_registry_with_euid(&digest_env, NS, "agent-mt13", "evaluator", euid)
+            .unwrap();
+    assert!(
+        auth_digest.is_admin_digest_only(),
+        "RSIA_ADMIN_TOKEN_SHA256 must set admin_digest_only=true"
+    );
+
+    // 2. Admin loaded via plaintext RSIA_ADMIN_TOKEN -> digest-only false.
+    let plaintext_env = ServeAuthEnv {
+        identities_file: Some(ids_path.as_os_str().to_os_string()),
+        http_token: None,
+        host_token: None,
+        admin_token: Some(admin_secret.clone().into()),
+        admin_token_sha256: None,
+        evaluator_token: None,
+    };
+    let auth_plaintext =
+        load_serve_auth_registry_with_euid(&plaintext_env, NS, "agent-mt13", "evaluator", euid)
+            .unwrap();
+    assert!(
+        !auth_plaintext.is_admin_digest_only(),
+        "plaintext RSIA_ADMIN_TOKEN must set admin_digest_only=false"
+    );
+
+    // 3. No Admin credential registered -> digest-only false.
+    let no_admin_env = ServeAuthEnv {
+        identities_file: Some(ids_path.as_os_str().to_os_string()),
+        http_token: None,
+        host_token: None,
+        admin_token: None,
+        admin_token_sha256: None,
+        evaluator_token: None,
+    };
+    let auth_no_admin =
+        load_serve_auth_registry_with_euid(&no_admin_env, NS, "agent-mt13", "evaluator", euid)
+            .unwrap();
+    assert!(
+        !auth_no_admin.is_admin_digest_only(),
+        "missing Admin credential must set admin_digest_only=false"
+    );
+    assert!(!AuthRegistry::default().is_admin_digest_only());
+
+    // Build fresh reachability file where all 6 channels for claude-code are unreachable.
+    let measured_at: i64 = 1_767_100_000;
+    let reach_path = dir.path().join("mt13-reach.json");
+    let mut results = Vec::new();
+    for cred in ["admin", "formal"] {
+        for chan in ["env", "file", "os_entry"] {
+            results.push(json!({
+                "host_class": "claude-code",
+                "credential": cred,
+                "channel": chan,
+                "reachable": false
+            }));
+        }
+    }
+    write_mode(
+        &reach_path,
+        serde_json::to_string(&json!({
+            "schema": CREDENTIAL_REACHABILITY_SCHEMA_V1,
+            "namespace": NS,
+            "platform": "macos-aarch64",
+            "measured_at_utc": format_utc_seconds(measured_at),
+            "results": results
+        }))
+        .unwrap()
+        .as_bytes(),
+        0o600,
+    );
+
+    let clock_val = Arc::new(AtomicI64::new(measured_at + 30));
+    let clock_fn = {
+        let c = Arc::clone(&clock_val);
+        Arc::new(move || c.load(Ordering::SeqCst))
+    };
+    let sink_fn: Arc<dyn Fn(ReachabilityReasonClass) + Send + Sync> = Arc::new(|_| {});
+    let base_reach = ReachabilityState::load_from_path_with_clock_and_sink(
+        Some(reach_path.as_os_str()),
+        Some(NS),
+        euid,
+        clock_fn,
+        sink_fn,
+    );
+    assert!(!base_reach.admin_digest_only());
+    assert!(!base_reach.startup_selfcheck_passed());
+
+    let reach_all_three = base_reach
+        .clone()
+        .with_presence_posture(auth_digest.is_admin_digest_only(), true);
+    assert!(reach_all_three.admin_digest_only());
+    assert!(reach_all_three.startup_selfcheck_passed());
+
+    let identity_host_classes = auth_digest.identity_host_classes();
+    let simulated_verified = ["macos-aarch64", "linux-x86_64"];
+
+    // With simulated verified platforms, every single one of the 4 conditions is decisive.
+    assert_eq!(
+        reach_all_three.evaluate_approval_presence_for_verified_platforms(
+            &identity_host_classes,
+            &simulated_verified
+        ),
+        ApprovalPresence::Enforced
+    );
+    assert_eq!(
+        base_reach
+            .clone()
+            .with_presence_posture(auth_plaintext.is_admin_digest_only(), true)
+            .evaluate_approval_presence_for_verified_platforms(
+                &identity_host_classes,
+                &simulated_verified
+            ),
+        ApprovalPresence::Unenforced,
+        "plaintext admin must flip approval_presence to Unenforced"
+    );
+    assert_eq!(
+        base_reach
+            .clone()
+            .with_presence_posture(auth_digest.is_admin_digest_only(), false)
+            .evaluate_approval_presence_for_verified_platforms(
+                &identity_host_classes,
+                &simulated_verified
+            ),
+        ApprovalPresence::Unenforced,
+        "failed startup self-test must flip approval_presence to Unenforced"
+    );
+    assert_eq!(
+        reach_all_three
+            .evaluate_approval_presence_for_verified_platforms(&identity_host_classes, &[],),
+        ApprovalPresence::Unenforced,
+        "empty verified platform list must flip approval_presence to Unenforced"
+    );
+
+    // Expiring condition 2 (reachability > 30 days) flips Enforced -> Unenforced live.
+    clock_val.store(measured_at + 30 * 86_400 + 1, Ordering::SeqCst);
+    assert_eq!(
+        reach_all_three.evaluate_approval_presence_for_verified_platforms(
+            &identity_host_classes,
+            &simulated_verified
+        ),
+        ApprovalPresence::Unenforced,
+        "stale reachability must flip approval_presence to Unenforced"
+    );
+    clock_val.store(measured_at + 30, Ordering::SeqCst);
+
+    // Production path (using PRESENCE_VERIFIED_PLATFORMS = &[]) always evaluates Unenforced.
+    assert_eq!(
+        reach_all_three.evaluate_approval_presence(&identity_host_classes),
+        ApprovalPresence::Unenforced
+    );
+
+    let provider_reach = reach_all_three.clone();
+    let provider_classes = identity_host_classes.clone();
+    let management =
+        ManagementDispatcher::new(store.clone(), auth_digest.management_contexts().unwrap())
+            .unwrap()
+            .with_approval_presence_provider(move || {
+                provider_reach.evaluate_approval_presence(&provider_classes)
+            });
+    let host = Context::new(NS, GATEWAY_HOST_ACTOR, Role::Host).unwrap();
+    let legacy = HostPrepareConfig {
+        profile_id: "default".into(),
+        system_snapshot: SystemSnapshot {
+            schema_version: "rsia.system_snapshot.v2".into(),
+            profile_id: "default".into(),
+            host_id: "reference-host".into(),
+            host_version: "1.0.0".into(),
+            model_id: "disabled".into(),
+            mandatory_context_digest: hash(b"mandatory"),
+            tools: vec![],
+        },
+        host_surface_id: "reference-surface".into(),
+        host_capabilities: HostCapabilities {
+            available: BTreeSet::new(),
+            granted: BTreeSet::new(),
+        },
+        evolution_enabled: false,
+        capability_level: CapabilityLevel::ToolOnly,
+    };
+    let state = HttpState {
+        service: HostService::new(store.clone(), host).unwrap(),
+        prepare_config: CompleteHostPrepareConfig::from_producer(
+            &legacy,
+            typed_route_tool_source().unwrap(),
+        )
+        .unwrap(),
+        auth: auth_digest,
+        management,
+    };
+    let app = router_with_health(state, HealthControl::with_reachability(reach_all_three));
+
+    // GET /v2/health reports measured reachability AND self_approval_prevented == false.
+    let health_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/v2/health")
+                .header("authorization", format!("Bearer {admin_secret}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(health_resp.status(), StatusCode::OK);
+    let health_bytes = axum::body::to_bytes(health_resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let health_json: Value = serde_json::from_slice(&health_bytes).unwrap();
+    assert_eq!(health_json["self_approval_prevented"], json!(false));
+    assert_eq!(
+        health_json["credential_reachability"]["status"],
+        json!("measured")
+    );
+
+    // host_surface.register rejects Enforced and accepts Unenforced on empty platform list.
+    let source = ReviewedHostSourceEnvelopeV1 {
+        schema_version: "rsia.host_source_envelope.v1".into(),
+        source_kind: "reviewed_fixture".into(),
+        source_schema: "rsia.host_reviewed_declarations.v1".into(),
+        extractor_version: "rsia.host_reviewed_declarations.extractor.v1".into(),
+        original_utf8: json!({
+            "schema_version": "rsia.host_reviewed_declarations.v1",
+            "host": "claude-code",
+            "host_version": "2.3.0",
+            "declarations": [{
+                "name": "model_selection",
+                "value_type": "string",
+                "enum_values": [],
+                "default": {"kind": "none"}
+            }]
+        })
+        .to_string(),
+    };
+    let reg = HostSurfaceRegistrationV2 {
+        adapter_version: "0.2.0".into(),
+        classifications: vec![HostSurfaceClassificationV2 {
+            name: "model_selection".into(),
+            coverage: SurfaceCoverage::RuntimeOwned,
+            mapped_field: None,
+            consumer: None,
+            reason: "host controlled".into(),
+            renamed_from: None,
+            test_ref: None,
+            capability: None,
+        }],
+        retired: vec![],
+    };
+    let (manifest, extracted_typed) = host_surface_v2_from_source(&source, &reg).unwrap();
+    let cap_surface = capability_surface_from_manifest(&manifest, &extracted_typed).unwrap();
+    let now_store = store.now().unwrap();
+    let make_cert = |presence: ApprovalPresence| HostCertificationV1 {
+        schema: HOST_CERTIFICATION_SCHEMA.into(),
+        id: "hostcert-claude-code-2.3-1".into(),
+        host_id: "claude-code".into(),
+        host_class: "claude-code".into(),
+        semver_exact: "2.3.0".into(),
+        binary_sha256: "a".repeat(64),
+        mcp_protocol_version: "2025-06-18".into(),
+        capability_surface_digest: capability_surface_digest(&manifest, &cap_surface).unwrap(),
+        terms_snapshot: vec![TermsSnapshot {
+            url: "https://example.test/terms".into(),
+            retrieved_at_utc: format_utc_seconds(now_store - 60),
+            sha256: "b".repeat(64),
+            source_grade: "first_hand".into(),
+        }],
+        credential_reachability: "d".repeat(64),
+        certified_at_utc: format_utc_seconds(now_store - 60),
+        expires_at_utc: format_utc_seconds(now_store - 60 + 90 * 86_400),
+        manifest_digest: fingerprint(&manifest).unwrap(),
+        smoke_receipts_sha256: "e".repeat(64),
+        approval_presence: presence,
+        renewal_of: None,
+    };
+
+    for (req_key, presence, expected_status) in [
+        (
+            "mt13a-reg-enforced",
+            ApprovalPresence::Enforced,
+            StatusCode::CONFLICT,
+        ),
+        (
+            "mt13a-reg-unenforced",
+            ApprovalPresence::Unenforced,
+            StatusCode::OK,
+        ),
+    ] {
+        let body = serde_json::to_string(&json!({
+            "schema": "rsia.host_surface_register.v1",
+            "request_key": req_key,
+            "surface_id": "claude-mt13a-1",
+            "source": &source,
+            "registration": &reg,
+            "certification": make_cert(presence),
+        }))
+        .unwrap();
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/manage/host_surface.register")
+                    .header("authorization", format!("Bearer {admin_secret}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), expected_status);
+    }
+
     store.close().await;
 }

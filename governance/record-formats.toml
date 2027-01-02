@@ -511,7 +511,7 @@ class = "stored"
 capacity = "skills"
 counted_as = "rsia.release_candidate.v3"
 cleanup = "redact"
-occurrence_time = ""
+occurrence_time = "none"
 
 [[format]]
 schema = "rsia.authenticated_bundle.v4"
@@ -643,11 +643,11 @@ occurrence_time = "none"
 
 [[format]]
 schema = "rsia.instance_kind.v1"
-kind = ""
+kind = "artifact"
 class = "stored"
-capacity = ""
+capacity = "instance_kind_records"
 cleanup = "keep_metadata"
-occurrence_time = ""
+occurrence_time = "created_at_ms:ms"
 
 [[format]]
 schema = "rsia.meta_holdout.v1"

@@ -2389,3 +2389,325 @@ async fn multi_page_session_idle_and_explicit_record_archiving_complete_across_p
         })
     );
 }
+
+/// Append-side non-0600 file, non-0700 `exports/` dir, and fault-injected partial
+/// write failures must all leave the export file intact/truncated at `orig_len`
+/// and delete zero recall receipts or items from SQLite (plan2:AM-16, plan2:D-84).
+#[cfg(unix)]
+#[tokio::test]
+async fn append_side_bad_modes_and_partial_write_fault_rollback_with_zero_deletions() {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+
+    let stable_job_id = |ctx: &Context, rk: &str| {
+        let digest = evo_core::hash(
+            format!(
+                "{}\0{}\0memory.cleanup.run\0{rk}",
+                ctx.namespace(),
+                ctx.actor()
+            )
+            .as_bytes(),
+        );
+        format!("management-job-{}", &digest[..24])
+    };
+
+    // 1. Non-0700 exports/ (0750 & 01700 when supported) -> Failed, zero receipts/items deleted.
+    for (idx, bad_mode) in [0o750u32, 0o1700].into_iter().enumerate() {
+        let f = fixture().await;
+        seed_record(
+            &f.path,
+            &f.bank_id,
+            "rec-dir",
+            "proj:p",
+            "extracted",
+            "active",
+            1,
+            None,
+            f.now_ms - 90 * DAY_MS,
+        )
+        .await;
+        sync_counters(&f.path, &f.bank_id, 2).await;
+        seed_receipt(
+            &f.path,
+            &f.bank_id,
+            &f.bank_epoch_id,
+            "rcpt-bad-dir",
+            None,
+            f.now_ms - 45 * DAY_MS,
+            &[("delivered", 1, "rec-dir")],
+        )
+        .await;
+        let exports_dir = f.dir.path().join("exports");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&exports_dir)
+            .unwrap();
+        std::fs::set_permissions(&exports_dir, std::fs::Permissions::from_mode(bad_mode)).unwrap();
+        if (std::fs::symlink_metadata(&exports_dir).unwrap().mode() & 0o7777) != bad_mode {
+            continue;
+        }
+        let accepted = match f
+            .dispatcher
+            .execute(
+                &f.admin,
+                "memory.cleanup.run",
+                json!({
+                    "request_key": format!("cleanup-dir-bad-{idx}"),
+                    "bank_id": f.bank_id,
+                    "receipt_retention_days": 30,
+                }),
+            )
+            .await
+            .unwrap()
+        {
+            ManagementOutcome::Job(view) => view,
+            ManagementOutcome::Command(_) => panic!("expected AsyncJob"),
+        };
+        let done = wait_terminal(&f.dispatcher, &f.admin, &accepted.id).await;
+        assert_eq!(done.state, ManagementJobState::Failed, "{done:?}");
+        let mut conn = raw(&f.path).await;
+        let r_cnt: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memory_recall_receipts")
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+        let i_cnt: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memory_recall_receipt_items")
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!((r_cnt, i_cnt), (1, 1));
+    }
+
+    // 2. Non-0600 pre-existing export file (0640 & 0400) -> Failed, existing bytes untouched, zero deleted.
+    for (idx, bad_mode) in [0o640u32, 0o400].into_iter().enumerate() {
+        let f = fixture().await;
+        seed_receipt(
+            &f.path,
+            &f.bank_id,
+            &f.bank_epoch_id,
+            "rcpt-bad-file",
+            None,
+            f.now_ms - 45 * DAY_MS,
+            &[],
+        )
+        .await;
+        let rk = format!("cleanup-file-bad-{idx}");
+        let job_id = stable_job_id(&f.admin, &rk);
+        let exports_dir = f.dir.path().join("exports");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&exports_dir)
+            .unwrap();
+        let target = exports_dir.join(format!("cleanup-{job_id}.jsonl"));
+        let orig = b"{\"preserved\":true}\n";
+        std::fs::write(&target, orig).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(bad_mode)).unwrap();
+
+        let accepted = match f
+            .dispatcher
+            .execute(
+                &f.admin,
+                "memory.cleanup.run",
+                json!({
+                    "request_key": rk,
+                    "bank_id": f.bank_id,
+                    "receipt_retention_days": 30,
+                }),
+            )
+            .await
+            .unwrap()
+        {
+            ManagementOutcome::Job(view) => view,
+            ManagementOutcome::Command(_) => panic!("expected AsyncJob"),
+        };
+        let done = wait_terminal(&f.dispatcher, &f.admin, &accepted.id).await;
+        assert_eq!(done.state, ManagementJobState::Failed, "{done:?}");
+        assert_eq!(std::fs::read(&target).unwrap(), orig);
+        let mut conn = raw(&f.path).await;
+        let r_cnt: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memory_recall_receipts")
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(r_cnt, 1);
+    }
+
+    // 3. Fault-injected partial write failure during `memory.cleanup.run`:
+    //    export file truncates back to exact `orig_len` and SQLite rolls back all deletions.
+    {
+        let f = fixture().await;
+        seed_record(
+            &f.path,
+            &f.bank_id,
+            "rec-fault",
+            "proj:p",
+            "extracted",
+            "active",
+            1,
+            None,
+            f.now_ms - 90 * DAY_MS,
+        )
+        .await;
+        sync_counters(&f.path, &f.bank_id, 2).await;
+        for id in ["rcpt-fault-1", "rcpt-fault-2", "rcpt-fault-3"] {
+            seed_receipt(
+                &f.path,
+                &f.bank_id,
+                &f.bank_epoch_id,
+                id,
+                None,
+                f.now_ms - 45 * DAY_MS,
+                &[("delivered", 1, "rec-fault")],
+            )
+            .await;
+        }
+        let rk = "cleanup-partial-write-fault";
+        let job_id = stable_job_id(&f.admin, rk);
+        let exports_dir = f.dir.path().join("exports");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&exports_dir)
+            .unwrap();
+        let target = exports_dir.join(format!("cleanup-{job_id}.jsonl"));
+        let orig = b"{\"prior_page\":1}\n";
+        std::fs::write(&target, orig).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        f.store.fail_next_cleanup_export_after_bytes(23);
+        let accepted = match f
+            .dispatcher
+            .execute(
+                &f.admin,
+                "memory.cleanup.run",
+                json!({
+                    "request_key": rk,
+                    "bank_id": f.bank_id,
+                    "receipt_retention_days": 30,
+                }),
+            )
+            .await
+            .unwrap()
+        {
+            ManagementOutcome::Job(view) => view,
+            ManagementOutcome::Command(_) => panic!("expected AsyncJob"),
+        };
+        let done = wait_terminal(&f.dispatcher, &f.admin, &accepted.id).await;
+        assert_eq!(done.state, ManagementJobState::Failed, "{done:?}");
+        assert_eq!(
+            std::fs::read(&target).unwrap(),
+            orig,
+            "export file must truncate cleanly back to orig_len on injected write failure"
+        );
+        let mut conn = raw(&f.path).await;
+        let r_cnt: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memory_recall_receipts")
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+        let i_cnt: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memory_recall_receipt_items")
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(
+            (r_cnt, i_cnt),
+            (3, 3),
+            "all 3 receipts and items must remain in SQLite when export fails partway"
+        );
+    }
+}
+
+/// Measures concurrent writer wait latency while `memory.cleanup.run` exports
+/// full 500-receipt pages (including JSONL append, `fsync`, and SQLite commit),
+/// verifying concurrent writers succeed without busy errors (plan2:AM-16, plan2:D-84).
+#[tokio::test]
+async fn concurrent_writer_wait_during_full_page_receipt_export() {
+    let f = fixture().await;
+    let d = digest();
+    // 5,000 item-less expired receipts = 10 full pages of MAX_CLEANUP_PAGE (500 receipts/page).
+    let sql = format!(
+        "BEGIN;
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<5000)
+         INSERT INTO memory_recall_receipts(
+             receipt_id,bank_id,bank_epoch_id,snapshot_id,actor,actor_host_class,
+             source_ingress,request_key,request_payload_sha256,run_id,
+             read_watermark_seq,ns_revoke_seq,ns_revoke_digest,
+             memory_context_sha256,policy_digest,offered_count,delivered_count,
+             attached_status,recorded_at_ms
+         )
+         SELECT printf('rcpt-lat-%05d', i), '{bank}', '{epoch}', NULL,
+                'agent', 'host-class', 'http', printf('rk-lat-%05d', i), '{d}', 'run-1',
+                1, 0, '{d}', NULL, '{d}', 0, 0, 'not_claimed', {base} + i
+         FROM n;
+         COMMIT;",
+        bank = f.bank_id,
+        epoch = f.bank_epoch_id,
+        base = f.now_ms - 60 * DAY_MS,
+    );
+    execute_sql(&f.path, &sql).await;
+
+    // 1. Measure single-page full lock-hold time (500 receipts deleted + JSONL fsync + commit)
+    //    across 10 full pages with a concurrent in-process writer contending on Store::session().
+    let accepted = match f
+        .dispatcher
+        .execute(
+            &f.admin,
+            "memory.cleanup.run",
+            json!({
+                "request_key": "cleanup-latency-probe",
+                "bank_id": f.bank_id,
+                "receipt_retention_days": 30,
+            }),
+        )
+        .await
+        .unwrap()
+    {
+        ManagementOutcome::Job(view) => view,
+        ManagementOutcome::Command(_) => panic!("expected AsyncJob"),
+    };
+
+    let writer_store = f.store.clone();
+    let writer_ctx = f.admin.clone();
+    let done_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag_clone = done_flag.clone();
+    let writer_task = tokio::spawn(async move {
+        let mut waits_ms = Vec::new();
+        let mut seq = 0u64;
+        while !flag_clone.load(std::sync::atomic::Ordering::Acquire) {
+            let started = std::time::Instant::now();
+            let mut session = writer_store.session().await.unwrap();
+            session
+                .put(
+                    &writer_ctx,
+                    "artifact",
+                    &format!("concurrent-writer-{seq}"),
+                    writer_ctx.actor(),
+                    &json!({"id": format!("concurrent-writer-{seq}"), "seq": seq}),
+                )
+                .await
+                .unwrap();
+            session.commit().await.unwrap();
+            waits_ms.push(started.elapsed().as_secs_f64() * 1000.0);
+            seq += 1;
+            tokio::task::yield_now().await;
+        }
+        waits_ms
+    });
+
+    let cleanup_start = std::time::Instant::now();
+    let done = wait_terminal(&f.dispatcher, &f.admin, &accepted.id).await;
+    let total_cleanup_ms = cleanup_start.elapsed().as_secs_f64() * 1000.0;
+    done_flag.store(true, std::sync::atomic::Ordering::Release);
+    let mut waits_ms = writer_task.await.unwrap();
+
+    assert_eq!(done.state, ManagementJobState::Succeeded, "{done:?}");
+    let res = serde_json::to_value(done.result.as_ref().unwrap()).unwrap();
+    assert_eq!(res["receipts_deleted"], 5000);
+    assert!(
+        !waits_ms.is_empty(),
+        "expected concurrent writer iterations"
+    );
+    waits_ms.sort_by(|a, b| a.total_cmp(b));
+    let n = waits_ms.len();
+    let median = waits_ms[n / 2];
+    let p95 = waits_ms[((n - 1) * 95) / 100];
+    let max = waits_ms[n - 1];
+    println!(
+        "CLEANUP_EXPORT_WRITER_WAIT_STATS pages=10 total_cleanup_ms={total_cleanup_ms:.2} writer_ops={n} median_ms={median:.2} p95_ms={p95:.2} max_ms={max:.2}"
+    );
+}

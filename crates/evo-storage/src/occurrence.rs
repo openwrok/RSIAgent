@@ -188,6 +188,13 @@ pub const OCCURRENCE_TIME_COLUMNS: &[OccurrenceTimeColumn] = &[
     ),
     body_with(
         "artifact",
+        "rsia.instance_kind.v1",
+        "$.created_at_ms",
+        OccurrenceFormat::UnixMillis,
+        false,
+    ),
+    body_with(
+        "artifact",
         "rsia.environment_signature.v1",
         "$.created_at_ms",
         OccurrenceFormat::UnixMillis,
@@ -266,9 +273,10 @@ mod tests {
 
     #[test]
     fn registered_time_column_count_follows_the_migration_set() {
-        // 37 table/phase-1/finished_at columns plus 3 Phase-2 object-body entries
-        // (`rsia.service_run_archive.v1`, `plan2:AM-50`; `rsia.finding_ack.v1`, `plan2:RV-48`,
-        // `plan2:H3-04`; and `rsia.environment_signature.v1`, `plan2:AM-52`).
-        assert_eq!(OCCURRENCE_TIME_COLUMNS.len(), 40);
+        // 37 table/phase-1/finished_at columns plus 4 Phase-2 object-body entries
+        // (`rsia.service_run_archive.v1`, `plan2:AM-50`; `rsia.finding_ack.v1`, `plan2:H3-04`;
+        // `rsia.instance_kind.v1`, `plan2:D-36`; `rsia.environment_signature.v1`, `plan2:AM-52`;
+        // all `plan2:RV-48`).
+        assert_eq!(OCCURRENCE_TIME_COLUMNS.len(), 41);
     }
 }

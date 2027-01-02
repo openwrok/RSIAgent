@@ -1957,14 +1957,27 @@ fn the_formats_the_restore_knows_but_does_not_compare_are_in_no_protected_list()
         [
             PRIVATE_INPUT_SCHEMA_V2,
             evo_storage::views::FINDING_ACK_SCHEMA,
+            "rsia.release_candidate.v3",
             evo_engine::delivery_surface::DELIVERY_SURFACE_SCHEMA,
             evo_engine::delivery_surface::DELIVERY_SURFACE_SELECTION_SCHEMA,
+        ]
+    );
+    let uncompared_stored = python_tuple(&script, "UNCOMPARED_STORED_SCHEMAS = (");
+    assert_eq!(
+        uncompared_stored,
+        [
+            "rsia.registered_formal_host.v3",
+            "rsia.formal_principal_set_observation.v2",
+            "rsia.formal_registration_version.v1",
+            evo_engine::host_certification::HOST_CERTIFICATION_SCHEMA,
+            "rsia.instance_kind.v1",
+            evo_engine::formal_authority::ENVIRONMENT_SIGNATURE_SCHEMA,
         ]
     );
     let protected = &script[script.find("def protected_facts").unwrap()..];
     let protected = &protected[..protected.find("def verify_delta").unwrap()];
     let in_script = python_tuple(protected, "schema in (");
-    for schema in &not_protected {
+    for schema in not_protected.iter().chain(uncompared_stored.iter()) {
         assert!(!in_script.contains(schema), "{schema}");
         assert!(
             !PROTECTED_SCHEMA_VERSIONS.contains(&schema.as_str()),

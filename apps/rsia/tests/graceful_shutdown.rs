@@ -2352,7 +2352,7 @@ fn graceful_shutdown_drains_or_recovers_inflight_paid_model_call_without_duplica
         db_path: &Path,
         service_id: &str,
         server: &ControlledLoopbackReflection,
-    ) -> (Value, String) {
+    ) -> (Value, Value, String) {
         let ServiceRegisterRequest::Register(desc) = parse_service_register_request(&json!({
             "request_key": format!("reg-{service_id}"),
             "service_id": service_id,
@@ -2667,50 +2667,51 @@ fn graceful_shutdown_drains_or_recovers_inflight_paid_model_call_without_duplica
                 .await
                 .unwrap();
 
-            let run_id = "run-failure";
-            let trace = OptimizationTrace {
-                run_id: run_id.into(),
-                parent_family: "family-a".into(),
-                source_digest: hash(run_id.as_bytes()),
-                purpose: Purpose::Development,
-                outcome: TraceOutcome::TaskFailure,
-                diagnosis: Some(SkillFailureDiagnosis {
-                    kind: SkillFailureKind::SkillDefect,
-                    skill_id: "skill-a".into(),
-                    bundle_digest: profile.parent_digest.clone(),
-                    request_digest: hash(b"task-request"),
-                    rule_id: Some("rule-a".into()),
-                    support: vec![EvidenceRef {
-                        id: run_id.into(),
-                        digest: hash(run_id.as_bytes()),
-                    }],
-                    counterexamples: vec![],
-                    reason: "fixture defect".into(),
-                }),
-                excerpt: run_id.into(),
-                seed: 1,
-            };
-            store_trace_authority(
-                &store,
-                &host_ctx,
-                &StoredTraceAuthority {
-                    schema_version: "rsia.optimization.source.v1".into(),
-                    record: StoredRunRecord {
-                        id: run_id.into(),
-                        body: run_id.as_bytes().to_vec(),
-                        parent_family: "family-a".into(),
-                        task_origin: TaskOrigin::TrustedRun,
-                        execution_attestation: ExecutionAttestation::TrustedHost,
-                        purpose: Purpose::Development,
+            for run_id in ["run-failure", "run-failure-2"] {
+                let trace = OptimizationTrace {
+                    run_id: run_id.into(),
+                    parent_family: "family-a".into(),
+                    source_digest: hash(run_id.as_bytes()),
+                    purpose: Purpose::Development,
+                    outcome: TraceOutcome::TaskFailure,
+                    diagnosis: Some(SkillFailureDiagnosis {
+                        kind: SkillFailureKind::SkillDefect,
+                        skill_id: "skill-a".into(),
+                        bundle_digest: profile.parent_digest.clone(),
+                        request_digest: hash(b"task-request"),
+                        rule_id: Some("rule-a".into()),
+                        support: vec![EvidenceRef {
+                            id: run_id.into(),
+                            digest: hash(run_id.as_bytes()),
+                        }],
+                        counterexamples: vec![],
+                        reason: "fixture defect".into(),
+                    }),
+                    excerpt: run_id.into(),
+                    seed: 1,
+                };
+                store_trace_authority(
+                    &store,
+                    &host_ctx,
+                    &StoredTraceAuthority {
+                        schema_version: "rsia.optimization.source.v1".into(),
+                        record: StoredRunRecord {
+                            id: run_id.into(),
+                            body: run_id.as_bytes().to_vec(),
+                            parent_family: "family-a".into(),
+                            task_origin: TaskOrigin::TrustedRun,
+                            execution_attestation: ExecutionAttestation::TrustedHost,
+                            purpose: Purpose::Development,
+                        },
+                        trace,
+                        excerpt_start: 0,
+                        excerpt_end: run_id.len(),
                     },
-                    trace,
-                    excerpt_start: 0,
-                    excerpt_end: run_id.len(),
-                },
-            )
-            .await
-            .unwrap();
-            // Single failure trace guarantees exactly 1 loopback reflection call per step.
+                )
+                .await
+                .unwrap();
+            }
+            // Single failure trace per selection guarantees exactly 1 loopback reflection call per step.
             let selection = SourceSelection {
                 roots: vec![],
                 run_ids: vec!["run-failure".into()],
@@ -2718,6 +2719,15 @@ fn graceful_shutdown_drains_or_recovers_inflight_paid_model_call_without_duplica
                 allow_model_excerpts: true,
             };
             store_source_selection(&store, &host_ctx, &selection)
+                .await
+                .unwrap();
+            let selection_2 = SourceSelection {
+                roots: vec![],
+                run_ids: vec!["run-failure-2".into()],
+                purpose: Purpose::Development,
+                allow_model_excerpts: true,
+            };
+            store_source_selection(&store, &host_ctx, &selection_2)
                 .await
                 .unwrap();
 
@@ -2748,6 +2758,7 @@ fn graceful_shutdown_drains_or_recovers_inflight_paid_model_call_without_duplica
                 fingerprint(&ImproverPatch::default()).unwrap()
             );
             let source_selection_ref = format!("optgrant-{}", fingerprint(&selection).unwrap());
+            let source_selection_ref_2 = format!("optgrant-{}", fingerprint(&selection_2).unwrap());
             s.put(&admin, "artifact", &template_ref, admin.actor(), &template)
                 .await
                 .unwrap();
@@ -2863,7 +2874,16 @@ fn graceful_shutdown_drains_or_recovers_inflight_paid_model_call_without_duplica
                 "improver_patch_ref": patch_ref,
                 "development_control_id": "serve-formal-ctl",
             });
-            (req, pricing_version)
+            let req_2 = json!({
+                "schema_version": evo_engine::compiler_derivation::OPTIMIZATION_STEP_V2_SCHEMA,
+                "request_key": "placeholder",
+                "profile_id": compiler.profile.id,
+                "source_selection_ref": source_selection_ref_2,
+                "edit_template_ref": template_ref,
+                "improver_patch_ref": patch_ref,
+                "development_control_id": "serve-formal-ctl",
+            });
+            (req, req_2, pricing_version)
         })
     }
 
@@ -2994,7 +3014,7 @@ fn graceful_shutdown_drains_or_recovers_inflight_paid_model_call_without_duplica
             "scoring-shutdown-drain",
             LoopbackBehavior::Gate(Arc::clone(&gate)),
         );
-        let (step_template, _) = seed_routed_formal_world(&db_path, "shutdown-refl-a", &server);
+        let (step_template, _, _) = seed_routed_formal_world(&db_path, "shutdown-refl-a", &server);
 
         let mut child = spawn_paid_serve(&db_path);
         let addr = child.addr();
@@ -3066,7 +3086,9 @@ fn graceful_shutdown_drains_or_recovers_inflight_paid_model_call_without_duplica
     // forced shutdown (2nd SIGTERM -> 143) -> restart logs recovered=1, marks
     // call uncertain/execution_closed=1, reconciles job to terminal state with
     // ZERO duplicate paid calls, replays same request_key idempotently,
-    // serves live budget queries cleanly, and drains cleanly to exit 0.
+    // serves live budget queries cleanly, releases ConcurrentOptimizationJob so
+    // a newly submitted optimization.step is accepted, dispatches call #2 and
+    // succeeds, and drains cleanly to exit 0.
     // -------------------------------------------------------------------------
     {
         let scratch = Scratch::new("paid-forced-recover");
@@ -3079,7 +3101,7 @@ fn graceful_shutdown_drains_or_recovers_inflight_paid_model_call_without_duplica
             "scoring-shutdown-forced",
             LoopbackBehavior::Stall(Arc::clone(&stall_gate)),
         );
-        let (step_template, pricing_version) =
+        let (step_template, step_template_2, pricing_version) =
             seed_routed_formal_world(&db_path, "shutdown-refl-b", &server);
 
         let mut child1 = spawn_paid_serve(&db_path);
@@ -3249,6 +3271,43 @@ fn graceful_shutdown_drains_or_recovers_inflight_paid_model_call_without_duplica
         );
         assert_eq!(server.count(), 1);
 
+        // Once the interrupted job's ledger is reconciled and settled, the
+        // ConcurrentOptimizationJob slot is released: a newly submitted
+        // optimization.step is accepted, claims the slot, dispatches call #2
+        // to the loopback provider, and settles succeeded.
+        let job_c_id =
+            submit_optimization_step(addr2, step_template_2, "paid-post-reconcile-step-c");
+        assert_eq!(
+            arrived_rx.recv_timeout(Duration::from_secs(10)).unwrap(),
+            2,
+            "post-reconcile optimization.step must genuinely dispatch loopback call #2"
+        );
+        assert_eq!(server.count(), 2);
+        let settled_c = wait_paid_job_settled(&db_path, &job_c_id, Duration::from_secs(15));
+        assert_eq!(
+            settled_c, "succeeded",
+            "post-reconcile optimization.step must settle succeeded after slot recovery"
+        );
+        let (calls_after_c, (reserved_after_c, spent_after_c), integrity_after_c) =
+            query_budget_calls_and_root(&db_path);
+        assert_eq!(integrity_after_c, "ok");
+        assert!(
+            calls_after_c.iter().filter(|c| c.1 == "reflection").count() == 2,
+            "expected 2 reflection budget calls after post-reconcile step: {calls_after_c:?}"
+        );
+        assert!(
+            calls_after_c.iter().all(|c| c.2 == "finalized" && c.3 == 1),
+            "every budget call must be finalized and execution-closed: {calls_after_c:?}"
+        );
+        assert_eq!(
+            reserved_after_c, 0,
+            "post-reconcile finalized calls must leave 0 reserved_micros"
+        );
+        assert!(
+            spent_after_c > spent_after,
+            "post-reconcile call must record additional positive spent_micros (before={spent_after}, after={spent_after_c})"
+        );
+
         send_signal(child2.id(), "-TERM");
         let (code2, stderr2) = child2.wait_exit_bounded(Duration::from_secs(10));
         assert_eq!(
@@ -3256,6 +3315,6 @@ fn graceful_shutdown_drains_or_recovers_inflight_paid_model_call_without_duplica
             Some(0),
             "post-restart serve must drain cleanly to exit 0; stderr={stderr2}"
         );
-        assert_eq!(server.count(), 1);
+        assert_eq!(server.count(), 2);
     }
 }

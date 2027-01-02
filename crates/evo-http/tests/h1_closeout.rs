@@ -1965,3 +1965,943 @@ async fn h1_closeout_views_and_mixed_loopback_functional_smoke_cap_448kib() {
     server.abort();
     store.close().await;
 }
+
+/// H1-04(6): concurrent writes committed between consecutive keyset pages
+/// must produce zero duplicate items, zero omissions of baseline or ahead-of-
+/// cursor rows, strict global sort order, and byte-for-byte zero writes by the
+/// view calls themselves (`plan2:H1-04`).
+#[tokio::test]
+async fn h1_04_concurrent_writes_between_pages_zero_duplicates_zero_omissions() {
+    let (_dir, db_path, store, state) = build_http_fixture().await;
+    let admin = Context::new(NS, "admin-1", Role::Admin).unwrap();
+    let app = router(state);
+    let now_s = store.now().unwrap();
+    let now_ms = now_s * 1_000;
+    let base_ts_s = now_s - 20_000;
+    let base_ts_ms = base_ts_s * 1_000;
+
+    let rw_pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", db_path.display()))
+        .await
+        .unwrap();
+
+    let insert_candidate =
+        |pool: &sqlx::SqlitePool, seq: i64, cid: String, state: &'static str, ts_ms: i64| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query(
+                    "INSERT INTO view_candidate_index(\
+                 namespace,seq,candidate_id,parent_digest,bundle_digest,edit_manifest_digest,\
+                 report_id,report_digest,profile_id,proposer_actor,state,created_at_ms\
+                 ) VALUES(?1,?2,?3,?4,?5,?6,NULL,NULL,'default','worker-1',?7,?8)",
+                )
+                .bind(NS)
+                .bind(seq)
+                .bind(&cid)
+                .bind(d(&format!("p-{cid}")))
+                .bind(d(&format!("b-{cid}")))
+                .bind(d(&format!("m-{cid}")))
+                .bind(state)
+                .bind(ts_ms)
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+        };
+
+    let insert_report = |pool: &sqlx::SqlitePool, seq: i64, rid: String, ts_ms: i64| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query(
+                "INSERT INTO view_report_index(\
+                 namespace,seq,report_id,report_digest,record_kind,report_kind,verdict,\
+                 grader_isolation,applicable_config_json,model_unverified,state,created_at_ms\
+                 ) VALUES(?1,?2,?3,?4,'formal_evaluation_v2','formal','accept','distinct_uid','null',0,'active',?5)",
+            )
+            .bind(NS)
+            .bind(seq)
+            .bind(&rid)
+            .bind(d(&rid))
+            .bind(ts_ms)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+    };
+
+    let insert_job = |pool: &sqlx::SqlitePool, jid: String, created_at: i64| {
+        let pool = pool.clone();
+        async move {
+            let job = ManagementJobV2 {
+                id: jid.clone(),
+                schema_version: "rsia.management_job.v2".into(),
+                operation: "source.revoke".into(),
+                request_key: format!("rk-{jid}"),
+                payload_digest: d(&jid),
+                owner_actor: "admin-1".into(),
+                owner_role: Role::Admin,
+                state: ManagementJobState::Succeeded,
+                step: "complete".into(),
+                private_input_ref: format!("in-{jid}"),
+                result: None,
+                error_code: None,
+                cancel_requested: false,
+                lease_token: None,
+                lease_until: 0,
+                generation: 1,
+                diagnostics: Vec::new(),
+                created_at,
+                finished_at: Some(created_at + 1),
+                cancel_arrival: None,
+                pending_terminal_state: None,
+                optimization: None,
+                backup: None,
+                routing_policy_digest: None,
+                routing_model_digest: None,
+                development_control_id: None,
+            };
+            let body = serde_json::to_string(&job).unwrap();
+            sqlx::query(
+                "INSERT INTO objects(namespace,kind,id,owner,body,revision) VALUES(?1,'job',?2,'admin-1',?3,1)",
+            )
+            .bind(NS)
+            .bind(&jid)
+            .bind(&body)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+    };
+
+    // Helper: invoke one view page over HTTP and assert zero DB writes occurred.
+    let fetch_page_zero_writes = |op: &'static str, body: Value| {
+        let app = app.clone();
+        let db_path = db_path.clone();
+        async move {
+            let ver_before = data_version(&db_path).await;
+            let snap_before = persistent_snapshot(&db_path).await;
+            let (status, resp) = send_raw(
+                &app,
+                "POST",
+                &format!("/v1/manage/{op}"),
+                Some(OBSERVER_TOKEN),
+                &body.to_string(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{op}: {resp}");
+            assert_eq!(
+                data_version(&db_path).await,
+                ver_before,
+                "{op} mutated data_version"
+            );
+            assert_eq!(
+                persistent_snapshot(&db_path).await,
+                snap_before,
+                "{op} mutated persistent tables"
+            );
+            resp
+        }
+    };
+
+    // -------------------------------------------------------------------------
+    // 1. DESC keyset views: seed 30 baseline rows (S_0) with tie timestamps
+    //    spanning the Page 1 / Page 2 boundary (indices 18..=23 share ts_tie).
+    // -------------------------------------------------------------------------
+    let mut cand_s0 = BTreeSet::new();
+    let mut rep_s0 = BTreeSet::new();
+    let mut job_s0 = BTreeSet::new();
+    let tie_ts_s = base_ts_s + 2_000;
+    let tie_ts_ms = tie_ts_s * 1_000;
+    for i in 1..=30i64 {
+        let (ts_s, ts_ms) = if (18..=23).contains(&i) {
+            (tie_ts_s, tie_ts_ms)
+        } else {
+            (base_ts_s + i * 100, base_ts_ms + i * 100_000)
+        };
+        let seq = i * 10; // leave room between seqs for tie-breaker concurrent inserts
+        let cid = format!("cand-cw-{i:02}");
+        let rid = format!("rep-cw-{i:02}");
+        let jid = format!("job-cw-{i:02}");
+        insert_candidate(&rw_pool, seq, cid.clone(), "pending", ts_ms).await;
+        insert_report(&rw_pool, seq, rid.clone(), ts_ms).await;
+        insert_job(&rw_pool, jid.clone(), ts_s).await;
+        cand_s0.insert(cid);
+        rep_s0.insert(rid);
+        job_s0.insert(jid);
+    }
+
+    // 1a. `view.candidates.list` and `view.candidates.pending` (DESC by created_at_ms, seq, id).
+    // Walk `view.candidates.list` while mutating `view_candidate_index` between pages, then
+    // seed a fresh batch and walk `view.candidates.pending` with its own mid-pagination writes.
+    {
+        let mut all_ids = Vec::new();
+        let mut order_keys: Vec<(i64, String)> = Vec::new();
+        let p1 = fetch_page_zero_writes("view.candidates.list", json!({"page_size": 10})).await;
+        let items1 = p1["items"].as_array().unwrap();
+        assert_eq!(items1.len(), 10);
+        for it in items1 {
+            all_ids.push(it["candidate_id"].as_str().unwrap().to_owned());
+            order_keys.push((
+                it["created_at_ms"].as_i64().unwrap(),
+                it["candidate_id"].as_str().unwrap().to_owned(),
+            ));
+        }
+        let cur1 = p1["next_cursor"].as_str().unwrap().to_owned();
+
+        // Between Page 1 and Page 2: insert 2 newer head rows (above Page 1),
+        // 1 tie-timestamp row strictly below Page 1's 10th item (seq 210 -> seq 205),
+        // and 1 older tail row below all S_0 rows.
+        insert_candidate(
+            &rw_pool,
+            501,
+            "cand-cw-head-a".into(),
+            "pending",
+            base_ts_ms + 9_000_000,
+        )
+        .await;
+        insert_candidate(
+            &rw_pool,
+            502,
+            "cand-cw-head-b".into(),
+            "pending",
+            base_ts_ms + 9_100_000,
+        )
+        .await;
+        insert_candidate(
+            &rw_pool,
+            205,
+            "cand-cw-ahead-tie".into(),
+            "pending",
+            tie_ts_ms,
+        )
+        .await;
+        insert_candidate(
+            &rw_pool,
+            5,
+            "cand-cw-ahead-tail-1".into(),
+            "pending",
+            base_ts_ms + 1_000,
+        )
+        .await;
+
+        let p2 = fetch_page_zero_writes(
+            "view.candidates.list",
+            json!({"page_size": 10, "cursor": cur1}),
+        )
+        .await;
+        let items2 = p2["items"].as_array().unwrap();
+        assert_eq!(items2.len(), 10);
+        for it in items2 {
+            all_ids.push(it["candidate_id"].as_str().unwrap().to_owned());
+            order_keys.push((
+                it["created_at_ms"].as_i64().unwrap(),
+                it["candidate_id"].as_str().unwrap().to_owned(),
+            ));
+        }
+        let mut cursor = p2["next_cursor"].as_str().map(str::to_owned);
+
+        // Between Page 2 and Page 3: insert 1 more newer head row and 1 older tail row.
+        insert_candidate(
+            &rw_pool,
+            503,
+            "cand-cw-head-c".into(),
+            "pending",
+            base_ts_ms + 9_200_000,
+        )
+        .await;
+        insert_candidate(
+            &rw_pool,
+            2,
+            "cand-cw-ahead-tail-2".into(),
+            "pending",
+            base_ts_ms + 500,
+        )
+        .await;
+
+        while let Some(cur) = cursor {
+            let page = fetch_page_zero_writes(
+                "view.candidates.list",
+                json!({"page_size": 10, "cursor": cur}),
+            )
+            .await;
+            for it in page["items"].as_array().unwrap() {
+                all_ids.push(it["candidate_id"].as_str().unwrap().to_owned());
+                order_keys.push((
+                    it["created_at_ms"].as_i64().unwrap(),
+                    it["candidate_id"].as_str().unwrap().to_owned(),
+                ));
+            }
+            cursor = page["next_cursor"].as_str().map(str::to_owned);
+        }
+
+        let unique: BTreeSet<String> = all_ids.iter().cloned().collect();
+        assert_eq!(
+            all_ids.len(),
+            unique.len(),
+            "view.candidates.list produced duplicate items across concurrent writes: {all_ids:?}"
+        );
+        let mut expected = cand_s0.clone();
+        expected.insert("cand-cw-ahead-tie".into());
+        expected.insert("cand-cw-ahead-tail-1".into());
+        expected.insert("cand-cw-ahead-tail-2".into());
+        assert_eq!(
+            unique, expected,
+            "view.candidates.list omitted or duplicated items under concurrent writes"
+        );
+        for pair in order_keys.windows(2) {
+            assert!(
+                pair[0].0 >= pair[1].0,
+                "view.candidates.list descending timestamp violated: {pair:?}"
+            );
+        }
+    }
+
+    // 1b. `view.candidates.pending` with tied timestamps spanning BOTH Page 1 -> Page 2
+    //     and Page 2 -> Page 3 boundaries, plus concurrent pending/non-pending writes
+    //     between Page 1 -> Page 2 and between Page 2 -> Page 3.
+    {
+        // At this point `view_candidate_index` has 3 newer head rows (503, 502, 501)
+        // followed by `cand-cw-30..27` (4 rows) = 7 rows above `base_ts_ms + 2_650_000`.
+        // Seed 6 tied `pending` rows at `pending_tie1_ts_ms = base_ts_ms + 2_650_000`
+        // (seqs 610..660 in ascending insert order) so positions 8..=13 share one
+        // timestamp and straddle `.pending`'s Page 1 -> Page 2 boundary (10 -> 11).
+        let pending_tie1_ts_ms = base_ts_ms + 2_650_000;
+        let mut baseline_all: BTreeSet<String> = {
+            let mut set = cand_s0.clone();
+            for extra in [
+                "cand-cw-head-a",
+                "cand-cw-head-b",
+                "cand-cw-head-c",
+                "cand-cw-ahead-tie",
+                "cand-cw-ahead-tail-1",
+                "cand-cw-ahead-tail-2",
+            ] {
+                set.insert(extra.into());
+            }
+            set
+        };
+        for seq in [610i64, 620, 630, 640, 650, 660] {
+            let cid = format!("cand-pend-tie1-{seq}");
+            insert_candidate(&rw_pool, seq, cid.clone(), "pending", pending_tie1_ts_ms).await;
+            baseline_all.insert(cid);
+        }
+
+        let mut all_ids = Vec::new();
+        let mut order_ts = Vec::new();
+        let p1 = fetch_page_zero_writes("view.candidates.pending", json!({"page_size": 10})).await;
+        let items1 = p1["items"].as_array().unwrap();
+        assert_eq!(items1.len(), 10);
+        for it in items1 {
+            all_ids.push(it["candidate_id"].as_str().unwrap().to_owned());
+            order_ts.push(it["created_at_ms"].as_i64().unwrap());
+        }
+        assert_eq!(
+            items1.last().unwrap()["created_at_ms"].as_i64().unwrap(),
+            pending_tie1_ts_ms,
+            "Page 1 of view.candidates.pending must end inside tie1 cluster"
+        );
+        assert_eq!(
+            items1.last().unwrap()["candidate_id"].as_str().unwrap(),
+            "cand-pend-tie1-640",
+            "Page 1 of view.candidates.pending must tie-break by seq DESC"
+        );
+        let cur1 = p1["next_cursor"]
+            .as_str()
+            .expect("Page 1 cursor")
+            .to_owned();
+
+        // Between Page 1 and Page 2: insert a newer head pending row (behind cursor),
+        // an approved distractor at `pending_tie1_ts_ms`, a pending tie row strictly
+        // ahead of `cur1` (`seq=635 < 640`), and an older ahead-of-cursor tail row.
+        insert_candidate(
+            &rw_pool,
+            701,
+            "cand-pend-head-a".into(),
+            "pending",
+            base_ts_ms + 9_500_000,
+        )
+        .await;
+        insert_candidate(
+            &rw_pool,
+            636,
+            "cand-pend-approved".into(),
+            "approved",
+            pending_tie1_ts_ms,
+        )
+        .await;
+        insert_candidate(
+            &rw_pool,
+            635,
+            "cand-pend-tie1-mid".into(),
+            "pending",
+            pending_tie1_ts_ms,
+        )
+        .await;
+        insert_candidate(
+            &rw_pool,
+            4,
+            "cand-pend-ahead-tail-1".into(),
+            "pending",
+            base_ts_ms + 200,
+        )
+        .await;
+
+        let p2 = fetch_page_zero_writes(
+            "view.candidates.pending",
+            json!({"page_size": 10, "cursor": cur1}),
+        )
+        .await;
+        let items2 = p2["items"].as_array().unwrap();
+        assert_eq!(items2.len(), 10);
+        for it in items2 {
+            all_ids.push(it["candidate_id"].as_str().unwrap().to_owned());
+            order_ts.push(it["created_at_ms"].as_i64().unwrap());
+        }
+        assert_eq!(
+            items2.last().unwrap()["created_at_ms"].as_i64().unwrap(),
+            tie_ts_ms,
+            "Page 2 of view.candidates.pending must end inside tie2 cluster"
+        );
+        assert_eq!(
+            items2.last().unwrap()["candidate_id"].as_str().unwrap(),
+            "cand-cw-21",
+            "Page 2 of view.candidates.pending must tie-break by seq DESC"
+        );
+        let mut cursor = p2["next_cursor"].as_str().map(str::to_owned);
+        assert!(cursor.is_some());
+
+        // Between Page 2 and Page 3: insert another newer head pending row, a rejected
+        // distractor at `tie_ts_ms`, a pending tie row strictly ahead of `cur2`
+        // (`seq=206 < 210`), and another older tail pending row.
+        insert_candidate(
+            &rw_pool,
+            702,
+            "cand-pend-head-b".into(),
+            "pending",
+            base_ts_ms + 9_600_000,
+        )
+        .await;
+        insert_candidate(
+            &rw_pool,
+            207,
+            "cand-pend-rejected".into(),
+            "rejected",
+            tie_ts_ms,
+        )
+        .await;
+        insert_candidate(
+            &rw_pool,
+            206,
+            "cand-pend-tie2-mid".into(),
+            "pending",
+            tie_ts_ms,
+        )
+        .await;
+        insert_candidate(
+            &rw_pool,
+            1,
+            "cand-pend-ahead-tail-2".into(),
+            "pending",
+            base_ts_ms + 100,
+        )
+        .await;
+
+        while let Some(cur) = cursor {
+            let page = fetch_page_zero_writes(
+                "view.candidates.pending",
+                json!({"page_size": 10, "cursor": cur}),
+            )
+            .await;
+            for it in page["items"].as_array().unwrap() {
+                all_ids.push(it["candidate_id"].as_str().unwrap().to_owned());
+                order_ts.push(it["created_at_ms"].as_i64().unwrap());
+            }
+            cursor = page["next_cursor"].as_str().map(str::to_owned);
+        }
+
+        let unique: BTreeSet<String> = all_ids.iter().cloned().collect();
+        assert_eq!(
+            all_ids.len(),
+            unique.len(),
+            "view.candidates.pending duplicates: {all_ids:?}"
+        );
+        let mut expected = baseline_all;
+        expected.insert("cand-pend-tie1-mid".into());
+        expected.insert("cand-pend-tie2-mid".into());
+        expected.insert("cand-pend-ahead-tail-1".into());
+        expected.insert("cand-pend-ahead-tail-2".into());
+        assert_eq!(
+            unique, expected,
+            "view.candidates.pending exact set mismatch"
+        );
+        assert!(!unique.contains("cand-pend-approved"));
+        assert!(!unique.contains("cand-pend-rejected"));
+        assert!(!unique.contains("cand-pend-head-a"));
+        assert!(!unique.contains("cand-pend-head-b"));
+        for pair in order_ts.windows(2) {
+            assert!(
+                pair[0] >= pair[1],
+                "view.candidates.pending descending timestamp violated: {pair:?}"
+            );
+        }
+    }
+
+    // 1c. `view.reports.list` (DESC by created_at_ms, seq, report_id).
+    {
+        let mut all_ids = Vec::new();
+        let mut order_ts = Vec::new();
+        let p1 = fetch_page_zero_writes("view.reports.list", json!({"page_size": 10})).await;
+        for it in p1["items"].as_array().unwrap() {
+            all_ids.push(it["report_id"].as_str().unwrap().to_owned());
+            order_ts.push(it["created_at_ms"].as_i64().unwrap());
+        }
+        let cur1 = p1["next_cursor"].as_str().unwrap().to_owned();
+
+        insert_report(
+            &rw_pool,
+            501,
+            "rep-cw-head-a".into(),
+            base_ts_ms + 9_000_000,
+        )
+        .await;
+        insert_report(
+            &rw_pool,
+            502,
+            "rep-cw-head-b".into(),
+            base_ts_ms + 9_100_000,
+        )
+        .await;
+        insert_report(&rw_pool, 205, "rep-cw-ahead-tie".into(), tie_ts_ms).await;
+        insert_report(
+            &rw_pool,
+            5,
+            "rep-cw-ahead-tail-1".into(),
+            base_ts_ms + 1_000,
+        )
+        .await;
+
+        let p2 = fetch_page_zero_writes(
+            "view.reports.list",
+            json!({"page_size": 10, "cursor": cur1}),
+        )
+        .await;
+        for it in p2["items"].as_array().unwrap() {
+            all_ids.push(it["report_id"].as_str().unwrap().to_owned());
+            order_ts.push(it["created_at_ms"].as_i64().unwrap());
+        }
+        let mut cursor = p2["next_cursor"].as_str().map(str::to_owned);
+
+        insert_report(
+            &rw_pool,
+            503,
+            "rep-cw-head-c".into(),
+            base_ts_ms + 9_200_000,
+        )
+        .await;
+        insert_report(&rw_pool, 2, "rep-cw-ahead-tail-2".into(), base_ts_ms + 500).await;
+
+        while let Some(cur) = cursor {
+            let page = fetch_page_zero_writes(
+                "view.reports.list",
+                json!({"page_size": 10, "cursor": cur}),
+            )
+            .await;
+            for it in page["items"].as_array().unwrap() {
+                all_ids.push(it["report_id"].as_str().unwrap().to_owned());
+                order_ts.push(it["created_at_ms"].as_i64().unwrap());
+            }
+            cursor = page["next_cursor"].as_str().map(str::to_owned);
+        }
+
+        let unique: BTreeSet<String> = all_ids.iter().cloned().collect();
+        assert_eq!(all_ids.len(), unique.len(), "view.reports.list duplicates");
+        let mut expected = rep_s0.clone();
+        expected.insert("rep-cw-ahead-tie".into());
+        expected.insert("rep-cw-ahead-tail-1".into());
+        expected.insert("rep-cw-ahead-tail-2".into());
+        assert_eq!(unique, expected, "view.reports.list exact set mismatch");
+        for pair in order_ts.windows(2) {
+            assert!(
+                pair[0] >= pair[1],
+                "view.reports.list descending order violated"
+            );
+        }
+    }
+
+    // 1d. `view.jobs.list` (DESC by created_at, job_id).
+    {
+        let mut all_ids = Vec::new();
+        let mut order_keys: Vec<(i64, String)> = Vec::new();
+        let p1 = fetch_page_zero_writes("view.jobs.list", json!({"page_size": 10})).await;
+        for it in p1["items"].as_array().unwrap() {
+            let jid = it["job_id"].as_str().unwrap().to_owned();
+            all_ids.push(jid.clone());
+            order_keys.push((it["created_at"].as_i64().unwrap(), jid));
+        }
+        let cur1 = p1["next_cursor"].as_str().unwrap().to_owned();
+
+        // Page 1 last item is `job-cw-21` at `tie_ts_s`; `job-cw-20-tie` sorts strictly
+        // below `job-cw-21` at the same timestamp (`"job-cw-20-tie" < "job-cw-21"`).
+        insert_job(&rw_pool, "job-cw-head-a".into(), base_ts_s + 9_000).await;
+        insert_job(&rw_pool, "job-cw-head-b".into(), base_ts_s + 9_100).await;
+        insert_job(&rw_pool, "job-cw-20-tie".into(), tie_ts_s).await;
+        insert_job(&rw_pool, "job-cw-ahead-tail-1".into(), base_ts_s + 10).await;
+
+        let p2 = fetch_page_zero_writes("view.jobs.list", json!({"page_size": 10, "cursor": cur1}))
+            .await;
+        for it in p2["items"].as_array().unwrap() {
+            let jid = it["job_id"].as_str().unwrap().to_owned();
+            all_ids.push(jid.clone());
+            order_keys.push((it["created_at"].as_i64().unwrap(), jid));
+        }
+        let mut cursor = p2["next_cursor"].as_str().map(str::to_owned);
+
+        insert_job(&rw_pool, "job-cw-head-c".into(), base_ts_s + 9_200).await;
+        insert_job(&rw_pool, "job-cw-ahead-tail-2".into(), base_ts_s + 5).await;
+
+        while let Some(cur) = cursor {
+            let page =
+                fetch_page_zero_writes("view.jobs.list", json!({"page_size": 10, "cursor": cur}))
+                    .await;
+            for it in page["items"].as_array().unwrap() {
+                let jid = it["job_id"].as_str().unwrap().to_owned();
+                all_ids.push(jid.clone());
+                order_keys.push((it["created_at"].as_i64().unwrap(), jid));
+            }
+            cursor = page["next_cursor"].as_str().map(str::to_owned);
+        }
+
+        let unique: BTreeSet<String> = all_ids.iter().cloned().collect();
+        assert_eq!(all_ids.len(), unique.len(), "view.jobs.list duplicates");
+        let mut expected = job_s0.clone();
+        expected.insert("job-cw-20-tie".into());
+        expected.insert("job-cw-ahead-tail-1".into());
+        expected.insert("job-cw-ahead-tail-2".into());
+        assert_eq!(unique, expected, "view.jobs.list exact set mismatch");
+        for pair in order_keys.windows(2) {
+            assert!(
+                pair[0] > pair[1],
+                "view.jobs.list strict descending (created_at, job_id) violated: {pair:?}"
+            );
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. ASC keyset view: `view.budget.summary` (billing_scope ASC).
+    // -------------------------------------------------------------------------
+    let authorize_scope = |scope: String| {
+        let store = store.clone();
+        let admin = admin.clone();
+        async move {
+            store
+                .authorize_root_budget(
+                    &admin,
+                    &RootBudgetAuthorization {
+                        billing_scope: scope.clone(),
+                        root_budget_id: format!("rb-{scope}"),
+                        currency: "USD".into(),
+                        pricing_version: "pricing-v1".into(),
+                        payment_subject: "payer-1".into(),
+                        authorization_receipt_digest: d(&scope),
+                        per_call_cap_micros: 1_000_000,
+                        total_limit_micros: 5_000_000,
+                        allowed_namespaces: vec![NS.into()],
+                        created_at: now_s - 500,
+                    },
+                )
+                .await
+                .unwrap();
+        }
+    };
+    let mut budget_s0 = BTreeSet::new();
+    for i in 1..=30usize {
+        let scope = format!("scope-{:03}", i * 10);
+        authorize_scope(scope.clone()).await;
+        budget_s0.insert(scope);
+    }
+    {
+        let mut all_scopes = Vec::new();
+        let p1 = fetch_page_zero_writes("view.budget.summary", json!({"page_size": 10})).await;
+        for it in p1["items"].as_array().unwrap() {
+            all_scopes.push(it["billing_scope"].as_str().unwrap().to_owned());
+        }
+        assert_eq!(all_scopes.last().map(String::as_str), Some("scope-100"));
+        let cur1 = p1["next_cursor"].as_str().unwrap().to_owned();
+
+        // Between Page 1 and Page 2: insert behind cursor (`scope-005`) and ahead (`scope-155`).
+        authorize_scope("scope-005".into()).await;
+        authorize_scope("scope-155".into()).await;
+
+        let p2 = fetch_page_zero_writes(
+            "view.budget.summary",
+            json!({"page_size": 10, "cursor": cur1}),
+        )
+        .await;
+        for it in p2["items"].as_array().unwrap() {
+            all_scopes.push(it["billing_scope"].as_str().unwrap().to_owned());
+        }
+        let mut cursor = p2["next_cursor"].as_str().map(str::to_owned);
+
+        // Between Page 2 and Page 3: insert behind cursor (`scope-055`) and ahead (`scope-305`).
+        authorize_scope("scope-055".into()).await;
+        authorize_scope("scope-305".into()).await;
+
+        while let Some(cur) = cursor {
+            let page = fetch_page_zero_writes(
+                "view.budget.summary",
+                json!({"page_size": 10, "cursor": cur}),
+            )
+            .await;
+            for it in page["items"].as_array().unwrap() {
+                all_scopes.push(it["billing_scope"].as_str().unwrap().to_owned());
+            }
+            cursor = page["next_cursor"].as_str().map(str::to_owned);
+        }
+
+        let unique: BTreeSet<String> = all_scopes.iter().cloned().collect();
+        assert_eq!(
+            all_scopes.len(),
+            unique.len(),
+            "view.budget.summary duplicates"
+        );
+        let mut expected = budget_s0;
+        expected.insert("scope-155".into());
+        expected.insert("scope-305".into());
+        assert_eq!(unique, expected, "view.budget.summary exact set mismatch");
+        for pair in all_scopes.windows(2) {
+            assert!(
+                pair[0] < pair[1],
+                "view.budget.summary strict ascending order violated: {pair:?}"
+            );
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. ASC composite keyset view: `view.findings.list` (severity_rank ASC, finding_key ASC).
+    // -------------------------------------------------------------------------
+    {
+        // Seed a fresh backup so `backup_stale` does not fire; seed 3 critical
+        // `revoke_cleanup_pending` + 4 warn `job_blocked` + 1 info `candidate_pending_stale` = 8 S_0.
+        let fresh_backup = ManagementJobV2 {
+            id: "job-bkp-fresh-cw".into(),
+            schema_version: "rsia.management_job.v2".into(),
+            operation: "backup.create".into(),
+            request_key: "rk-bkp-fresh-cw".into(),
+            payload_digest: d("job-bkp-fresh-cw"),
+            owner_actor: "admin-1".into(),
+            owner_role: Role::Admin,
+            state: ManagementJobState::Succeeded,
+            step: "complete".into(),
+            private_input_ref: "in-bkp-fresh-cw".into(),
+            result: None,
+            error_code: None,
+            cancel_requested: false,
+            lease_token: None,
+            lease_until: 0,
+            generation: 1,
+            diagnostics: Vec::new(),
+            created_at: now_s - 30,
+            finished_at: Some(now_s - 25),
+            cancel_arrival: None,
+            pending_terminal_state: None,
+            optimization: None,
+            backup: None,
+            routing_policy_digest: None,
+            routing_model_digest: None,
+            development_control_id: None,
+        };
+        let mut s = store.session().await.unwrap();
+        s.put(&admin, "job", &fresh_backup.id, "admin-1", &fresh_backup)
+            .await
+            .unwrap();
+        for (idx, op) in [
+            "seed.install",
+            "import.register",
+            "cleanup.continue",
+            "source.revoke",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let jid = format!("job-blocked-cw-{idx}");
+            let mut job = fresh_backup.clone();
+            job.id = jid.clone();
+            job.operation = (*op).into();
+            job.request_key = format!("rk-{jid}");
+            job.payload_digest = d(&jid);
+            job.state = ManagementJobState::Blocked;
+            job.created_at = now_s - 100 - idx as i64;
+            job.finished_at = Some(now_s - 90 - idx as i64);
+            s.put(&admin, "job", &jid, "admin-1", &job).await.unwrap();
+        }
+        s.commit().await.unwrap();
+
+        let old_24h_s = now_s - 86_400 - 120;
+        for i in 1..=3i64 {
+            sqlx::query(
+                "INSERT INTO revoke_cleanup_jobs\
+                 (namespace, job_id, source_kind, source_id, watermark_seq, watermark_digest,\
+                  state, processed_nodes, created_at, updated_at)\
+                 VALUES (?1, ?2, 'run', ?3, ?4, ?5, 'pending', 0, ?6, ?6)",
+            )
+            .bind(NS)
+            .bind(format!("rcj-cw-{i}"))
+            .bind(format!("run-cw-{i}"))
+            .bind(100 + i)
+            .bind(d(&format!("rcj-cw-{i}")))
+            .bind(old_24h_s)
+            .execute(&rw_pool)
+            .await
+            .unwrap();
+        }
+        insert_candidate(
+            &rw_pool,
+            901,
+            "cand-stale-cw-1".into(),
+            "pending",
+            now_ms - 8 * 86_400_000,
+        )
+        .await;
+
+        // Capture full S_0 keys before concurrent paging.
+        let s0_resp = fetch_page_zero_writes("view.findings.list", json!({"page_size": 50})).await;
+        let s0_keys: BTreeSet<String> = s0_resp["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|it| it["finding_key"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(s0_keys.len(), 8, "expected 8 baseline findings: {s0_resp}");
+
+        // Page 1 (`page_size = 3`) covers the 3 critical `revoke_cleanup_pending` findings.
+        let sev_rank = |s: &str| match s {
+            "critical" => 0u8,
+            "warn" => 1u8,
+            _ => 2u8,
+        };
+        let mut all_keys = Vec::new();
+        let mut order_keys: Vec<(u8, String)> = Vec::new();
+        let p1 = fetch_page_zero_writes("view.findings.list", json!({"page_size": 3})).await;
+        let items1 = p1["items"].as_array().unwrap();
+        assert_eq!(items1.len(), 3);
+        for it in items1 {
+            let fk = it["finding_key"].as_str().unwrap().to_owned();
+            let r = sev_rank(it["severity"].as_str().unwrap());
+            assert_eq!(r, 0, "first page must be the 3 critical findings");
+            all_keys.push(fk.clone());
+            order_keys.push((r, fk));
+        }
+        let cur1 = p1["next_cursor"].as_str().unwrap().to_owned();
+        let cur1_max_crit_key = all_keys.last().unwrap().clone();
+
+        // Between Page 1 and Page 2:
+        // (a) Insert a new `critical` `revoke_cleanup_pending` whose finding_key sorts strictly
+        //     BEFORE `cur1_max_crit_key` (behind cursor -> must not shift Page 2 or cause dups);
+        // (b) Insert a new `warn` (`job_blocked`) and a new `info` (`candidate_pending_stale`)
+        //     which both sort strictly AFTER `cur1` (ahead of cursor -> must appear once!).
+        let mut behind_rcj_id = None;
+        for probe in 10..200i64 {
+            let jid = format!("rcj-cw-behind-{probe}");
+            let fk = evo_engine::monitoring::findings::finding_key(
+                evo_engine::monitoring::findings::Kind::RevokeCleanupPending,
+                "run-behind",
+                &jid,
+            )
+            .unwrap();
+            if fk < cur1_max_crit_key {
+                behind_rcj_id = Some(jid);
+                break;
+            }
+        }
+        let behind_rcj_id = behind_rcj_id.expect("find critical key sorting behind page 1 cursor");
+        sqlx::query(
+            "INSERT INTO revoke_cleanup_jobs\
+             (namespace, job_id, source_kind, source_id, watermark_seq, watermark_digest,\
+              state, processed_nodes, created_at, updated_at)\
+             VALUES (?1, ?2, 'run', 'run-behind', 999, ?3, 'pending', 0, ?4, ?4)",
+        )
+        .bind(NS)
+        .bind(&behind_rcj_id)
+        .bind(d(&behind_rcj_id))
+        .bind(old_24h_s)
+        .execute(&rw_pool)
+        .await
+        .unwrap();
+
+        let mut ahead_warn_job = fresh_backup.clone();
+        ahead_warn_job.id = "job-blocked-cw-ahead".into();
+        ahead_warn_job.operation = "optimization.step".into();
+        ahead_warn_job.request_key = "rk-job-blocked-cw-ahead".into();
+        ahead_warn_job.payload_digest = d("job-blocked-cw-ahead");
+        ahead_warn_job.state = ManagementJobState::Blocked;
+        ahead_warn_job.created_at = now_s - 60;
+        let mut s = store.session().await.unwrap();
+        s.put(
+            &admin,
+            "job",
+            &ahead_warn_job.id,
+            "admin-1",
+            &ahead_warn_job,
+        )
+        .await
+        .unwrap();
+        s.commit().await.unwrap();
+
+        insert_candidate(
+            &rw_pool,
+            902,
+            "cand-stale-cw-ahead".into(),
+            "pending",
+            now_ms - 8 * 86_400_000,
+        )
+        .await;
+
+        let ahead_warn_key = evo_engine::monitoring::findings::finding_key(
+            evo_engine::monitoring::findings::Kind::JobBlocked,
+            "optimization.step",
+            "job-blocked-cw-ahead",
+        )
+        .unwrap();
+        let ahead_info_key = evo_engine::monitoring::findings::finding_key(
+            evo_engine::monitoring::findings::Kind::CandidatePendingStale,
+            "cand-stale-cw-ahead",
+            "cand-stale-cw-ahead",
+        )
+        .unwrap();
+
+        let mut cursor = Some(cur1);
+        while let Some(cur) = cursor {
+            let page = fetch_page_zero_writes(
+                "view.findings.list",
+                json!({"page_size": 3, "cursor": cur}),
+            )
+            .await;
+            for it in page["items"].as_array().unwrap() {
+                let fk = it["finding_key"].as_str().unwrap().to_owned();
+                let r = sev_rank(it["severity"].as_str().unwrap());
+                all_keys.push(fk.clone());
+                order_keys.push((r, fk));
+            }
+            cursor = page["next_cursor"].as_str().map(str::to_owned);
+        }
+
+        let unique: BTreeSet<String> = all_keys.iter().cloned().collect();
+        assert_eq!(
+            all_keys.len(),
+            unique.len(),
+            "view.findings.list duplicates"
+        );
+        let mut expected = s0_keys;
+        expected.insert(ahead_warn_key);
+        expected.insert(ahead_info_key);
+        assert_eq!(unique, expected, "view.findings.list exact set mismatch");
+        for pair in order_keys.windows(2) {
+            assert!(
+                pair[0] < pair[1],
+                "view.findings.list strict (severity_rank, finding_key) order violated: {pair:?}"
+            );
+        }
+    }
+
+    rw_pool.close().await;
+    store.close().await;
+}
