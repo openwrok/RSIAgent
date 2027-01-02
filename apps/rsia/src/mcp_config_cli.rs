@@ -56,7 +56,7 @@ pub(crate) fn run_with_io(
     stderr: &mut dyn Write,
 ) -> i32 {
     match render_args(args) {
-        Ok(rendered) => {
+        Ok((request, rendered)) => {
             if stdout.write_all(rendered.as_bytes()).is_err() || stdout.flush().is_err() {
                 let _ = writeln!(
                     stderr,
@@ -64,6 +64,7 @@ pub(crate) fn run_with_io(
                 );
                 return 2;
             }
+            write_stderr_notices(&request, stderr);
             0
         }
         Err(error) => {
@@ -73,7 +74,13 @@ pub(crate) fn run_with_io(
     }
 }
 
-fn render_args(args: McpConfigArgs) -> Result<String, Error> {
+fn write_stderr_notices(request: &Request, stderr: &mut dyn Write) {
+    for notice in mcp_config::hooks_stderr_notices(request) {
+        let _ = writeln!(stderr, "{notice}");
+    }
+}
+
+fn render_args(args: McpConfigArgs) -> Result<(Request, String), Error> {
     let tool = Tool::from_str(&args.tool).map_err(|_| Error::UnknownTool)?;
     let part = Part::from_str(&args.part)?;
     let opencode_generation = args
@@ -93,5 +100,33 @@ fn render_args(args: McpConfigArgs) -> Result<String, Error> {
         bank_id: args.bank_id,
         scopes: args.scopes,
     };
-    mcp_config::render(&request)
+    let rendered = mcp_config::render(&request)?;
+    Ok((request, rendered))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_stderr_notices_emits_multi_scope_capture_notice_once() {
+        let req = Request {
+            tool: Tool::Codex,
+            part: Part::Hooks,
+            endpoint: "http://127.0.0.1:7788".to_owned(),
+            token_file: "/tmp/agent.tok".to_owned(),
+            host_token_file: Some("/tmp/host.tok".to_owned()),
+            state_dir: Some("/tmp/state".to_owned()),
+            opencode_generation: None,
+            bank_id: None,
+            scopes: vec!["team:a".to_owned(), "team:b".to_owned()],
+        };
+        let mut stderr = Vec::new();
+        write_stderr_notices(&req, &mut stderr);
+        let text = String::from_utf8(stderr).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains("codex hooks must be trusted"));
+        assert_eq!(lines[1], mcp_config::MULTI_SCOPE_CAPTURE_STDERR_NOTICE);
+    }
 }

@@ -352,6 +352,29 @@ Expected output:
 - **Unwired service-run archiving parameter:** Supplying `run_archive_after_days` currently returns HTTP 400 `management_operation_not_wired`; do not pass `run_archive_after_days` until service-run archiving is wired.
 - **Concurrent writer wait during one receipt-export page:** Each receipt-cleanup page (up to 500 deleted rows) holds the single SQLite write transaction open across deleting the page from `memory_recall_receipts`, appending and `fsync`-ing `exports/cleanup-<job_id>.jsonl` and `exports/`, and committing SQLite, releasing the write lock between pages. Measured locally on macOS APFS NVMe SSD (bundled SQLite WAL `synchronous=FULL`, 10 full 500-receipt pages = 5,000 receipts without receipt items, with 90 concurrent writes), total cleanup took ~369 ms (~37 ms per full page) and concurrent writer waits were 0.12 ms median, 34.3 ms P95, and 51.4 ms max; slower rotational or network-backed storage increases per-page writer wait proportionally to `fsync` latency.
 
+## Continuing reopened cleanup jobs
+
+When a newer build expands revocation cleanup rules (`CLEANUP_RULES_VERSION` increases), `rsia serve` and `rsia mcp` scan `revoke_cleanup_jobs` on startup after startup-gate admission and before binding the serving port or starting stdio serving (`plan2:D-124`, `plan2:AM-58`, `plan2:LC-07`). Every job across all states (`pending`, `running`, `failed`, `complete`) whose latest `cleanup_rules_applied` event version is older than the current build (including earlier-build jobs with no such event) is reset to `pending` (`processed_nodes = 0`, `last_error = NULL`, frontier rows unexpanded) with `cleanup_resweep_reopened` and `cleanup_rules_applied` events appended. When at least one job is reopened, startup prints one JSON line on `stderr` with `"event":"cleanup_rules_reopen"`, `reopened_count`, up to 20 `reopened_job_ids`, and `reopened_job_ids_truncated`; when zero jobs are reopened, startup writes nothing for this step. Reopening never runs cleanup automatically, writes no audit rows, and leaves tombstones, watermarks, objects, and protected control-plane facts unchanged so the rollback window remains open until an administrator acts.
+
+Because first-startup `stderr` may be truncated at 20 job IDs or lost, query SQLite directly for **all cleanup jobs whose `state` is not `complete`**:
+
+```sh
+sqlite3 -readonly <data_dir>/rsia.sqlite3 \
+  "SELECT namespace, job_id, source_kind, source_id, state, last_error FROM revoke_cleanup_jobs WHERE state <> 'complete' ORDER BY namespace, created_at, job_id;"
+```
+
+Operational posture and constraints for reopened cleanup jobs on this build:
+
+- **Reopen only; staying `pending` is expected:** this build only reopens outdated cleanup jobs and does not advance them automatically. Reopened jobs remaining in `pending` and continuing to appear in watchdog / unfinished-cleanup listings is the expected state.
+- **Wait for batch-continuation fixes; do not write loop scripts:** draining reopened jobs in bulk requires a build with both fixes — continuing from remaining work after failure without restarting from scratch, and advancing cleanup without consuming a management-job capacity slot. **Do not** write wrapper scripts that invoke `cleanup.continue` in a loop.
+- **When immediate cleanup cannot wait:**
+  1. Confirm first that you will not roll back to the earlier build.
+  2. Check remaining management-job capacity headroom before calling `cleanup.continue`. Each `rsia manage cleanup.continue` call permanently consumes one management-job capacity slot.
+  3. Use a fresh `request_key` on every `cleanup.continue` call. Pass `edge_page_limit` = `1000` (`MAX_CLEANUP_EDGE_PAGE`).
+  4. If a job ends `cleanup_state: failed`, **stop immediately** and record its `job_id`, `namespace`, `source_kind`, `source_id`, `last_error`, and latest `revoke_cleanup_events` entry — do not retry it repeatedly.
+- **Capacity pressure while reopened:** between reopening and reaching `cleanup_state: complete` again, previously cleared rows count toward `Run`, `Event`, and `Skill` capacity bounds again, so new writes may return HTTP `409` capacity errors during that window.
+- **Backups and offline `restore-scrub` during this window:** restoring a backup taken while reopened or unfinished cleanup jobs exist runs all non-`complete` cleanup jobs during offline `rsia restore-scrub` (first resetting and stamping the current `CLEANUP_RULES_VERSION` on outdated non-`complete` jobs). If any cleanup job ends `failed` during `restore-scrub`, restore is rejected; use `scripts/restore_backup.py --defer-scrub` to preserve the restored directory quarantined until a fixed build is installed. Offline `restore-scrub` does **not** reopen jobs that were already `complete` under an older `CLEANUP_RULES_VERSION` in the backup (those remain for first `rsia serve` / `rsia mcp` startup), so a completed `restore-scrub` does not mean older-version `complete` jobs have already been re-swept.
+
 ## Phase-2 plan pin
 
 `governance/plan2-manifest.json` pins the two private phase-2 plan documents by digest (plan2:D-91, plan2:A0A-14). It holds ids, digests, sizes, dates and a numeric account id, never text.
@@ -550,6 +573,54 @@ Reference pre-release measurement (recorded on base commit `a898266cfbb66e5f6d95
 - Measured corpus: `1,000` distinct skills (`distinct_contents=1000`), `1,365` CJK characters (`4,095` bytes) per skill, `85`-character (`255`-byte) query, `100` samples, `hits=1000`.
 - Latency result: `p50_ms=35.445`, `p95_ms=38.172`, `p99_ms=39.07`, `max_ms=39.234`, `thresholds_met=true`.
 
+## Pre-release target-decoupling cross-build check
+
+Regular `cargo test` verifies the source-file pins (`target`, `generator`, `oracle`) and altered-snapshot refusal within one build, while cross-build report re-verification across unrelated source and workspace changes runs via `.github/workflows/target-decoupling-manual.yml` and `scripts/check_target_decoupling.py` (plan2:D-97, plan2:H2-14). Those cross-build steps do not run in CI; operators execute them manually during real-machine release acceptance and retain the verification output.
+
+### When required
+
+Run this check before cutting a release and whenever a change touches any path listed by `python3 scripts/check_target_decoupling.py --help` (`TRIGGER_PATHS`).
+
+### GitHub Actions manual workflow procedure
+
+1. Trigger `.github/workflows/target-decoupling-manual.yml` against the exact 40-character commit SHA (leave `only_case` blank for a full pre-release run; use `-f only_case=<case>` only when diagnosing a single case):
+
+   ```bash
+   gh workflow run target-decoupling-manual.yml -f rev=<40-char-commit-sha>
+   ```
+
+2. Wait for the run to finish and download its uploaded evidence artifact (`target-decoupling-manifest-<run-id>-<attempt>`):
+
+   ```bash
+   gh run list --workflow target-decoupling-manual.yml --limit 5
+   gh run view <run-id> --exit-status
+   gh run download <run-id> -n target-decoupling-manifest-<run-id>-1 -D ./decoupling-evidence
+   ```
+
+3. Verify the downloaded evidence directory `./decoupling-evidence` from the parent directory where `gh run download` was run (the manifest entries carry the `decoupling-evidence/` path prefix):
+   - `sha256sum -c decoupling-evidence/SHA256SUMS` exits `0` for both `decoupling-evidence/manifest.json` and `decoupling-evidence/results.txt`.
+   - `manifest.json` records `"source_commit": "<40-char-commit-sha>"`, `"only_case": null`, `"exit_code": 0`, and `"case_results"` equal to the nine lines in `results.txt`:
+     - `ok: build`
+     - `ok: hosts`
+     - `ok: storage`
+     - `ok: member`
+     - `ok: snapshot-extra`
+     - `ok: snapshot-reorder`
+     - `ok: pin-target`
+     - `ok: pin-generator`
+     - `ok: pin-oracle`
+
+### Local offline verification
+
+On a non-root machine with the pinned Rust toolchain (`1.98.1`), Python `3.12`, and pre-fetched locked dependencies:
+
+```bash
+cargo fetch --locked
+python3 scripts/check_target_decoupling.py . --rev <40-char-commit-sha>
+```
+
+Pass `--target-dir <path>` to place temporary Cargo build artifacts on a separate volume when local disk space is tight. A passing run exits `0` and prints the same nine `ok: <case>` lines to stdout.
+
 ## Removing, renaming, or demoting management identities
 
 - **Removing or rotating out a token does not stop already-submitted jobs:** persisted non-terminal management jobs (`queued`, `running`, or `draining`) in configured namespaces continue draining to a terminal state across restarts under their recorded `owner_actor` and `owner_role` (`plan2:AM-22`, `plan2:MT-12`). Paid jobs (such as `optimization.step` or non-loopback `service.register`) can continue spending up to their already-authorized root budget limits.
@@ -557,5 +628,4 @@ Reference pre-release measurement (recorded on base commit `a898266cfbb66e5f6d95
 - **Stopping a job after its submitter was removed or renamed:** during startup recovery, `rsia serve` prints one JSON line on `stderr` (`"event": "management_recovery_unconfigured_actor_job"`, with `namespace`, `job_id`, `owner_actor`, `owner_role`, `operation`, and `state`) for each non-terminal job whose `(namespace, owner_actor, owner_role)` is absent from the active configuration. To inspect or cancel such a job afterwards, add back an identity entry with the exact same `namespace`, `actor` name, and management `role` using a freshly generated token, restart `rsia serve`, and cancel the `job_id` recorded in the startup log.
 - **Demoting a management identity (for example, changing the same `actor` from `admin` to `evaluator`):** pre-restart jobs submitted as `admin` still drain under their persisted `admin` identity (`owner_actor` and `owner_role` remain unchanged), while the demoted `evaluator` token receives `404` on both status and cancel requests for those jobs. To stop such a job after demotion, temporarily restore the same `(namespace, actor, admin)` identity with a fresh token, restart `rsia serve`, and cancel the `job_id` from the startup log.
 - **Removing an entire namespace from configuration:** when a namespace has no remaining configured identities at all, `rsia serve` does not execute or recover jobs in that namespace. After startup recovery, `rsia serve` scans unconfigured namespaces and logs a single JSON summary line on `stderr` (`"event": "management_recovery_unconfigured_namespace_jobs"`, grouped by `namespace` and non-terminal `state`) without refusing startup. Stranded non-terminal jobs in an unconfigured namespace can block `rsia upgrade-snapshot` and, if left in `running` or `draining`, continue occupying instance-wide `ConcurrentManagementDispatch` slots until at least one identity in that namespace is added back and `rsia serve` is restarted.
-
 

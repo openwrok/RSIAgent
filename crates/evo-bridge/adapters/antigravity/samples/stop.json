@@ -1,0 +1,13 @@
+{
+  "conversationId": "agy-sample-conv-001",
+  "workspacePaths": [
+    "/tmp/sample-repo"
+  ],
+  "modelName": "auto",
+  "hookEventName": "Stop",
+  "cwd": "/tmp/sample-repo",
+  "executionNum": 1,
+  "terminationReason": "NO_TOOL_CALL",
+  "fullyIdle": true,
+  "continuationActive": false
+}

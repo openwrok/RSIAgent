@@ -71,7 +71,7 @@ def _load_proxy() -> Any:
 
 
 def _fake_secret(tag: str) -> str:
-    return "zz-test-" + hashlib.sha256(tag.encode("utf-8")).hexdigest()[:32]
+    return "rsia-loopback-placeholder-" + hashlib.sha256(tag.encode("utf-8")).hexdigest()[:32]
 
 
 def _default_registration_prices() -> dict[str, Any]:
@@ -5203,6 +5203,159 @@ class FollowUpHardeningProxyTests(unittest.TestCase):
                 f"http_server.{op_name}",
             )
             srv.server_close()
+
+    def test_loopback_upstream_refuses_non_placeholder_credential_with_zero_requests(self) -> None:
+        """Loopback model_endpoint accepts only omitted credential or rsia-loopback-placeholder-*; real-looking keys refuse at construction with 0 requests (plan2:P0-5, plan2:LC-02a)."""
+        self.assertEqual(
+            self.mp.LOOPBACK_CREDENTIAL_PLACEHOLDER_PREFIX,
+            "rsia-loopback-placeholder-",
+        )
+        upstream_hits: list[dict[str, str]] = []
+
+        class _LoopbackSink(BaseHTTPRequestHandler):
+            def log_message(self, _fmt: str, *_args: Any) -> None:
+                return
+
+            def do_POST(self) -> None:  # noqa: N802
+                n = int(self.headers.get("Content-Length", "0"))
+                if n > 0:
+                    self.rfile.read(n)
+                upstream_hits.append({k.lower(): v for k, v in self.headers.items()})
+                body = json.dumps(
+                    {
+                        "id": "msg-loop-guard",
+                        "model": "example-model-v1",
+                        "content": [{"type": "text", "text": "ok"}],
+                        "usage": {"input_tokens": 10, "output_tokens": 5},
+                    }
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _LoopbackSink)
+        port = int(srv.server_address[1])
+        thr = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        thr.start()
+        self.addCleanup(lambda: (srv.shutdown(), srv.server_close(), thr.join(timeout=2.0)))
+
+        class _AllowGate:
+            budget_line = "B-01"
+
+            def before_forward(self, _ctx: Any) -> Any:
+                return self.mp.PreForwardDecision(allowed=True)
+
+            def after_settle(self, *_args: Any, **_kwargs: Any) -> None:
+                return None
+
+        gate = _AllowGate()
+        gate.mp = self.mp  # type: ignore[attr-defined]
+        prices = self.mp.PriceSnapshot.from_dict(_default_registration_prices())
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            # 1) Loopback + real-looking / non-placeholder keys -> refused at construction, 0 requests!
+            for label, bad_key in (
+                ("provider_a_like", "sk-ant-api03-0123456789abcdef0123456789abcdef"),
+                ("provider_b_like", "sk-proj-0123456789abcdef0123456789abcdef"),
+                ("generic_test_prefix", "zz-test-0123456789abcdef"),
+                ("wrong_case_prefix", "RSIA-LOOPBACK-PLACEHOLDER-0123456789"),
+                ("leading_space_prefix", " rsia-loopback-placeholder-0123456789"),
+            ):
+                with self.subTest(bad_loopback_key=label):
+                    kpath = base / f"{label}.key"
+                    kpath.write_text(bad_key + "\n", encoding="utf-8")
+                    os.chmod(kpath, 0o600)
+                    cfg = self.mp.MeteringProxyConfig(
+                        model_endpoint=f"http://127.0.0.1:{port}/v1/messages",
+                        network_allowlist=("127.0.0.1",),
+                        prices=prices,
+                        profile_max_output_tokens=2000,
+                        bound_context=_arm_context(self.mp),
+                        dispatch_gate=gate,
+                        expected_model_version="example-model-v1",
+                        allowed_request_body_keys=_TEST_BODY_KEYS,
+                        allowed_request_headers=_TEST_REQ_HEADERS,
+                        credential_file=kpath,
+                    )
+                    with self.assertRaisesRegex(ValueError, "rsia-loopback-placeholder-"):
+                        self.mp.MeteringProxyServer(cfg)
+            self.assertEqual(upstream_hits, [], "loopback fixture must receive 0 requests on refused keys")
+
+            # 2) Loopback + omitted credential_file (None) -> allowed and injects no credential header.
+            cfg_none = self.mp.MeteringProxyConfig(
+                model_endpoint=f"http://127.0.0.1:{port}/v1/messages",
+                network_allowlist=("127.0.0.1",),
+                prices=prices,
+                profile_max_output_tokens=2000,
+                bound_context=_arm_context(self.mp),
+                dispatch_gate=gate,
+                expected_model_version="example-model-v1",
+                allowed_request_body_keys=_TEST_BODY_KEYS,
+                allowed_request_headers=_TEST_REQ_HEADERS,
+                credential_file=None,
+            )
+            p_none = self.mp.MeteringProxyServer(cfg_none)
+            p_none.start()
+            try:
+                conn = http.client.HTTPConnection("127.0.0.1", p_none.port, timeout=10)
+                try:
+                    payload = json.dumps({"model": "example-model-v1", "max_tokens": 128}).encode("utf-8")
+                    conn.putrequest("POST", "/v1/messages", skip_host=True, skip_accept_encoding=True)
+                    conn.putheader("Host", f"127.0.0.1:{port}")
+                    conn.putheader("Content-Type", "application/json")
+                    conn.putheader("Content-Length", str(len(payload)))
+                    conn.endheaders(payload)
+                    resp = conn.getresponse()
+                    resp.read()
+                    self.assertEqual(resp.status, 200)
+                finally:
+                    conn.close()
+            finally:
+                p_none.close()
+            self.assertEqual(len(upstream_hits), 1)
+            self.assertNotIn("x-api-key", upstream_hits[0])
+
+            # 3) Loopback + rsia-loopback-placeholder-* -> allowed and injects the placeholder header.
+            ph_val = "rsia-loopback-placeholder-ci-fixture-0001"
+            ph_path = base / "placeholder.key"
+            ph_path.write_text(ph_val + "\n", encoding="utf-8")
+            os.chmod(ph_path, 0o600)
+            cfg_ph = self.mp.MeteringProxyConfig(
+                model_endpoint=f"http://127.0.0.1:{port}/v1/messages",
+                network_allowlist=("127.0.0.1",),
+                prices=prices,
+                profile_max_output_tokens=2000,
+                bound_context=_arm_context(self.mp),
+                dispatch_gate=gate,
+                expected_model_version="example-model-v1",
+                allowed_request_body_keys=_TEST_BODY_KEYS,
+                allowed_request_headers=_TEST_REQ_HEADERS,
+                credential_file=ph_path,
+                credential_header="x-api-key",
+            )
+            p_ph = self.mp.MeteringProxyServer(cfg_ph)
+            p_ph.start()
+            try:
+                conn = http.client.HTTPConnection("127.0.0.1", p_ph.port, timeout=10)
+                try:
+                    payload = json.dumps({"model": "example-model-v1", "max_tokens": 128}).encode("utf-8")
+                    conn.putrequest("POST", "/v1/messages", skip_host=True, skip_accept_encoding=True)
+                    conn.putheader("Host", f"127.0.0.1:{port}")
+                    conn.putheader("Content-Type", "application/json")
+                    conn.putheader("Content-Length", str(len(payload)))
+                    conn.endheaders(payload)
+                    resp = conn.getresponse()
+                    resp.read()
+                    self.assertEqual(resp.status, 200)
+                finally:
+                    conn.close()
+            finally:
+                p_ph.close()
+            self.assertEqual(len(upstream_hits), 2)
+            self.assertEqual(upstream_hits[1].get("x-api-key"), ph_val)
 
 
 if __name__ == "__main__":

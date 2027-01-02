@@ -1,0 +1,13 @@
+{
+  "schema": "rsia.host_adapter_manifest.v1",
+  "adapter_name": "ce-05-accepts-unknown-key",
+  "recall_command": [
+    "ce-05-accepts-unknown-key",
+    "recall"
+  ],
+  "capture_command": [
+    "ce-05-accepts-unknown-key",
+    "capture"
+  ],
+  "mcp_client": true
+}

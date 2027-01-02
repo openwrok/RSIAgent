@@ -1,0 +1,12 @@
+{
+  "sessionID": "oc-sample-session-001",
+  "cwd": "/tmp/sample-repo",
+  "tool": "bash",
+  "callID": "call_oc_99",
+  "args": {
+    "command": "cargo test --lib"
+  },
+  "title": "cargo test",
+  "output": "output without metadata exit code or error indicator",
+  "metadata": {}
+}

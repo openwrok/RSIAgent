@@ -1,0 +1,13 @@
+{
+  "session_id": "cc-sample-session-001",
+  "hook_event_name": "PostToolUse",
+  "cwd": "/tmp/sample-repo",
+  "tool_name": "WebFetch",
+  "tool_use_id": "toolu_cc_06",
+  "tool_input": {
+    "url": "https://example.invalid/docs"
+  },
+  "tool_response": {
+    "stdout": "ok"
+  }
+}

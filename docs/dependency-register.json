@@ -221,6 +221,38 @@
             "syntax"
           ],
           "kind": "regular",
+          "manifest": "crates/evo-core/Cargo.toml",
+          "target": null,
+          "workspace_declaration": null
+        },
+        {
+          "alias": "regex-automata",
+          "declaration": {
+            "default-features": false,
+            "features": [
+              "std",
+              "syntax",
+              "meta",
+              "nfa-pikevm",
+              "nfa-backtrack",
+              "dfa-onepass",
+              "hybrid",
+              "perf-literal"
+            ],
+            "version": "=0.4.18"
+          },
+          "default_features": false,
+          "features": [
+            "dfa-onepass",
+            "hybrid",
+            "meta",
+            "nfa-backtrack",
+            "nfa-pikevm",
+            "perf-literal",
+            "std",
+            "syntax"
+          ],
+          "kind": "regular",
           "manifest": "crates/evo-engine/Cargo.toml",
           "target": null,
           "workspace_declaration": null
@@ -1317,6 +1349,37 @@
       "version": "0.7.19"
     },
     {
+      "alternative": "Shelling out to Python tomllib from Rust tests without in-process Rust AST structural checks.",
+      "checksum": "cd87a5cdd6ffab733b2f74bc4fd7ee5fff6634124999ac278c35fc78c6120148",
+      "consumers": [
+        {
+          "alias": "toml",
+          "declaration": "0.8",
+          "default_features": true,
+          "features": [],
+          "kind": "dev",
+          "manifest": "apps/rsia/Cargo.toml",
+          "target": null,
+          "workspace_declaration": null
+        },
+        {
+          "alias": "toml",
+          "declaration": "0.8",
+          "default_features": true,
+          "features": [],
+          "kind": "dev",
+          "manifest": "crates/evo-bridge/Cargo.toml",
+          "target": null,
+          "workspace_declaration": null
+        }
+      ],
+      "license": "MIT OR Apache-2.0",
+      "name": "toml",
+      "purpose": "Parse generated Codex MCP TOML fragments into structured tables in unit and CLI tests (plan2:MT-18).",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.8.20"
+    },
+    {
       "alternative": "Use explicit service wrappers preserving admission and limit behavior.",
       "checksum": "ebe5ef63511595f1344e2d5cfa636d973292adc0eec1f0ad45fae9f0851ab1d4",
       "consumers": [
@@ -1479,7 +1542,7 @@
           "default_features": true,
           "features": [],
           "kind": "regular",
-          "manifest": "crates/evo-bridge/Cargo.toml",
+          "manifest": "crates/evo-core/Cargo.toml",
           "target": null,
           "workspace_declaration": null
         },
@@ -1551,14 +1614,14 @@
     }
   ],
   "inputs": {
-    "cargo_lock_sha256": "7e7ca587576e07cd1ae589a49ab968c1e84b1eeb26906fd7bda168480f1b6b30",
+    "cargo_lock_sha256": "06327c0884f7c57367c43b2bb61eaabaf80789885b406cdf55269378d5cf0fec",
     "manifests": {
       "Cargo.toml": "2694682937a02cc7b0a76b7ced7a72bf5dcb1a2a61068e9d12b2dd3b8ec97c70",
       "apps/rsia-bench/Cargo.toml": "cdbe6d5a83c9db70671cf446f65779cb400792900aeb9a04415e3bdafe8c4196",
-      "apps/rsia/Cargo.toml": "709d1d9fdd4355b78f61428ee05aa9c154e2ee1549e297fe186dc96a9d9a5912",
-      "crates/evo-bridge/Cargo.toml": "feb75b357bc0142ee65a982b9e42b47257eebadc4c35a68cd7971fcc0fe6105a",
-      "crates/evo-core/Cargo.toml": "bf2c9237315c47fb7c2e655e33ad18e8834dbbd8a0b3dfe94dbfd036aae66e90",
-      "crates/evo-engine/Cargo.toml": "eefb82a04e894b482b54255dddc5b6cc65f1930e3ff19be6a8ce22a6390e39c2",
+      "apps/rsia/Cargo.toml": "b51dd91fb1953a7646aa3f0201edea8e77495fc017106363689298017170565a",
+      "crates/evo-bridge/Cargo.toml": "6c066cbd4ac44b082898547afb42cc4d2faee30e6afc264bb55dbd6340fd93c7",
+      "crates/evo-core/Cargo.toml": "1ddc315ce69fe8edae5f0e5eb866767d168c24e990f22efdc5ce63dc99941878",
+      "crates/evo-engine/Cargo.toml": "0435c7dd62de65fbf80c06632307a304fcf0e8265e6cdd6f5ceef91f9e3504c0",
       "crates/evo-http/Cargo.toml": "d75104c7dc6eb959f820df2c40e5d470166fe003fc2d4cdd3086bf90f463dc68",
       "crates/evo-mcp-schema/Cargo.toml": "3d410d4f3b0a2c01fa65f3cb5172de9f83612ff3d4a0e78e90588b2fdcc08821",
       "crates/evo-mcp/Cargo.toml": "c2b9950af91ececea3a9ccdc5f051c2308552f7cdc208f5f192a7ed9a7c4c680",
@@ -1734,6 +1797,23 @@
           "features": [],
           "kind": "regular",
           "manifest": "apps/rsia/Cargo.toml",
+          "target": null,
+          "workspace_declaration": null
+        },
+        {
+          "alias": "evo-engine",
+          "declaration": {
+            "features": [
+              "test-seams"
+            ],
+            "path": "."
+          },
+          "default_features": true,
+          "features": [
+            "test-seams"
+          ],
+          "kind": "dev",
+          "manifest": "crates/evo-engine/Cargo.toml",
           "target": null,
           "workspace_declaration": null
         },
@@ -1949,7 +2029,7 @@
       "version": "0.2.0"
     }
   ],
-  "inventory_sha256": "e49be40e1d0349afd116274538e753741797a2362f5f2eb851e0983cf9cdb607",
+  "inventory_sha256": "8cac39600206e26d6564e326b10c038772aad7e973a9f576e821e5e5adebf15b",
   "legacy_license_exceptions": {
     "Apache-2.0/MIT": [
       {

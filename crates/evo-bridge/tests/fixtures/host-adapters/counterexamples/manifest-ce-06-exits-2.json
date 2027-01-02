@@ -1,0 +1,13 @@
+{
+  "schema": "rsia.host_adapter_manifest.v1",
+  "adapter_name": "ce-06-exits-2",
+  "recall_command": [
+    "ce-06-exits-2",
+    "recall"
+  ],
+  "capture_command": [
+    "ce-06-exits-2",
+    "capture"
+  ],
+  "mcp_client": true
+}

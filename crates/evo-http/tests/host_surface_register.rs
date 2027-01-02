@@ -722,6 +722,14 @@ async fn prepare_config_table_wires_certifications_and_never_selects_expired_cla
     };
     assert_eq!(snap["host_surface_id"], "hc-a-certified-first");
     assert_eq!(snap["system_snapshot"]["host_version"], "1.0.0");
+    assert!(
+        !resp["limitations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "uncertified_host"),
+        "MT-07: certified hc-a must NOT emit uncertified_host: {resp}"
+    );
 
     let (status, resp) = send(
         &app_active,
@@ -732,6 +740,14 @@ async fn prepare_config_table_wires_certifications_and_never_selects_expired_cla
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{resp}");
+    assert!(
+        !resp["limitations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "uncertified_host"),
+        "MT-07: certified claude-code must NOT emit uncertified_host: {resp}"
+    );
     let snap: Value = {
         let mut s = store_active.session().await.unwrap();
         let v = s
@@ -850,6 +866,14 @@ async fn prepare_config_table_wires_certifications_and_never_selects_expired_cla
     };
     assert_eq!(snap["host_surface_id"], "hc-a-uncertified-fallback");
     assert_eq!(snap["system_snapshot"]["host_version"], "2.0.0");
+    assert!(
+        resp["limitations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "uncertified_host"),
+        "MT-07: registered-only uncertified hc-a fallback must emit uncertified_host: {resp}"
+    );
 
     for (tok, expected_surf, expected_host) in [
         (
@@ -861,6 +885,14 @@ async fn prepare_config_table_wires_certifications_and_never_selects_expired_cla
     ] {
         let (status, resp) = send(&app_expired, "POST", "/v1/tools/prepare", tok, &prep_body).await;
         assert_eq!(status, StatusCode::OK, "{resp}");
+        assert!(
+            resp["limitations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == "uncertified_host"),
+            "MT-07: expired claude-code gateway fallback must emit uncertified_host: {resp}"
+        );
         let snap: Value = {
             let mut s = store_expired.session().await.unwrap();
             let v = s
@@ -881,6 +913,294 @@ async fn prepare_config_table_wires_certifications_and_never_selects_expired_cla
         assert_eq!(snap["system_snapshot"]["host_id"], expected_host);
     }
     store_expired.close().await;
+}
+
+/// Short-TTL certification expiry on an isolated disposable DB automatically
+/// reverts `PrepareConfig` from the certified registered surface back to the
+/// unregistered gateway column and re-emits `uncertified_host` in-process with
+/// zero hot-path audit scans (plan2:MT-07, plan2:B0-07, plan2:MT-21).
+#[tokio::test]
+async fn mt07_short_ttl_certification_expiry_reverts_prepare_config_and_reemits_uncertified_host_in_process()
+ {
+    const TOK_HCA_HTTP: &str = "tok_short_ttl_hca_http_0123456789abcdef";
+    const TOK_CLAUDE_HTTP: &str = "tok_short_ttl_claude_http_0123456789abc";
+
+    let dir = tempfile::Builder::new()
+        .permissions(Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    let db = dir.path().canonicalize().unwrap().join("short-ttl.sqlite3");
+    write_0600(&db, b"");
+    let store = Store::open(&db).await.unwrap();
+    let ns = "mt07-short-ttl";
+    let admin = Context::new(ns, "service-admin", Role::Admin).unwrap();
+    let reg = registration();
+
+    for (surf_id, host_id) in [
+        (HTTP_GATEWAY_SURFACE_ID, HTTP_GATEWAY_HOST_ID),
+        (MCP_GATEWAY_SURFACE_ID, MCP_GATEWAY_HOST_ID),
+    ] {
+        register_reviewed_host_surface_json(
+            &admin,
+            &store,
+            surf_id,
+            &serde_json::to_string(&source_envelope(host_id, "1.0.0")).unwrap(),
+            reg.clone(),
+            None,
+        )
+        .await
+        .unwrap();
+    }
+
+    // Register a genuine 90-day Admin-witnessed certification whose validity
+    // window began 90 days ago minus 2 seconds, so it is active right now and
+    // expires in 2 seconds in the SAME process without clock or DB tampering.
+    let now = store.now().unwrap();
+    let expires_unix = now + 2;
+    let claude_src = source_envelope("claude-code", "2.1.3");
+    let cert = certification(
+        &claude_src,
+        &reg,
+        1,
+        expires_unix - 90 * DAY + 60,
+        ApprovalPresence::Unenforced,
+    );
+    register_certified_host_surface_json(
+        &admin,
+        &store,
+        "claude-short-ttl",
+        &serde_json::to_string(&claude_src).unwrap(),
+        reg.clone(),
+        None,
+        &serde_json::to_string(&cert).unwrap(),
+        ApprovalPresence::Unenforced,
+    )
+    .await
+    .unwrap();
+
+    // Also register an uncertified non-claude surface (no certification record at all).
+    register_reviewed_host_surface_json(
+        &admin,
+        &store,
+        "hc-a-uncertified-only",
+        &serde_json::to_string(&source_envelope("hc-a", "1.0.0")).unwrap(),
+        reg.clone(),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let f_hca = dir.path().join("hca-http.tok");
+    let f_claude = dir.path().join("claude-http.tok");
+    write_0600(&f_hca, TOK_HCA_HTTP.as_bytes());
+    write_0600(&f_claude, TOK_CLAUDE_HTTP.as_bytes());
+    let id_file = dir.path().join("identities.json");
+    write_0600(
+        &id_file,
+        serde_json::to_string(&json!({
+            "schema": IDENTITIES_SCHEMA_V1,
+            "namespace": ns,
+            "identities": [
+                {"role": "agent", "actor": "hca-http", "host_class": "hc-a", "ingress": "http", "token_file": f_hca.to_str().unwrap()},
+                {"role": "agent", "actor": "claude-http", "host_class": "claude-code", "ingress": "http", "token_file": f_claude.to_str().unwrap()},
+            ]
+        }))
+        .unwrap()
+        .as_bytes(),
+    );
+    let auth = load_serve_auth_registry_with_euid(
+        &ServeAuthEnv {
+            identities_file: Some(id_file.into_os_string()),
+            admin_token: Some(ADMIN_TOKEN.into()),
+            ..ServeAuthEnv::default()
+        },
+        ns,
+        "http-agent",
+        "evaluator",
+        current_effective_uid().unwrap(),
+    )
+    .unwrap();
+    let pairs = auth.agent_host_ingress_pairs();
+    let table = PrepareConfigTable::build_from_store(&admin, &store, "default", &pairs)
+        .await
+        .unwrap();
+    let scans_after_build = store.host_surface_audit_scan_count();
+    let fs_read = BTreeSet::from(["fs_read".to_string()]);
+    let legacy = HostPrepareConfig {
+        profile_id: "default".into(),
+        system_snapshot: SystemSnapshot {
+            schema_version: "rsia.system_snapshot.v2".into(),
+            profile_id: "default".into(),
+            host_id: HTTP_GATEWAY_HOST_ID.into(),
+            host_version: "1.0.0".into(),
+            model_id: "disabled".into(),
+            tools: vec![],
+            mandatory_context_digest: hash(REFERENCE_MANDATORY_CONTEXT_INPUT),
+        },
+        host_surface_id: HTTP_GATEWAY_SURFACE_ID.into(),
+        host_capabilities: HostCapabilities {
+            available: fs_read.clone(),
+            granted: fs_read,
+        },
+        evolution_enabled: true,
+        capability_level: CapabilityLevel::ToolOnly,
+    };
+    let host = Context::new(ns, GATEWAY_HOST_ACTOR, Role::Host).unwrap();
+    let management =
+        ManagementDispatcher::new(store.clone(), auth.management_contexts().unwrap()).unwrap();
+    let state = HttpState {
+        service: HostService::new(store.clone(), host).unwrap(),
+        prepare_config: CompleteHostPrepareConfig::from_producer(
+            &legacy,
+            typed_route_tool_source().unwrap(),
+        )
+        .unwrap(),
+        management,
+        auth,
+    };
+    let app =
+        router_with_health_and_prepare_configs(state, HealthControl::new(), Some(table.clone()));
+
+    // 1. Registered uncertified non-claude host_class emits uncertified_host immediately.
+    let (status, resp_hca) = send(
+        &app,
+        "POST",
+        "/v1/tools/prepare",
+        TOK_HCA_HTTP,
+        &json!({
+            "request_key": "short-ttl-hca-uncert",
+            "goal": "uncertified non-claude host",
+            "capabilities": ["fs_read"]
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{resp_hca}");
+    assert_eq!(resp_hca["run"]["host_registration"], "registered");
+    assert!(
+        resp_hca["limitations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "uncertified_host"),
+        "registered-only uncertified hc-a must carry uncertified_host: {resp_hca}"
+    );
+
+    // 2. Before TTL expiry: certified claude-code uses registered surface and omits uncertified_host.
+    let (status, resp_before) = send(
+        &app,
+        "POST",
+        "/v1/tools/prepare",
+        TOK_CLAUDE_HTTP,
+        &json!({
+            "request_key": "short-ttl-before-expiry",
+            "goal": "certified before expiry",
+            "capabilities": ["fs_read"]
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{resp_before}");
+    assert_eq!(resp_before["run"]["host_registration"], "registered");
+    assert!(
+        !resp_before["limitations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "uncertified_host"),
+        "certified claude-code before expiry must NOT emit uncertified_host: {resp_before}"
+    );
+    let snap_before: Value = {
+        let mut s = store.session().await.unwrap();
+        let v = s
+            .need(
+                &admin,
+                "artifact",
+                resp_before["run"]["snapshot_id"].as_str().unwrap(),
+            )
+            .await
+            .unwrap();
+        s.commit().await.unwrap();
+        v
+    };
+    assert_eq!(snap_before["host_surface_id"], "claude-short-ttl");
+    assert_eq!(snap_before["system_snapshot"]["host_id"], "claude-code");
+    let snap_map_before = table.entries_snapshot();
+    assert_eq!(
+        snap_map_before
+            .get(&("claude-code".to_owned(), "http".to_owned()))
+            .unwrap()
+            .host_surface_id,
+        "claude-short-ttl"
+    );
+    assert_eq!(
+        table.get_entry("claude-code", "http").unwrap().1,
+        evo_core::HostRegistration::Registered
+    );
+
+    // 3. Wait past the 2-second TTL in the SAME process (zero restart, zero refresh calls).
+    while store.now().unwrap() < expires_unix {
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    }
+
+    let (status, resp_after) = send(
+        &app,
+        "POST",
+        "/v1/tools/prepare",
+        TOK_CLAUDE_HTTP,
+        &json!({
+            "request_key": "short-ttl-after-expiry",
+            "goal": "reverted after expiry",
+            "capabilities": ["fs_read"]
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{resp_after}");
+    assert_eq!(resp_after["run"]["host_registration"], "unregistered");
+    assert!(
+        resp_after["limitations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "uncertified_host"),
+        "expired claude-code must automatically re-emit uncertified_host: {resp_after}"
+    );
+    let snap_after: Value = {
+        let mut s = store.session().await.unwrap();
+        let v = s
+            .need(
+                &admin,
+                "artifact",
+                resp_after["run"]["snapshot_id"].as_str().unwrap(),
+            )
+            .await
+            .unwrap();
+        s.commit().await.unwrap();
+        v
+    };
+    assert_eq!(snap_after["host_surface_id"], HTTP_GATEWAY_SURFACE_ID);
+    assert_eq!(
+        snap_after["system_snapshot"]["host_id"],
+        HTTP_GATEWAY_HOST_ID
+    );
+    let snap_map_after = table.entries_snapshot();
+    assert_eq!(
+        snap_map_after
+            .get(&("claude-code".to_owned(), "http".to_owned()))
+            .unwrap()
+            .host_surface_id,
+        HTTP_GATEWAY_SURFACE_ID,
+        "entries_snapshot must align with prepare after in-process certification expiry"
+    );
+    assert_eq!(
+        table.get_entry("claude-code", "http").unwrap().1,
+        evo_core::HostRegistration::Unregistered,
+        "get_entry must align with prepare after in-process certification expiry"
+    );
+    // Hot path performed ZERO additional audit table scans (MT-21(5)).
+    assert_eq!(store.host_surface_audit_scan_count(), scans_after_build);
+    store.close().await;
 }
 
 /// Both `GET /v2/health` (`self_approval_prevented`) and

@@ -309,7 +309,7 @@ def _make_proxy_factory_and_ledger(
     dl = runner_mod.dispatch_ledger
     tmp.mkdir(parents=True, exist_ok=True)
     cred_path = tmp / "provider.key"
-    _write_0600(cred_path, b"sk-test-fixture-credential-0123456789abcdef")
+    _write_0600(cred_path, b"rsia-loopback-placeholder-fixture-0123456789abcdef")
     ledger_dir = tmp / dl.expected_dispatch_relative_dir(budget_line, registration_id)
     dispatches_path = ledger_dir / "dispatches.jsonl"
     wal_path = ledger_dir / "inflight.jsonl"
@@ -2302,7 +2302,7 @@ class RunnerAuditContractTests(unittest.TestCase):
                 agent_tok = tmp / "agent.token"
                 _write_0600(agent_tok, b"agent-tok-guard")
                 cred_file = tmp / "cred.txt"
-                _write_0600(cred_file, b"sk-test-guard")
+                _write_0600(cred_file, b"rsia-loopback-placeholder-guard")
 
                 # Tamper settled_usd_micros from 1000 to 999 in the proxy's prior dispatches.jsonl!
                 tampered_row = json.loads(clean_prior_bytes.decode("utf-8").strip())
@@ -2579,7 +2579,7 @@ class MandatoryDispatchGateEnforcementTests(unittest.TestCase):
             ledger, repo, main_sha, _auth_rel = self._make_ledger_and_repo(tmp)
             self.addCleanup(ledger.close)
             cred_file = tmp / "cred.key"
-            _write_0600(cred_file, b"sk-test-gate1")
+            _write_0600(cred_file, b"rsia-loopback-placeholder-gate1")
 
             with mock.patch.object(
                 self.runner.metering_proxy, "MeteringProxyServer", wraps=self.runner.metering_proxy.MeteringProxyServer
@@ -2693,7 +2693,7 @@ class MandatoryDispatchGateEnforcementTests(unittest.TestCase):
             ledger, repo, main_sha, _auth_rel = self._make_ledger_and_repo(tmp)
             self.addCleanup(ledger.close)
             cred_file = tmp / "cred.key"
-            _write_0600(cred_file, b"sk-test-gate2")
+            _write_0600(cred_file, b"rsia-loopback-placeholder-gate2")
             mp = self.runner.metering_proxy
             bound = mp.BoundDispatchContext(
                 budget_line="B-01",
@@ -2836,7 +2836,7 @@ class MandatoryDispatchGateEnforcementTests(unittest.TestCase):
             ledger, repo, main_sha, auth_rel = self._make_ledger_and_repo(tmp)
             self.addCleanup(ledger.close)
             cred_file = tmp / "cred.key"
-            _write_0600(cred_file, b"sk-test-gate4")
+            _write_0600(cred_file, b"rsia-loopback-placeholder-gate4")
 
             fake_validator = tmp / "fake_budget_validator.py"
             state_file = tmp / "validator_response.json"
@@ -4025,12 +4025,13 @@ class RunnerHardStopInterlockAndNoResumeTests(unittest.TestCase):
             )
             self.assertIs(p_rem.upstream_is_loopback, False)
 
-            # All 4 interlock violations -> proxy closed, PreDispatchCheckError, 0 executor calls!
+            # All 5 interlock violations -> proxy closed, PreDispatchCheckError, 0 executor calls!
             violations = [
                 ("1_non_loopback_no_bwrap", True, False, False, None, lambda _c: self.fail("must not run"), (ans_tasks[0],)),
                 ("2_non_loopback_external_executor", True, False, True, None, lambda _c: self.fail("must not run"), (ans_tasks[0],)),
                 ("3_non_loopback_unisolated_test_command", True, False, True, False, None, (test_cmd_task,)),
                 ("4_missing_upstream_is_loopback_attr", False, None, False, None, lambda _c: self.fail("must not run"), (ans_tasks[0],)),
+                ("5_non_loopback_missing_kernel_handle", True, False, True, True, None, (ans_tasks[0],)),
             ]
             for idx, (label, has_attr, is_loop, req_bwrap, req_grader_bwrap, exec_fn, stasks) in enumerate(violations):
                 with self.subTest(violation=label):
@@ -4071,31 +4072,218 @@ class RunnerHardStopInterlockAndNoResumeTests(unittest.TestCase):
                     self.assertEqual(len(proxies_made), 1)
                     self.assertTrue(proxies_made[0].closed)
 
-            # Positive control: non-loopback + require_bwrap_isolation + own run_bwrap_session + answer_file only PASSES interlock!
-            ok_proxy = _StubProxy(has_attr=True, is_loopback=False)
-            r_ok = self.runner.TwoArmRunner(
-                registration_id="reg-il-ok",
-                level="gate0",
-                eval_root=tmp / "eval-il-ok",
-                outcomes_path=tmp / "out-il-ok.jsonl",
-                transcript_manifest_path=tmp / "man-il-ok.json",
-                registration_repo_root=REPO_ROOT,
-                registration_commit=_repo_head_sha(REPO_ROOT),
-                shared_host_config_dir=cfg_dir,
-                expected_hook_config_sha256=hook_sha,
-                proxy_factory=lambda _b: ok_proxy,
-                arm_loopback_port=18978,
-                agent_token_source=agent_tok,
-                budget_line="B-01",
-                part="main",
-                c_cap_usd_micros=10_000_000,
-                price_snapshot=_sample_price_snapshot(),
-                expected_model_version="syn-model-20260101",
-                executor_fn=None,
-                require_bwrap_isolation=True,
-                bwrap_executor_argv=[sys.executable, "-c", "pass"],
+            # Positive control: non-loopback + require_bwrap_isolation + own run_bwrap_session + VerifiedKernelHandle + live child PASSES interlock!
+            # And VerifiedKernelHandle WITHOUT a running backend child MUST be refused by _check_non_loopback_interlock!
+            import contextlib, ctypes, fcntl
+
+            rb = self.runner._active_rsia_backend()
+            mig_dir = REPO_ROOT / "crates" / "evo-storage" / "migrations"
+            real_digests = {
+                m: hashlib.sha256((mig_dir / m).read_bytes()).hexdigest()
+                for m in sorted(rb.REQUIRED_KERNEL_SCHEMA_MIGRATIONS)
+            }
+            stub_health_json = json.dumps(
+                {
+                    "version": "0.2.0",
+                    "git_sha": rb.REQUIRED_KERNEL_COMMIT_SHA,
+                    "schema_digests": real_digests,
+                    "guarantee_tier": "default_local_single_tenant",
+                    "bank_epoch_id": None,
+                },
+                separators=(",", ":"),
             )
-            r_ok._check_non_loopback_interlock(ok_proxy, plan_has_test_command=False)
+            c_esc = lambda s: s.replace("\\", "\\\\").replace('"', '\\"')
+            stub_c = tmp / "rsia_interlock_stub.c"
+            stub_bin = tmp / "rsia-interlock-stub"
+            stub_c.write_text(
+                "#define _POSIX_C_SOURCE 200809L\n"
+                "#include <arpa/inet.h>\n"
+                "#include <ctype.h>\n"
+                "#include <errno.h>\n"
+                "#include <fcntl.h>\n"
+                "#include <netinet/in.h>\n"
+                "#include <signal.h>\n"
+                "#include <stdio.h>\n"
+                "#include <stdlib.h>\n"
+                "#include <string.h>\n"
+                "#include <sys/socket.h>\n"
+                "#include <unistd.h>\n"
+                "static volatile sig_atomic_t g_stop = 0;\n"
+                "static void on_sig(int s) { (void)s; g_stop = 1; }\n"
+                "static void send_json(int fd, const char *st, const char *body) {\n"
+                "  char hdr[512];\n"
+                "  size_t blen = strlen(body);\n"
+                "  int n = snprintf(hdr, sizeof(hdr), \"HTTP/1.1 %s\\r\\nContent-Type: application/json\\r\\nContent-Length: %zu\\r\\nConnection: close\\r\\n\\r\\n\", st, blen);\n"
+                "  if (n > 0) { ssize_t _w1 = write(fd, hdr, (size_t)n); (void)_w1; }\n"
+                "  ssize_t _w2 = write(fd, body, blen); (void)_w2;\n"
+                "}\n"
+                "static int check_auth(const char *req, const char *tok) {\n"
+                "  char want[256];\n"
+                "  snprintf(want, sizeof(want), \"Bearer %s\", tok);\n"
+                "  const char *p = req;\n"
+                "  while ((p = strstr(p, \"\\r\\n\")) != NULL) {\n"
+                "    p += 2;\n"
+                "    if (p[0] == '\\r' && p[1] == '\\n') break;\n"
+                "    const char *col = strchr(p, ':');\n"
+                "    const char *eol = strstr(p, \"\\r\\n\");\n"
+                "    if (!col || !eol || col > eol) continue;\n"
+                "    if ((size_t)(col - p) == 13) {\n"
+                "      char k[14];\n"
+                "      for (int i = 0; i < 13; i++) k[i] = (char)tolower((unsigned char)p[i]);\n"
+                "      k[13] = '\\0';\n"
+                "      if (strcmp(k, \"authorization\") == 0) {\n"
+                "        const char *v = col + 1;\n"
+                "        while (v < eol && (*v == ' ' || *v == '\\t')) v++;\n"
+                "        return ((size_t)(eol - v) == strlen(want) && memcmp(v, want, strlen(want)) == 0);\n"
+                "      }\n"
+                "    }\n"
+                "  }\n"
+                "  return 0;\n"
+                "}\n"
+                "int main(int argc, char **argv) {\n"
+                "  if (argc >= 2 && strcmp(argv[1], \"--version\") == 0) { puts(\"rsia 0.2.0\"); return 0; }\n"
+                "  if (argc >= 2 && strcmp(argv[1], \"mcp\") == 0) {\n"
+                "    char line[4096];\n"
+                "    while (fgets(line, sizeof(line), stdin)) {\n"
+                "      if (strstr(line, \"\\\"initialize\\\"\")) { puts(\"{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":1,\\\"result\\\":{\\\"protocolVersion\\\":\\\"2025-06-18\\\",\\\"capabilities\\\":{},\\\"serverInfo\\\":{\\\"name\\\":\\\"rsia\\\",\\\"version\\\":\\\"0.2.0\\\"}}}\"); fflush(stdout); }\n"
+                "      else if (strstr(line, \"\\\"tools/list\\\"\")) { puts(\"{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":2,\\\"result\\\":{\\\"tools\\\":[{\\\"name\\\":\\\"evo_prepare\\\"}]}}\"); fflush(stdout); }\n"
+                "    }\n"
+                "    return 0;\n"
+                "  }\n"
+                "  if (argc >= 2 && strcmp(argv[1], \"serve\") == 0) {\n"
+                "    int port = 0;\n"
+                "    const char *dbp = NULL;\n"
+                "    for (int i = 2; i + 1 < argc; i++) {\n"
+                "      if (strcmp(argv[i], \"--bind\") == 0) { const char *c = strrchr(argv[i+1], ':'); if (c) port = atoi(c + 1); }\n"
+                "      if (strcmp(argv[i], \"--data\") == 0) { dbp = argv[i+1]; }\n"
+                "    }\n"
+                "    if (dbp) { int df = open(dbp, O_CREAT | O_WRONLY, 0600); if (df >= 0) close(df); }\n"
+                "    struct sigaction sa; memset(&sa, 0, sizeof(sa)); sa.sa_handler = on_sig; sigaction(SIGTERM, &sa, NULL);\n"
+                "    const char *tok = getenv(\"RSIA_HTTP_TOKEN\"); if (!tok) tok = \"\";\n"
+                "    int sfd = socket(AF_INET, SOCK_STREAM, 0);\n"
+                "    int one = 1; setsockopt(sfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));\n"
+                "    struct sockaddr_in addr; memset(&addr, 0, sizeof(addr));\n"
+                "    addr.sin_family = AF_INET; addr.sin_port = htons((uint16_t)port); addr.sin_addr.s_addr = htonl(0x7f000001u);\n"
+                "    if (bind(sfd, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(sfd, 16) != 0) return 3;\n"
+                "    while (!g_stop) {\n"
+                "      int cfd = accept(sfd, NULL, NULL);\n"
+                "      if (cfd < 0) { if (errno == EINTR) continue; break; }\n"
+                "      char req[8192]; ssize_t n = read(cfd, req, sizeof(req) - 1);\n"
+                "      if (n > 0) {\n"
+                "        req[n] = '\\0'; char m[16] = {0}, path[256] = {0}; sscanf(req, \"%15s %255s\", m, path);\n"
+                "        if (strcmp(path, \"/healthz\") == 0) send_json(cfd, \"200 OK\", \"{\\\"ok\\\":true}\");\n"
+                "        else if (!check_auth(req, tok)) send_json(cfd, \"401 Unauthorized\", \"{\\\"error\\\":\\\"unauthorized\\\"}\");\n"
+                f"        else if (strcmp(path, \"/v1/health\") == 0) send_json(cfd, \"200 OK\", \"{c_esc(stub_health_json)}\");\n"
+                "        else send_json(cfd, \"404 Not Found\", \"{\\\"error\\\":\\\"not_found\\\"}\");\n"
+                "      }\n"
+                "      close(cfd);\n"
+                "    }\n"
+                "    close(sfd); return 0;\n"
+                "  }\n"
+                "  return 2;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["cc", "-O1", "-Wall", "-Wextra", "-o", str(stub_bin), str(stub_c)], check=True)
+            os.chmod(stub_bin, 0o755)
+            stub_sha = rb.sha256_file(stub_bin)
+
+            @contextlib.contextmanager
+            def _linux_seam() -> Any:
+                if sys.platform.startswith("linux"):
+                    yield
+                    return
+                lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+                lib.proc_pidpath.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32]
+                lib.proc_pidpath.restype = ctypes.c_int
+
+                def _mac_spawn(exec_fd: int, argv_tail: Sequence[str], *, env: Mapping[str, str], stdin: Any = subprocess.DEVNULL, stdout: Any = None, stderr: Any = None) -> subprocess.Popen[bytes]:
+                    fd_st = os.fstat(exec_fd)
+                    if not stat.S_ISREG(fd_st.st_mode) or fd_st.st_uid != os.geteuid() or stat.S_IMODE(fd_st.st_mode) != 0o500:
+                        raise rb.PaidKernelIdentityError("invalid staged fd")
+                    p_bytes = fcntl.fcntl(exec_fd, 50, b"\x00" * 1024).split(b"\x00", 1)[0]
+                    return subprocess.Popen(["rsia", *argv_tail], executable=p_bytes.decode("utf-8"), stdin=stdin, stdout=stdout, stderr=stderr, env=dict(env))
+
+                def _mac_stat_exe(pid: int) -> tuple[int, int]:
+                    buf = ctypes.create_string_buffer(4096)
+                    if lib.proc_pidpath(int(pid), buf, 4096) <= 0:
+                        raise FileNotFoundError(f"pid {pid} gone")
+                    st = os.stat(buf.value.decode("utf-8"))
+                    return int(st.st_dev), int(st.st_ino)
+
+                _MAC_ALLOWED_MAGICS = (
+                    b"\x7fELF",
+                    b"\xcf\xfa\xed\xfe",
+                    b"\xfe\xed\xfa\xcf",
+                    b"\xce\xfa\xed\xfe",
+                    b"\xca\xfe\xba\xbe",
+                )
+
+                def _mac_verify_exec_header(fd: int) -> None:
+                    magic = os.pread(fd, 4, 0)
+                    if magic not in _MAC_ALLOWED_MAGICS:
+                        raise rb.PaidKernelIdentityError(f"not native binary: {magic!r}")
+
+                def _mac_verify_sock_owner(pid: int, port: int, **_kw: Any) -> None:
+                    os.kill(int(pid), 0)
+                    if not (1 <= int(port) <= 65535):
+                        raise rb.PaidKernelIdentityError("invalid port")
+
+                with (
+                    mock.patch.object(sys, "platform", "linux"),
+                    mock.patch.object(rb, "_spawn_from_exec_fd", _mac_spawn),
+                    mock.patch.object(rb, "_stat_proc_pid_exe", _mac_stat_exe),
+                    mock.patch.object(rb, "_verify_elf_executable_header", _mac_verify_exec_header),
+                    mock.patch.object(rb, "_verify_listening_socket_owned_by_pid", _mac_verify_sock_owner),
+                ):
+                    yield
+
+            ok_proxy = _StubProxy(has_attr=True, is_loopback=False)
+            with _linux_seam(), mock.patch.object(rb, "REGISTERED_KERNEL_BINARY_SHA256", stub_sha):
+                il_handle = rb.verify_registered_kernel_binary_for_paid_entry(
+                    rsia_binary=stub_bin, expected_binary_sha256=stub_sha
+                )
+                try:
+                    r_ok = self.runner.TwoArmRunner(
+                        registration_id="reg-il-ok",
+                        level="gate0",
+                        eval_root=tmp / "eval-il-ok",
+                        outcomes_path=tmp / "out-il-ok.jsonl",
+                        transcript_manifest_path=tmp / "man-il-ok.json",
+                        registration_repo_root=REPO_ROOT,
+                        registration_commit=_repo_head_sha(REPO_ROOT),
+                        shared_host_config_dir=cfg_dir,
+                        expected_hook_config_sha256=hook_sha,
+                        proxy_factory=lambda _b: ok_proxy,
+                        kernel_handle=il_handle,
+                        agent_token_source=agent_tok,
+                        budget_line="B-01",
+                        part="main",
+                        c_cap_usd_micros=10_000_000,
+                        price_snapshot=_sample_price_snapshot(),
+                        expected_model_version="syn-model-20260101",
+                        executor_fn=None,
+                        require_bwrap_isolation=True,
+                        bwrap_executor_argv=[sys.executable, "-c", "pass"],
+                    )
+                    # Without a running backend child process, _check_non_loopback_interlock MUST refuse!
+                    with self.assertRaisesRegex(self.runner.PreDispatchCheckError, "live managed kernel backend"):
+                        r_ok._check_non_loopback_interlock(ok_proxy, plan_has_test_command=False)
+                    # Once a real backend child is started on the handle, _check_non_loopback_interlock PASSES!
+                    il_handle.start_arm_attempt(
+                        arm_run_id="il-attempt-0",
+                        instance_dir=tmp / "eval-il-ok" / "reg-il-ok" / "instances" / "il-attempt-0",
+                        arm="No-Mem-Matched",
+                        namespace="ns-il",
+                        actor="arm-il",
+                    )
+                    r_ok._check_non_loopback_interlock(ok_proxy, plan_has_test_command=False)
+                    # After stopping the child, _check_non_loopback_interlock MUST refuse again!
+                    il_handle.stop_arm_attempt()
+                    with self.assertRaisesRegex(self.runner.PreDispatchCheckError, "live managed kernel backend"):
+                        r_ok._check_non_loopback_interlock(ok_proxy, plan_has_test_command=False)
+                finally:
+                    il_handle.close()
 
             # Hidden-test / expected-answer mount-source disjointness (all overlap directions refused!).
             overlap_cases = [
@@ -5224,6 +5412,115 @@ class RunnerHardStopInterlockAndNoResumeTests(unittest.TestCase):
             self.assertEqual(len(res["outcomes"]), 2)
             self.assertEqual([o["probe_id"] for o in res["outcomes"]], ["p-00", "p-00"])
             self.assertEqual([o["repeat"] for o in res["outcomes"]], [0, 1])
+
+    def test_loopback_runner_marks_endpoint_class_loopback_on_rows_and_summary(self) -> None:
+        """Loopback evaluation runs stamp endpoint_class='loopback' on every outcome row and run summary (plan2:P0-5, plan2:LC-02a)."""
+        up = _FakeModelUpstream(model="syn-model-loopback-ec")
+        self.addCleanup(up.close)
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            base_commit, repo_src, _exp, tasks = self._build_answer_tasks(tmp, name="ec")
+            cfg_dir, hook_sha = _make_shared_host_config_dir(tmp)
+            agent_tok = tmp / "agent.token"
+            _write_0600(agent_tok, b"tok-ec")
+            _, _, pf, ledger, _ = _make_proxy_factory_and_ledger(
+                tmp / "l-ec",
+                runner_mod=self.runner,
+                upstream=up,
+                budget_line="B-01",
+                registration_id="reg-ec-lb",
+            )
+            self.addCleanup(ledger.close)
+            self.assertIs(pf.upstream_is_loopback, True)
+
+            def _exec_ans(ctx: Any) -> Any:
+                req = urllib.request.Request(
+                    f"{ctx.proxy_url}/v1/messages",
+                    data=json.dumps({"model": up.model, "max_tokens": 500}).encode("utf-8"),
+                    headers={
+                        "Host": f"{up.host}:{up.port}",
+                        "Content-Type": "application/json",
+                    },
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    self.assertEqual(resp.status, 200)
+                    resp.read()
+                (ctx.sandbox.worktree_dir / "ans.txt").write_text("ANSWER: ok\n", encoding="utf-8")
+                return self.runner.ExecutorSessionResult(transcript="ANSWER: ok\n", elapsed_ms=10)
+
+            outcomes_p = tmp / "out-ec" / "outcomes.jsonl"
+            manifest_p = tmp / "out-ec" / "manifest.json"
+            r = self.runner.TwoArmRunner(
+                registration_id="reg-ec-lb",
+                level="gate0",
+                eval_root=tmp / "eval-ec",
+                outcomes_path=outcomes_p,
+                transcript_manifest_path=manifest_p,
+                registration_repo_root=REPO_ROOT,
+                registration_commit=_repo_head_sha(REPO_ROOT),
+                shared_host_config_dir=cfg_dir,
+                expected_hook_config_sha256=hook_sha,
+                proxy_factory=pf,
+                arm_loopback_port=18990,
+                agent_token_source=agent_tok,
+                budget_line="B-01",
+                part="main",
+                c_cap_usd_micros=10_000_000,
+                price_snapshot=_sample_price_snapshot(),
+                expected_model_version=up.model,
+                executor_fn=_exec_ans,
+            )
+            spec = self.runner.ArmRunSpec("syn/r", "c1", "No-Mem-Matched", 0, repo_src, base_commit, (tasks[0],))
+            summary = r.run_all([spec])
+            self.assertEqual(summary.get("endpoint_class"), "loopback")
+            self.assertEqual(len(summary["outcomes"]), 1)
+            self.assertEqual(summary["outcomes"][0].get("endpoint_class"), "loopback")
+            persisted = [
+                json.loads(line)
+                for line in outcomes_p.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            self.assertEqual(len(persisted), 1)
+            self.assertEqual(persisted[0].get("endpoint_class"), "loopback")
+            self.assertEqual(self.runner.validate_outcome_row(persisted[0], level="gate0"), [])
+            bad_row = dict(persisted[0], endpoint_class="bogus")
+            self.assertTrue(self.runner.validate_outcome_row(bad_row, level="gate0"))
+
+            # Non-loopback endpoints still accept real-style credentials (never blocked by loopback placeholder guard).
+            real_key_file = tmp / "real-provider.key"
+            _write_0600(real_key_file, b"sk-ant-api03-real-looking-non-loopback-key-0123456789")
+            mp = self.runner.metering_proxy
+            bound_nl = mp.BoundDispatchContext(
+                budget_line="B-01",
+                registration_id="reg-ec-lb",
+                preimage=mp.ArmRunPreimage(
+                    registration_id="reg-ec-lb",
+                    cluster_id="c1",
+                    arm="No-Mem-Matched",
+                    candidate_id=None,
+                    run_index=0,
+                    attempt_no=0,
+                ),
+                part="main",
+                attempt_no=0,
+                c_cap_usd_micros=10_000_000,
+            )
+            p_nl = mp.MeteringProxyServer(
+                mp.MeteringProxyConfig(
+                    model_endpoint="https://api.example.invalid/v1/messages",
+                    network_allowlist=("api.example.invalid",),
+                    prices=mp.PriceSnapshot.from_dict(_sample_price_snapshot()),
+                    profile_max_output_tokens=2000,
+                    bound_context=bound_nl,
+                    dispatch_gate=pf.dispatch_gate,
+                    expected_model_version=up.model,
+                    allowed_request_body_keys=("model", "max_tokens"),
+                    allowed_request_headers=("content-type",),
+                    credential_file=real_key_file,
+                )
+            )
+            self.assertIs(p_nl.upstream_is_loopback, False)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,15 @@
+{
+  "package": "@earendil-works/pi-coding-agent",
+  "version": "1.11.0",
+  "anchor": "plan2:UV-25",
+  "default_class": "other",
+  "mappings": {
+    "bash": "exec",
+    "read": "read",
+    "edit": "edit",
+    "write": "edit",
+    "grep": "search",
+    "find": "search",
+    "ls": "search"
+  }
+}

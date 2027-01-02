@@ -24,6 +24,7 @@ fn violations(package: &str, manifest: &str) -> Vec<String> {
             && match package {
                 "evo-core" => line == "test-seams = []",
                 "evo-storage" => line == "test-seams = [\"evo-core/test-seams\"]",
+                "evo-engine" => line == "test-seams = [\"evo-storage/test-seams\"]",
                 _ => false,
             };
         if !dev && !definition {
@@ -118,6 +119,7 @@ fn shipped_sources_do_not_open_a_store_with_seams() {
                 "open_with_seams",
                 "arm_post_commit_timeout",
                 "arm_after_commit_return_delay",
+                "install_snapshot_seam",
             ] {
                 assert!(!text.contains(symbol), "{relative} names {symbol}");
             }
@@ -137,6 +139,7 @@ fn shipped_sources_do_not_open_a_store_with_seams() {
             for (idx, line) in lines.iter().enumerate() {
                 if line.contains("fn arm_post_commit_timeout")
                     || line.contains("fn arm_after_commit_return_delay")
+                    || line.contains("fn install_snapshot_seam")
                 {
                     let window = lines[idx.saturating_sub(25)..idx].join("\n");
                     assert!(
@@ -151,6 +154,12 @@ fn shipped_sources_do_not_open_a_store_with_seams() {
             assert!(
                 !text.contains("Clock::injected"),
                 "{relative} names Clock::injected"
+            );
+        }
+        if relative != "crates/evo-engine/src/development.rs" {
+            assert!(
+                !text.contains("with_process_uids"),
+                "{relative} names with_process_uids"
             );
         }
     }

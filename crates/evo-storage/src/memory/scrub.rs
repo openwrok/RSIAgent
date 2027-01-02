@@ -286,9 +286,14 @@ async fn drop_postings(store: &Store) -> Result<u64> {
     }
 }
 
-/// Runs every unfinished job to its end. A failed one is retried, as an
-/// administrator's step does, and reported after the others ran.
+/// Runs every unfinished job to its end. Outdated non-`complete` jobs (such as
+/// restore-replayed jobs and half-finished legacy jobs in the backup) are first
+/// reset and stamped with the current `CLEANUP_RULES_VERSION` using the same
+/// reopen helper as startup, while older-version `complete` jobs are left for
+/// first startup (`plan2:D-124`, `plan2:AM-58`, `plan2:LC-07`). A failed job is
+/// retried, as an administrator's step does, and reported after the others ran.
 async fn finish_cleanup_jobs(store: &Store) -> Result<u64> {
+    LifecycleStore::reopen_outdated_incomplete_cleanup_jobs(store, store.now()?).await?;
     let jobs: Vec<(String, String)> = sqlx::query_as(OPEN_JOBS)
         .fetch_all(&store.pool)
         .await

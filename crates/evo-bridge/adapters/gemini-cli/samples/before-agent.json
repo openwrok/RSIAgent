@@ -1,0 +1,7 @@
+{
+  "session_id": "gemini-cli-sample-session-001",
+  "hook_event_name": "BeforeAgent",
+  "cwd": "/tmp/sample-repo",
+  "prompt": "Explain the test failure in src/lib.rs",
+  "model": "model-fixture-v1"
+}

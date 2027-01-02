@@ -1,0 +1,37 @@
+{
+  "rsiagent": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "rsia recall --tool antigravity --part all --endpoint http://127.0.0.1:7788 --token-file '/tmp/fake dir/fake agent token.txt' --state-dir '/tmp/fake dir/state'",
+        "timeout": 30
+      }
+    ],
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "rsia capture --tool antigravity --phase start --endpoint http://127.0.0.1:7788 --host-token-file '/tmp/fake dir/fake host token.txt' --state-dir '/tmp/fake dir/state'",
+        "timeout": 30
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "rsia capture --tool antigravity --phase event --endpoint http://127.0.0.1:7788 --host-token-file '/tmp/fake dir/fake host token.txt' --state-dir '/tmp/fake dir/state'",
+            "timeout": 30
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "rsia capture --tool antigravity --phase flush --endpoint http://127.0.0.1:7788 --host-token-file '/tmp/fake dir/fake host token.txt' --state-dir '/tmp/fake dir/state'",
+        "timeout": 30
+      }
+    ]
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "session_id": "codex-sample-session-001",
+  "hook_event_name": "PostToolUse",
+  "cwd": "/tmp/sample-repo",
+  "tool_name": "apply_patch",
+  "tool_use_id": "call_codex_02",
+  "tool_input": {
+    "file_path": "/tmp/sample-repo/src/parser.rs"
+  },
+  "tool_response": {
+    "success": true,
+    "stdout": "patched /tmp/sample-repo/src/parser.rs"
+  }
+}

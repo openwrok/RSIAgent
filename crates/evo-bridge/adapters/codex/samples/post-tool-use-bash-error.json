@@ -1,0 +1,14 @@
+{
+  "session_id": "codex-sample-session-001",
+  "hook_event_name": "PostToolUse",
+  "cwd": "/tmp/sample-repo",
+  "tool_name": "Bash",
+  "tool_use_id": "call_codex_01",
+  "tool_input": {
+    "command": "cargo test --lib"
+  },
+  "tool_response": {
+    "exit_code": 101,
+    "stderr": "test parser_case FAILED in /tmp/sample-repo/src/parser.rs"
+  }
+}

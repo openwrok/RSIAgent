@@ -1,0 +1,83 @@
+{
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "rsia recall --tool claude-code --part all --endpoint http://127.0.0.1:7788 --token-file '/tmp/fake dir/fake agent token.txt' --state-dir '/tmp/fake dir/state'",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "SessionStart": [
+      {
+        "matcher": "compact",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "rsia recall --tool claude-code --part all --endpoint http://127.0.0.1:7788 --token-file '/tmp/fake dir/fake agent token.txt' --state-dir '/tmp/fake dir/state'",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "startup|clear|fork",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "rsia capture --tool claude-code --phase start --endpoint http://127.0.0.1:7788 --host-token-file '/tmp/fake dir/fake host token.txt' --state-dir '/tmp/fake dir/state'",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "rsia capture --tool claude-code --phase event --endpoint http://127.0.0.1:7788 --host-token-file '/tmp/fake dir/fake host token.txt' --state-dir '/tmp/fake dir/state'",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PostToolUseFailure": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "rsia capture --tool claude-code --phase event --endpoint http://127.0.0.1:7788 --host-token-file '/tmp/fake dir/fake host token.txt' --state-dir '/tmp/fake dir/state'",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "rsia capture --tool claude-code --phase flush --endpoint http://127.0.0.1:7788 --host-token-file '/tmp/fake dir/fake host token.txt' --state-dir '/tmp/fake dir/state'",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "rsia capture --tool claude-code --phase end --endpoint http://127.0.0.1:7788 --host-token-file '/tmp/fake dir/fake host token.txt' --state-dir '/tmp/fake dir/state'",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}
