@@ -206,15 +206,16 @@ Running `scripts/restore_backup.py`:
 
 ## Fresh backup after service-run archiving
 
-Only archiving old service runs writes `rsia.service_run_archive.v1` records, which are protected
+Passing `run_archive_after_days` (`>= 30`) to `memory.cleanup.run` **irreversibly** rewrites
+eligible old service runs in place into `rsia.service_run_archive.v1` records (dropping `goal`,
+`capabilities`, `improver_version`, `status`, and `source`; no command restores an archived run
+to an active service run). Those `rsia.service_run_archive.v1` records are protected
 control-plane facts checked during restore and startup recovery (`plan2:A1-17`, `plan2:AM-50`).
-Service-run archiving has no command entry point yet: passing `run_archive_after_days` to
-`memory.cleanup.run` still returns HTTP 400 `management_operation_not_wired`, so no command
-currently produces `rsia.service_run_archive.v1` records. Once wired, in any namespace that has a
-revocation watermark in the backup, if any service run was archived after the backup,
-`scripts/restore_backup.py` and the startup recovery gate reject that backup against the newer
-trusted database (namespaces without a watermark in the backup are outside this check). Take a
-fresh backup after service-run archiving runs in a watermarked namespace.
+In any namespace that has a revocation watermark in the backup, if any service run was archived
+after the backup, `scripts/restore_backup.py` and the startup recovery gate reject that
+pre-archive backup against the newer trusted database (namespaces without a watermark in the
+backup are outside this check). Take a fresh backup after service-run archiving runs in a
+watermarked namespace.
 
 ## Memory cleanup (`memory.cleanup.run`)
 
@@ -224,7 +225,7 @@ fresh backup after service-run archiving runs in a watermarked namespace.
 - **Cross-job duplicate receipts:** The same recall receipt may appear across export files from different jobs; deduplicate exported records by `receipt_id`.
 - **Incomplete trailing line:** The last line of an export file may be incomplete; discard a trailing line that fails to parse.
 - **Leftover export file on failed job:** When a cleanup job fails and its result omits `export_file`, a file for that job id (`cleanup-<job_id>.jsonl`) may still remain under `exports/`.
-- **Unwired service-run archiving parameter:** Supplying `run_archive_after_days` currently returns HTTP 400 `management_operation_not_wired`; do not pass `run_archive_after_days` until service-run archiving is wired.
+- **Service-run archiving (`run_archive_after_days`, `plan2:A1-17`, `plan2:AM-50`, `plan2:D-84`):** Supplying `run_archive_after_days` (`>= 30`) irreversibly rewrites eligible unrevoked service runs across the namespace that are at least that many days old and neither anchored by an unexpired memory snapshot nor targeted by an incomplete revocation cleanup job into `rsia.service_run_archive.v1` records, committing in bounded `(created_at, id)` keyset pages of at most 500 runs immediately after expired snapshots are deleted and persisting `runs_archived` in the same SQLite transaction as each page. Subsequent same-key `prepare` replays, `feedback`, `propose`, session `/v1/host/trace` captures, `record_service_facts`, and new `ingest_trace` calls on an archived run return HTTP `410` `run_archived` with zero writes, while pre-archive `ingest_trace` replays still return `200` (`replayed: true`), scoped `inspect` returns `status: "archived"` without `goal`, revocation of an archived run still cleans its derived memory records and code rounds (and takes `409` precedence over `410`), and active-release `trace_content_in_use` checks and native trace export match pre-archive behavior. At the instance bound of 200,000 archived service runs, `memory.cleanup.run` with `run_archive_after_days` refuses admission with HTTP `409` `service_run_archive_capacity_exceeded` (after same-key replay); if the bound is reached mid-job, archiving stops at the remaining room, memory-record archiving still finishes, and the job ends `blocked` with `service_run_archive_capacity_exceeded`. Measured locally on macOS APFS NVMe SSD (bundled SQLite WAL `synchronous=FULL`): the release-build 200,000 archived-run count check (`the_count_at_the_instance_bound_takes`, 101 samples) took 8.87 ms median and 46.28 ms max; concurrent `ingest_trace` in-lock writes during 3 full 500-run archiving pages (1,500 archived service runs, 20 concurrent ingests) measured 0.96 ms P50, 20.67 ms P95, 20.67 ms P99, and 21.67 ms max.
 - **Concurrent writer wait during one receipt-export page:** Each receipt-cleanup page (up to 500 deleted rows) holds the single SQLite write transaction open across deleting the page from `memory_recall_receipts`, appending and `fsync`-ing `exports/cleanup-<job_id>.jsonl` and `exports/`, and committing SQLite, releasing the write lock between pages. Measured locally on macOS APFS NVMe SSD (bundled SQLite WAL `synchronous=FULL`, 10 full 500-receipt pages = 5,000 receipts without receipt items, with 90 concurrent writes), total cleanup took ~369 ms (~37 ms per full page) and concurrent writer waits were 0.12 ms median, 34.3 ms P95, and 51.4 ms max; slower rotational or network-backed storage increases per-page writer wait proportionally to `fsync` latency.
 
 ## Phase-2 plan pin

@@ -1578,7 +1578,7 @@
         "a run past the age is rewritten in place and its goal is gone",
         "younger, anchored or cleanup-pending runs are untouched"
       ],
-      "state": "planned"
+      "state": "present"
     },
     {
       "clause": "plan2:AM-50",
@@ -1589,7 +1589,7 @@
         "new work answers 410 run_archived with zero writes",
         "an earlier ingest replays its first result"
       ],
-      "state": "planned"
+      "state": "present"
     },
     {
       "clause": "plan2:AM-50",
@@ -1599,7 +1599,7 @@
       "asserts": [
         "revoking an archived run cleans its records"
       ],
-      "state": "planned"
+      "state": "present"
     },
     {
       "clause": "plan2:AM-50",

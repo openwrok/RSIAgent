@@ -191,14 +191,14 @@ class RevocationResidueDoc(unittest.TestCase):
         limits = " ".join(self.known_limits.split())
         for text in (ops, limits):
             self.assertNotIn("cleanup or", text.lower())
+            self.assertNotIn("management_operation_not_wired", text)
+            self.assertNotIn("do not pass `run_archive_after_days`", text)
             self.assertIn("`rsia.service_run_archive.v1`", text)
-            self.assertIn(
-                "passing `run_archive_after_days` to `memory.cleanup.run` still returns HTTP 400 `management_operation_not_wired`, so no command currently produces `rsia.service_run_archive.v1` records",
-                text,
-            )
+            self.assertIn("`run_archive_after_days`", text)
+            self.assertIn("irreversibl", text.lower())
             self.assertIn(
                 "in any namespace that has a revocation watermark in the backup, if any service run was archived after the backup",
-                text,
+                text.lower(),
             )
             self.assertIn(
                 "namespaces without a watermark in the backup are outside this check",
@@ -243,10 +243,14 @@ class RevocationResidueDoc(unittest.TestCase):
             "When a cleanup job fails and its result omits `export_file`, a file for that job id (`cleanup-<job_id>.jsonl`) may still remain under `exports/`",
             body,
         )
-        self.assertIn(
-            "Supplying `run_archive_after_days` currently returns HTTP 400 `management_operation_not_wired`; do not pass `run_archive_after_days` until service-run archiving is wired",
-            body,
-        )
+        self.assertNotIn("management_operation_not_wired", body)
+        self.assertNotIn("do not pass `run_archive_after_days`", body)
+        self.assertIn("`run_archive_after_days`", body)
+        self.assertIn("irreversibly rewrites", body)
+        self.assertIn("HTTP `410` `run_archived`", body)
+        self.assertIn("HTTP `409` `service_run_archive_capacity_exceeded`", body)
+        self.assertIn("8.87 ms median and 46.28 ms max", body)
+        self.assertIn("0.96 ms P50, 20.67 ms P95, 20.67 ms P99, and 21.67 ms max", body)
         self.assertIn(
             "Each receipt-cleanup page (up to 500 deleted rows) holds the single SQLite write transaction open across deleting the page from `memory_recall_receipts`, appending and `fsync`-ing `exports/cleanup-<job_id>.jsonl` and `exports/`, and committing SQLite",
             body,
