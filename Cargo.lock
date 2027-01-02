@@ -565,6 +565,7 @@ dependencies = [
  "async-trait",
  "axum",
  "evo-core",
+ "evo-engine",
  "evo-storage",
  "flate2",
  "regex-automata",

@@ -672,7 +672,7 @@ async fn five_unconfigured_cases_block_with_zero_requests_and_zero_budget_rows()
         // Before dev-profile/dev-root records and dev derivation vectors land,
         // every dev-instance v2 optimization.step submission fails closed at
         // admission with zero writes and zero spend regardless of
-        // dev_bootstrap_enabled.
+        // dev_bootstrap_enabled (an equivalent pre-admission refusal).
         let err = dispatcher
             .execute(&admin, "optimization.step", req.clone())
             .await
@@ -698,6 +698,108 @@ async fn five_unconfigured_cases_block_with_zero_requests_and_zero_budget_rows()
         assert_eq!(refusal_enabled.code, "zero_skill_bundle_missing");
         assert_eq!(total_budget_rows_at(&path).await, 0);
         assert_eq!(table.services["reflection"].count(), 0);
+
+        // Live end-to-end reachability of `verify_serve_actor_policy_in_session`
+        // (zero raw SQLite mutations): on a formal-host store, controls naming
+        // built-in dev actors or an unregistered proposer pass v2 admission and
+        // are blocked by the serve actor policy before any reservation or call.
+        let formal_table =
+            RoutingTable::named("n", "svc3b", "scoring", &ROUTED_SLOTS, 200, 1_500_000);
+        let formal = formal_world(&formal_table).await;
+        install_and_bind(&formal.store, &formal.admin, &formal_table, None).await;
+        let formal_env = formal.compiler.environment_digest.clone();
+        register_config_projection_control(
+            &formal.admin,
+            &formal.store,
+            config_control(
+                "dev-actors-on-formal",
+                "management-scope",
+                "management-root",
+                &formal_env,
+                DEV_PROPOSER,
+                DEV_EXECUTOR,
+                DEV_GRADER,
+                vec![],
+            ),
+        )
+        .await
+        .unwrap();
+        register_config_projection_control(
+            &formal.admin,
+            &formal.store,
+            config_control(
+                "unregistered-proposer-on-formal",
+                "management-scope",
+                "management-root",
+                &formal_env,
+                "unregistered-proposer",
+                FORMAL_EXECUTOR,
+                FORMAL_GRADER,
+                vec![],
+            ),
+        )
+        .await
+        .unwrap();
+        register_config_projection_control(
+            &formal.admin,
+            &formal.store,
+            config_control(
+                "wrong-executor-on-formal",
+                "management-scope",
+                "management-root",
+                &formal_env,
+                FORMAL_WORKER,
+                DEV_EXECUTOR,
+                FORMAL_GRADER,
+                vec![],
+            ),
+        )
+        .await
+        .unwrap();
+        register_config_projection_control(
+            &formal.admin,
+            &formal.store,
+            config_control(
+                "wrong-grader-on-formal",
+                "management-scope",
+                "management-root",
+                &formal_env,
+                FORMAL_WORKER,
+                FORMAL_EXECUTOR,
+                DEV_GRADER,
+                vec![],
+            ),
+        )
+        .await
+        .unwrap();
+        let formal_dispatcher = ManagementDispatcher::with_serve_optimization_runtime(
+            formal.store.clone(),
+            vec![formal.admin.clone(), eval_ctx.clone()],
+            false,
+        )
+        .unwrap();
+        for (req_key, ctl_id) in [
+            ("case-3b-dev-actors-on-formal", "dev-actors-on-formal"),
+            (
+                "case-3c-unregistered-proposer",
+                "unregistered-proposer-on-formal",
+            ),
+            ("case-3d-wrong-executor", "wrong-executor-on-formal"),
+            ("case-3e-wrong-grader", "wrong-grader-on-formal"),
+        ] {
+            let mut actor_req = formal.request.clone();
+            actor_req["request_key"] = json!(req_key);
+            actor_req["development_control_id"] = json!(ctl_id);
+            let job = run_job(&formal_dispatcher, &formal.admin, actor_req).await;
+            assert_eq!(job.state, ManagementJobState::Blocked, "{ctl_id}: {job:?}");
+            assert_eq!(
+                job.error_code.as_deref(),
+                Some("optimization_backend_unconfigured"),
+                "{ctl_id}: {job:?}"
+            );
+            assert_eq!(total_budget_rows_at(&formal.path).await, 0);
+            assert_eq!(formal_table.services["reflection"].count(), 0);
+        }
     }
 
     // Case 4: development_control_id does not exist -> refused at v2 admission with
@@ -705,6 +807,12 @@ async fn five_unconfigured_cases_block_with_zero_requests_and_zero_budget_rows()
     // zero writes (0 jobs, 0 idempotency rows, 0 audit rows, 0 budget calls, 0 fixture calls);
     // registering the control afterward and resubmitting with the exact same request_key
     // is accepted as a new request and succeeds.
+    // Note: in production, `select_evaluator -> Err(Error::NotFound)` inside
+    // `resolve_serve_optimization_runtime` is unreachable without raw SQLite deletion
+    // because v2 admission validates base control existence before writing any job,
+    // new v1 submissions without an existing job fail with 400 invalid_input, and
+    // stored control records are append-only (revocation redacts rather than deleting).
+    // That runtime defense-in-depth arm is covered directly by unit tests in dispatch.rs.
     {
         let table = RoutingTable::named("n", "svc4", "scoring", &ROUTED_SLOTS, 200, 1_500_000);
         let mut world = formal_world(&table).await;
