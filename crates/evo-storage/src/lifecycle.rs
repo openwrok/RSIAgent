@@ -1677,17 +1677,58 @@ async fn redact_late_budget_calls(
                 "source_revoked",
             )
             .await?;
-            sqlx::query(
-                "INSERT OR IGNORE INTO revoke_cleanup_frontier(
-                   namespace,job_id,node_kind,node_id
-                 ) VALUES(?,?,'artifact',?)",
-            )
-            .bind(ctx.namespace())
-            .bind(job_id)
-            .bind(reference.id)
-            .execute(&mut **tx)
-            .await
-            .map_err(internal)?;
+            match reference {
+                Some(reference) => {
+                    sqlx::query(
+                        "INSERT OR IGNORE INTO revoke_cleanup_frontier(
+                           namespace,job_id,node_kind,node_id
+                         ) VALUES(?,?,'artifact',?)",
+                    )
+                    .bind(ctx.namespace())
+                    .bind(job_id)
+                    .bind(reference.id)
+                    .execute(&mut **tx)
+                    .await
+                    .map_err(internal)?;
+                }
+                None => {
+                    mark_unknown_scope(
+                        tx,
+                        ctx,
+                        job_id,
+                        &TypedObjectRef {
+                            kind: "reservation".into(),
+                            id: call_id.clone(),
+                        },
+                        "blocked_unknown_scope:budget_call_ref_binding",
+                        now,
+                    )
+                    .await?;
+                    let inserted = sqlx::query(
+                        "INSERT OR IGNORE INTO revoke_cleanup_frontier(
+                           namespace,job_id,node_kind,node_id,expanded
+                         ) VALUES(?,?,'__oversized_budget_ref',?,1)",
+                    )
+                    .bind(ctx.namespace())
+                    .bind(job_id)
+                    .bind(&call_id)
+                    .execute(&mut **tx)
+                    .await
+                    .map_err(internal)?;
+                    if inserted.rows_affected() == 1 {
+                        sqlx::query(
+                            "UPDATE revoke_cleanup_jobs SET processed_nodes=processed_nodes+1,updated_at=?
+                             WHERE namespace=? AND job_id=?",
+                        )
+                        .bind(now)
+                        .bind(ctx.namespace())
+                        .bind(job_id)
+                        .execute(&mut **tx)
+                        .await
+                        .map_err(internal)?;
+                    }
+                }
+            }
             redacted += 1;
             progress_calls += 1;
             open = true;
@@ -2161,6 +2202,36 @@ async fn expand_frontier(
             now,
         )
         .await?;
+        return Ok(true);
+    }
+    if node_kind == "__oversized_budget_ref" {
+        mark_unknown_scope(
+            tx,
+            ctx,
+            job_id,
+            &TypedObjectRef {
+                kind: "reservation".into(),
+                id: node_id,
+            },
+            "blocked_unknown_scope:budget_call_ref_binding",
+            now,
+        )
+        .await?;
+        sqlx::query("UPDATE revoke_cleanup_frontier SET expanded=1 WHERE seq=?")
+            .bind(seq)
+            .execute(&mut **tx)
+            .await
+            .map_err(internal)?;
+        sqlx::query(
+            "UPDATE revoke_cleanup_jobs SET processed_nodes=processed_nodes+1,updated_at=?
+             WHERE namespace=? AND job_id=?",
+        )
+        .bind(now)
+        .bind(ctx.namespace())
+        .bind(job_id)
+        .execute(&mut **tx)
+        .await
+        .map_err(internal)?;
         return Ok(true);
     }
     let query_limit =
@@ -3260,17 +3331,58 @@ async fn expand_budget_scan(
                 "source_revoked",
             )
             .await?;
-            sqlx::query(
-                "INSERT OR IGNORE INTO revoke_cleanup_frontier(
-                   namespace,job_id,node_kind,node_id
-                 ) VALUES(?,?,'artifact',?)",
-            )
-            .bind(ctx.namespace())
-            .bind(job_id)
-            .bind(reference.id)
-            .execute(&mut **tx)
-            .await
-            .map_err(internal)?;
+            match reference {
+                Some(reference) => {
+                    sqlx::query(
+                        "INSERT OR IGNORE INTO revoke_cleanup_frontier(
+                           namespace,job_id,node_kind,node_id
+                         ) VALUES(?,?,'artifact',?)",
+                    )
+                    .bind(ctx.namespace())
+                    .bind(job_id)
+                    .bind(reference.id)
+                    .execute(&mut **tx)
+                    .await
+                    .map_err(internal)?;
+                }
+                None => {
+                    mark_unknown_scope(
+                        tx,
+                        ctx,
+                        job_id,
+                        &TypedObjectRef {
+                            kind: "reservation".into(),
+                            id: call_id.clone(),
+                        },
+                        "blocked_unknown_scope:budget_call_ref_binding",
+                        now,
+                    )
+                    .await?;
+                    let inserted = sqlx::query(
+                        "INSERT OR IGNORE INTO revoke_cleanup_frontier(
+                           namespace,job_id,node_kind,node_id,expanded
+                         ) VALUES(?,?,'__oversized_budget_ref',?,1)",
+                    )
+                    .bind(ctx.namespace())
+                    .bind(job_id)
+                    .bind(&call_id)
+                    .execute(&mut **tx)
+                    .await
+                    .map_err(internal)?;
+                    if inserted.rows_affected() == 1 {
+                        sqlx::query(
+                            "UPDATE revoke_cleanup_jobs SET processed_nodes=processed_nodes+1,updated_at=?
+                             WHERE namespace=? AND job_id=?",
+                        )
+                        .bind(now)
+                        .bind(ctx.namespace())
+                        .bind(job_id)
+                        .execute(&mut **tx)
+                        .await
+                        .map_err(internal)?;
+                    }
+                }
+            }
         }
     }
     if has_more {

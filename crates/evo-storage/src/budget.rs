@@ -4365,19 +4365,84 @@ async fn reserve_budget_call_with_sources_in_tx_typed(
     Ok(Ok(call))
 }
 
+/// Best-effort indexing of `rsia.budget_call_ref.v1` during revocation cleanup
+/// (`plan2:D-124`). Unlike reservation (`ensure_budget_call_ref_typed`), an
+/// oversized (> `MAX_BUDGET_CALL_REF_BYTES`) or unverifiable existing reference
+/// returns `Ok(None)` without writing an oversized artifact or aborting
+/// `cleanup_step`, allowing the caller to redact the request body and mark the
+/// cleanup job `Failed` (`blocked_unknown_scope:budget_call_ref_binding`).
 pub(crate) async fn index_budget_call_ref_in_tx(
     tx: &mut Transaction<'_, Sqlite>,
     ctx: &Context,
     billing_scope: &str,
     call_id: &str,
     source_ids: &[String],
-) -> Result<BudgetCallRef> {
+) -> Result<Option<BudgetCallRef>> {
     let source_ids = canonical_source_ids(source_ids)?;
     let call = load_call(tx, billing_scope, call_id)
         .await?
         .ok_or(Error::NotFound)?;
     require_call_access(tx, ctx, &call).await?;
-    ensure_budget_call_ref(tx, ctx, &call, &source_ids).await
+    let digest = fingerprint(&(
+        "rsia.budget_call_ref.v1",
+        ctx.namespace(),
+        &call.billing_scope,
+        &call.call_id,
+    ))?;
+    let reference = BudgetCallRef {
+        id: format!("budget-ref-{}", &digest[..32]),
+        schema_version: "rsia.budget_call_ref.v1".into(),
+        namespace: ctx.namespace().into(),
+        billing_scope: call.billing_scope.clone(),
+        call_id: call.call_id.clone(),
+        source_ids,
+    };
+    let body = serde_json::to_string(&reference).map_err(internal)?;
+    let old: Option<String> = sqlx::query_scalar(
+        "SELECT body FROM objects WHERE namespace=? AND kind='artifact' AND id=?",
+    )
+    .bind(ctx.namespace())
+    .bind(&reference.id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(internal)?;
+    if let Some(old) = old {
+        if old.len() > MAX_BUDGET_CALL_REF_BYTES {
+            return Ok(None);
+        }
+        let Ok(old_ref) = serde_json::from_str::<BudgetCallRef>(&old) else {
+            return Ok(None);
+        };
+        if old_ref != reference {
+            return Ok(None);
+        }
+        return Ok(Some(old_ref));
+    }
+    if body.len() > MAX_BUDGET_CALL_REF_BYTES {
+        return Ok(None);
+    }
+    crate::ensure_level0_revoke_watermark_for_write(tx, ctx.namespace()).await?;
+    sqlx::query("INSERT INTO objects(namespace,kind,id,owner,body) VALUES(?,'artifact',?,?,?)")
+        .bind(ctx.namespace())
+        .bind(&reference.id)
+        .bind(ctx.actor())
+        .bind(&body)
+        .execute(&mut **tx)
+        .await
+        .map_err(internal)?;
+    for source_id in &reference.source_ids {
+        sqlx::query(
+            "INSERT OR IGNORE INTO dependencies(namespace,src_kind,src_id,dst_kind,dst_id)
+             VALUES(?,'artifact',?,'run',?)",
+        )
+        .bind(ctx.namespace())
+        .bind(&reference.id)
+        .bind(source_id)
+        .execute(&mut **tx)
+        .await
+        .map_err(internal)?;
+    }
+    Ok(Some(reference))
 }
 
 pub(crate) async fn redact_budget_call_content_in_tx(
@@ -7673,6 +7738,177 @@ mod budget_call_ref_limit_tests {
         let (_, (spent, reserved_micros)) = table_row_snapshot(&store, scope).await;
         assert_eq!(spent, 12);
         assert_eq!(reserved_micros, 0);
+
+        store.close().await;
+    }
+
+    /// Replaying a reservation whose pre-existing `rsia.budget_call_ref.v1`
+    /// row in `objects` exceeds `MAX_BUDGET_CALL_REF_BYTES` must fail closed
+    /// with `Error::Internal` even when the parsed `BudgetCallRef` equals the
+    /// requested `source_ids` (pins the `old.len() > MAX_BUDGET_CALL_REF_BYTES`
+    /// guard in `ensure_budget_call_ref_typed`).
+    #[tokio::test]
+    async fn oversized_preexisting_budget_call_ref_fails_closed_on_reservation_replay() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("rsia.sqlite3")).await.unwrap();
+        let ns = "ns-old-ref-cap";
+        let scope = "scope-old-ref-cap";
+        let admin = Context::new(ns, "admin", Role::Admin).unwrap();
+        let host = Context::new(ns, "broker", Role::Host).unwrap();
+
+        store
+            .authorize_root_budget(
+                &admin,
+                &RootBudgetAuthorization {
+                    root_budget_id: "root-old-ref-cap".into(),
+                    billing_scope: scope.into(),
+                    allowed_namespaces: vec![ns.into()],
+                    currency: "USD".into(),
+                    pricing_version: "price-v1".into(),
+                    payment_subject: "payer-old-ref-cap".into(),
+                    authorization_receipt_digest: hash(b"auth-old-ref-cap"),
+                    per_call_cap_micros: 100,
+                    total_limit_micros: 1_000,
+                    created_at: 1,
+                },
+            )
+            .await
+            .unwrap();
+
+        let make_reservation = |call_id: &str| BudgetCallReservation {
+            billing_scope: scope.into(),
+            call_id: call_id.into(),
+            dispatch_group_id: "group-old-ref-cap".into(),
+            stage: BudgetStage::DevelopmentExecution,
+            actual_input_digest: hash(format!("input-{call_id}").as_bytes()),
+            max_cost_micros: 20,
+            lease_token: format!("lease-{call_id}"),
+            lease_until: 500,
+            now: 10,
+            request_artifact: None,
+        };
+
+        // Case A: whitespace-padded pre-existing JSON (262,145 bytes) matching
+        // `reference` exactly after deserialization.
+        let padded_call_id = "call-old-ref-padded";
+        let padded_sources = vec!["run-1".to_owned()];
+        let padded_req = make_reservation(padded_call_id);
+        let reserved = store
+            .reserve_budget_call_with_sources_typed(&host, &padded_req, &padded_sources)
+            .await
+            .unwrap()
+            .expect("initial small reservation succeeds");
+        assert_eq!(reserved.state, BudgetCallState::Reserved);
+
+        let padded_ref_digest =
+            fingerprint(&("rsia.budget_call_ref.v1", ns, scope, padded_call_id)).unwrap();
+        let padded_ref_id = format!("budget-ref-{}", &padded_ref_digest[..32]);
+        let original_body: String = sqlx::query_scalar(
+            "SELECT body FROM objects WHERE namespace=? AND kind='artifact' AND id=?",
+        )
+        .bind(ns)
+        .bind(&padded_ref_id)
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+        let pad_len = (MAX_BUDGET_CALL_REF_BYTES + 1).saturating_sub(original_body.len());
+        let padded_body = format!("{original_body}{}", " ".repeat(pad_len));
+        assert_eq!(padded_body.len(), MAX_BUDGET_CALL_REF_BYTES + 1);
+        sqlx::query("UPDATE objects SET body=? WHERE namespace=? AND kind='artifact' AND id=?")
+            .bind(&padded_body)
+            .bind(ns)
+            .bind(&padded_ref_id)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+
+        let replay_padded = store
+            .reserve_budget_call_with_sources_typed(&host, &padded_req, &padded_sources)
+            .await;
+        assert!(
+            matches!(replay_padded, Err(Error::Internal)),
+            "replay with oversized padded pre-existing budget_call_ref must return Err(Error::Internal), got {replay_padded:?}"
+        );
+        {
+            let mut session = store.session().await.unwrap();
+            let direct_padded = session
+                .ensure_budget_call_sources_before_dispatch(
+                    &host,
+                    scope,
+                    padded_call_id,
+                    &padded_sources,
+                )
+                .await;
+            assert!(
+                matches!(direct_padded, Err(Error::Internal)),
+                "ensure_budget_call_sources_before_dispatch must hit ensure_budget_call_ref_typed old.len() guard and return Err(Error::Internal), got {direct_padded:?}"
+            );
+            session.commit().await.unwrap();
+        }
+
+        // Case B: pre-limit oversized `BudgetCallRef` with 2,801 ~100-byte
+        // source_ids matching `reference` byte-for-byte.
+        let legacy_call_id = "call-old-ref-2801";
+        let legacy_sources: Vec<String> = (0..2_801)
+            .map(|i| format!("run-legacy-oversized-{i:04}-{}", "x".repeat(74)))
+            .collect();
+        let legacy_req = make_reservation(legacy_call_id);
+        let bare_reserved = store
+            .reserve_budget_call(&host, &legacy_req)
+            .await
+            .expect("bare reservation succeeds");
+        assert_eq!(bare_reserved.state, BudgetCallState::Reserved);
+
+        let legacy_ref_digest =
+            fingerprint(&("rsia.budget_call_ref.v1", ns, scope, legacy_call_id)).unwrap();
+        let legacy_ref_id = format!("budget-ref-{}", &legacy_ref_digest[..32]);
+        let mut sorted_legacy_sources = legacy_sources.clone();
+        sorted_legacy_sources.sort();
+        let legacy_ref = BudgetCallRef {
+            id: legacy_ref_id.clone(),
+            schema_version: "rsia.budget_call_ref.v1".into(),
+            namespace: ns.into(),
+            billing_scope: scope.into(),
+            call_id: legacy_call_id.into(),
+            source_ids: sorted_legacy_sources,
+        };
+        let legacy_body = serde_json::to_string(&legacy_ref).unwrap();
+        assert!(
+            legacy_body.len() > MAX_BUDGET_CALL_REF_BYTES,
+            "2,801-source ref must exceed MAX_BUDGET_CALL_REF_BYTES"
+        );
+        sqlx::query("INSERT INTO objects(namespace,kind,id,owner,body) VALUES(?,'artifact',?,?,?)")
+            .bind(ns)
+            .bind(&legacy_ref_id)
+            .bind(host.actor())
+            .bind(&legacy_body)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+
+        let replay_legacy = store
+            .reserve_budget_call_with_sources_typed(&host, &legacy_req, &legacy_sources)
+            .await;
+        assert!(
+            matches!(replay_legacy, Err(Error::Internal)),
+            "replay with oversized 2,801-source pre-existing budget_call_ref must return Err(Error::Internal), got {replay_legacy:?}"
+        );
+        {
+            let mut session = store.session().await.unwrap();
+            let direct_legacy = session
+                .ensure_budget_call_sources_before_dispatch(
+                    &host,
+                    scope,
+                    legacy_call_id,
+                    &legacy_sources,
+                )
+                .await;
+            assert!(
+                matches!(direct_legacy, Err(Error::Internal)),
+                "ensure_budget_call_sources_before_dispatch with oversized 2,801-source pre-existing ref must return Err(Error::Internal), got {direct_legacy:?}"
+            );
+            session.commit().await.unwrap();
+        }
 
         store.close().await;
     }
