@@ -188,6 +188,47 @@ async fn a_marked_release_candidate_proves_no_projection() {
     assert_eq!(used(&store, I::Skill).await, 2);
 }
 
+#[tokio::test]
+async fn every_release_candidate_version_takes_a_skill_slot() {
+    let (_dir, store) = database().await;
+    for (n, version) in ["v1", "v2", "v3"].into_iter().enumerate() {
+        let schema = format!("rsia.release_candidate.{version}");
+        let current = json!({"id":version,"schema_version":schema});
+        put(&store, "artifact", version, &current).await;
+        assert_eq!(used(&store, I::Skill).await, n as u64 + 1, "{version}");
+        // A marker without a finished cleanup keeps the slot.
+        let marked =
+            json!({"id":version,"schema_version":"rsia.redacted.v1","original_schema":schema});
+        put(&store, "artifact", version, &marked).await;
+        assert_eq!(used(&store, I::Skill).await, n as u64 + 1, "{version}");
+    }
+    let next = json!({"id":"v4","schema_version":"rsia.release_candidate.v4"});
+    put(&store, "artifact", "v4", &next).await;
+    assert_eq!(used(&store, I::Skill).await, 3);
+}
+
+#[tokio::test]
+async fn lawful_cleanup_frees_a_v3_candidate() {
+    let (_dir, store) = database().await;
+    source_run(&store, "source").await;
+    let candidate = json!({"id":"candidate","schema_version":"rsia.release_candidate.v3",
+        "bundle_digest":hash(b"bundle")});
+    put(&store, "artifact", "candidate", &candidate).await;
+    edge(&store, "candidate", "run", "source").await;
+    // The same identity in another namespace is a second skill, and the cleanup
+    // of this namespace leaves it alone.
+    let other = Context::new("b", "admin", Role::Admin).unwrap();
+    let mut session = store.session().await.unwrap();
+    session
+        .put(&other, "artifact", "candidate", other.actor(), &candidate)
+        .await
+        .unwrap();
+    session.commit().await.unwrap();
+    assert_eq!(used(&store, I::Skill).await, 2);
+    revoke(&store, "source").await;
+    assert_eq!(used(&store, I::Skill).await, 1);
+}
+
 /// Every field of a redaction, naming an `rsia.` schema.
 fn redaction(id: &str) -> Value {
     json!({"id":id,"schema_version":"rsia.redacted.v1","state":"source_revoked",

@@ -12,6 +12,7 @@ use std::path::PathBuf;
 const TEXT: &str = "PRIVATE-SKILL-TEXT";
 const V1: &str = "rsia.release_candidate.v1";
 const V2: &str = "rsia.release_candidate.v2";
+const V3: &str = "rsia.release_candidate.v3";
 const BUNDLE_V1: &str = "rsia.authenticated_bundle.v1";
 const BUNDLE_V3: &str = "rsia.authenticated_bundle.v3";
 
@@ -202,6 +203,7 @@ async fn every_candidate_and_bundle_version_is_cleared_by_digest_alone() {
         ("artifact", V1, BUNDLE_V1),
         ("candidate", V1, "rsia.authenticated_bundle.v2"),
         ("artifact", V2, BUNDLE_V3),
+        ("artifact", V3, BUNDLE_V3),
     ] {
         let fx = Fixture::new().await;
         fx.source("n", "S").await;
@@ -217,7 +219,12 @@ async fn every_candidate_and_bundle_version_is_cleared_by_digest_alone() {
 
 #[tokio::test]
 async fn a_failed_job_of_an_older_build_clears_the_bundle_when_resumed() {
-    for (kind, schema) in [("artifact", V1), ("candidate", V1), ("artifact", V2)] {
+    for (kind, schema) in [
+        ("artifact", V1),
+        ("candidate", V1),
+        ("artifact", V2),
+        ("artifact", V3),
+    ] {
         let fx = Fixture::new().await;
         fx.source("n", "S").await;
         fx.bundle("n", "d1", BUNDLE_V3).await;
@@ -280,7 +287,12 @@ async fn paging_and_retry_reach_bundles_behind_more_than_128_dependents() {
 #[tokio::test]
 async fn a_bundle_another_live_candidate_names_is_kept_until_the_last_one() {
     // The survivor is found by digest, whichever kind and version it has.
-    for (kind, schema) in [("artifact", V1), ("candidate", V1), ("artifact", V2)] {
+    for (kind, schema) in [
+        ("artifact", V1),
+        ("candidate", V1),
+        ("artifact", V2),
+        ("artifact", V3),
+    ] {
         for first in ["S1", "S2"] {
             let second = if first == "S1" { "S2" } else { "S1" };
             let fx = Fixture::new().await;

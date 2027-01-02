@@ -286,6 +286,115 @@ class MemoryExtractorTests(unittest.TestCase):
             app_src.write_text("fn main() {}\n", encoding="utf-8")
             self.assertEqual(extractor.check_extraction_permit_scope(tmp), [])
 
+    def test_upstream_sources_validation_accepts_repo_and_refuses_mutations(self):
+        self.assertEqual(extractor.check_upstream_sources(ROOT), [])
+        valid_text = (ROOT / extractor.UPSTREAM_SOURCES).read_text(encoding="utf-8")
+
+        def make_fixture(toml_text: str | None) -> Path:
+            td = tempfile.TemporaryDirectory()
+            self.addCleanup(td.cleanup)
+            tmp = Path(td.name)
+            (tmp / "crates/evo-storage/migrations").mkdir(parents=True)
+            (tmp / "crates/evo-storage/src/memory").mkdir(parents=True)
+            (tmp / "governance").mkdir(parents=True)
+            if toml_text is not None:
+                (tmp / extractor.UPSTREAM_SOURCES).write_text(toml_text, encoding="utf-8")
+            return tmp
+
+        # Baseline copied into isolated temp repo passes.
+        self.assertEqual(extractor.check_upstream_sources(make_fixture(valid_text)), [])
+
+        # Missing file fails closed.
+        self.assertTrue(extractor.check_upstream_sources(make_fixture(None)))
+
+        mutations = {
+            "unknown_top_level_key": valid_text + "\nextra = 1\n",
+            "missing_hy_memory": valid_text.replace('name = "Hy-Memory"', 'name = "Other"'),
+            "code_copied_true": valid_text.replace("code_copied = false", "code_copied = true"),
+            "unapproved_license": valid_text.replace('license = "Apache-2.0"', 'license = "GPL-3.0"'),
+            "bad_commit_hex": valid_text.replace(
+                'commit = "adee09a832e0791b1d1e1631cf8393af2186721a"',
+                'commit = "short"',
+            ),
+            "bad_license_sha256": valid_text.replace(
+                'license_sha256 = "cb0bf7a8bfb3d8ad32ef3f4223820ca977fa78b78828459ec30af335fb2b60dd"',
+                'license_sha256 = "not-a-sha256"',
+            ),
+            "invalid_calendar_date": valid_text.replace(
+                'commit_date = "2026-12-24"',
+                'commit_date = "2026-02-30"',
+            ),
+            "non_https_repository": valid_text.replace(
+                'repository = "https://github.com/Tencent-Hunyuan/Hy-Memory"',
+                'repository = "http://github.com/Tencent-Hunyuan/Hy-Memory"',
+            ),
+            "missing_used_in_dir": valid_text.replace(
+                '"crates/evo-storage/src/memory/"',
+                '"crates/evo-storage/src/missing/"',
+            ),
+            "traversal_in_used_in": valid_text.replace(
+                '"crates/evo-storage/src/memory/"',
+                '"../outside/"',
+            ),
+            "traversal_in_mechanism_path": valid_text.replace(
+                'path = "hy_memory/coding/preproc.py"',
+                'path = "../escape.py"',
+            ),
+            "bad_mechanism_blob": valid_text.replace(
+                'blob = "260bd714099bd6dc8205c457f5fcc0d3c1977ecd"',
+                'blob = "ABCDEF"',
+            ),
+            "empty_taken": valid_text.replace(
+                'taken = "A thread of numbered rounds, each with its patch."',
+                'taken = "   "',
+            ),
+            "empty_differs": valid_text.replace(
+                'differs = "Upstream shortens tool results and passes them to a model. Here no model is called."',
+                'differs = ""',
+            ),
+            "wrong_anchor": valid_text.replace('anchor = "plan2:AM-18"', 'anchor = "plan2:AM-99"'),
+            "syntactically_valid_commit_drift": valid_text.replace(
+                'commit = "adee09a832e0791b1d1e1631cf8393af2186721a"',
+                'commit = "1111111111111111111111111111111111111111"',
+            ),
+            "syntactically_valid_first_public_commit_drift": valid_text.replace(
+                'first_public_commit = "fba347ad8d04eefbc51a466fa4cbd7d4e1936109"',
+                'first_public_commit = "2222222222222222222222222222222222222222"',
+            ),
+            "syntactically_valid_license_blob_drift": valid_text.replace(
+                'license_blob = "fbcfb3ce24c5eed11aebe84a37f4480bb9834c4e"',
+                'license_blob = "3333333333333333333333333333333333333333"',
+            ),
+            "syntactically_valid_license_sha256_drift": valid_text.replace(
+                'license_sha256 = "cb0bf7a8bfb3d8ad32ef3f4223820ca977fa78b78828459ec30af335fb2b60dd"',
+                'license_sha256 = "4444444444444444444444444444444444444444444444444444444444444444"',
+            ),
+            "syntactically_valid_mechanism_blob_drift": valid_text.replace(
+                'blob = "260bd714099bd6dc8205c457f5fcc0d3c1977ecd"',
+                'blob = "5555555555555555555555555555555555555555"',
+            ),
+            "deleted_mechanism_entry": valid_text.split('[[source.mechanism]]\nname = "word matching"')[0],
+            "deleted_mechanism_path": valid_text.replace(
+                '  { path = "hy_memory/coding/extractor.py", blob = "db168e00880c171a7745f56aa36507f56157ed40" },\n',
+                "",
+            ),
+            "unpinned_extra_source": valid_text
+            + '\n[[source]]\nname = "Extra"\nrepository = "https://github.com/org/extra"\n'
+            + 'commit = "1111111111111111111111111111111111111111"\ncommit_date = "2026-12-24"\n'
+            + 'first_public_commit = "1111111111111111111111111111111111111111"\n'
+            + 'license = "MIT"\nlicense_file = "LICENSE"\n'
+            + 'license_blob = "2222222222222222222222222222222222222222"\n'
+            + 'license_sha256 = "3333333333333333333333333333333333333333333333333333333333333333"\n'
+            + 'notice_file = ""\ncode_copied = false\nused_in = ["crates/evo-storage/src/memory/"]\n'
+            + 'anchor = "plan2:AM-18"\n[[source.mechanism]]\nname = "m"\n'
+            + 'paths = [{ path = "a.py", blob = "4444444444444444444444444444444444444444" }]\n'
+            + 'taken = "t"\ndiffers = "d"\n',
+        }
+        for label, broken in mutations.items():
+            with self.subTest(mutation=label):
+                errs = extractor.check_upstream_sources(make_fixture(broken))
+                self.assertTrue(errs, f"expected refusal for {label}")
+
 
 if __name__ == "__main__":
     unittest.main()
