@@ -227,6 +227,8 @@ async fn backfills_each_namespace_in_source_order_once() {
     let done = backfill_projections(&db.store).await.unwrap();
     assert_eq!(done.candidates, counts(3, 3, 0));
     assert_eq!(done.reports, counts(2, 2, 0));
+    assert_eq!(done.scanned_object_rows, 7);
+    assert_eq!(done.scanned_audit_rows, 5);
     assert!(done.untimed.is_empty() && done.report_only_digests.is_empty());
     assert!(done.unknown_candidate_versions.is_empty());
     assert_eq!(

@@ -633,6 +633,7 @@ mod tests {
             expected_parent_release_id: None,
             expected_pointer_epoch: 1,
             state: PersistentReleaseState::Active,
+            delivery_environment_digest: None,
         };
         let ptr_id = format!("profile-pointer-{profile_id}");
         let ptr = PersistentProfilePointer {
@@ -738,6 +739,322 @@ mod tests {
                 "invalid_input"
             );
         }
+
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn exact_112_byte_profile_pointer_returns_skill_and_corrupted_pointers_return_conflict() {
+        use crate::dispatch::views::execute_view;
+        use evo_storage::sqlx;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("skills-112-and-corrupt.sqlite3");
+        let store = Store::open(&db_path).await.unwrap();
+        let ro = ReadOnlyStore::from_store(&store);
+
+        let profile_112 = "p".repeat(112);
+        let pointer_112 = format!("profile-pointer-{profile_112}");
+        assert_eq!(pointer_112.len(), 128);
+        assert!(identifier(&pointer_112).is_ok());
+
+        // 1. Positive boundary case: profile_id of exactly 112 bytes (pointer_id 128 bytes)
+        // with a real valid active pointer must return the active skill, not an empty page
+        // (`plan2:H1-04`, `plan2:H1-10`).
+        let content_112 = "alpha beta boundary guidance";
+        seed_profile_skill(
+            &store,
+            "ns_112_ok",
+            &profile_112,
+            "cand-112",
+            content_112,
+            false,
+        )
+        .await;
+        let vc_ok = ViewContext::new("ns_112_ok").unwrap();
+        let list_req_112 = json!({"profile_id": profile_112});
+        let list_resp = skills_list(
+            &vc_ok,
+            &ro,
+            &list_req_112,
+            list_req_112.to_string().len(),
+            1_000,
+        )
+        .await
+        .expect("112-byte profile_id with real pointer must succeed in skills_list");
+        let list_items = list_resp["items"].as_array().unwrap();
+        assert_eq!(list_items.len(), 1, "expected 1 item, got {list_resp}");
+        assert_eq!(list_items[0]["skill_id"], "cand-112");
+        assert_eq!(list_items[0]["digest"], hash(content_112.as_bytes()));
+
+        let search_req_112 = json!({"profile_id": profile_112, "query": "alpha boundary"});
+        let search_resp = skills_search(
+            &vc_ok,
+            &ro,
+            &search_req_112,
+            search_req_112.to_string().len(),
+            1_000,
+        )
+        .await
+        .expect("112-byte profile_id with real pointer must succeed in skills_search");
+        let search_items = search_resp["items"].as_array().unwrap();
+        assert_eq!(search_items.len(), 1, "expected 1 item, got {search_resp}");
+        assert_eq!(search_items[0]["skill_id"], "cand-112");
+        assert_eq!(search_items[0]["score"], 2);
+
+        let via_exec = execute_view(
+            &vc_ok,
+            &ro,
+            "view.skills.list",
+            &list_req_112,
+            list_req_112.to_string().len(),
+            1_000,
+        )
+        .await
+        .unwrap();
+        assert_eq!(via_exec["items"].as_array().unwrap().len(), 1);
+
+        // Helper asserting both direct handlers and `execute_view` reject a corrupted pointer
+        // with `Error::Conflict` (HTTP 409) and never fall back to an empty page.
+        async fn assert_corrupt_pointer_conflicts(
+            ro: &ReadOnlyStore,
+            ns: &str,
+            profile_id: &str,
+            label: &str,
+        ) {
+            let vc = ViewContext::new(ns).unwrap();
+            let list_req = json!({"profile_id": profile_id});
+            let list_err = skills_list(&vc, ro, &list_req, list_req.to_string().len(), 1_000)
+                .await
+                .expect_err(&format!(
+                    "{label}: skills_list must fail with Conflict, not return an empty page"
+                ));
+            assert!(
+                matches!(list_err, Error::Conflict(_)),
+                "{label}: skills_list expected Error::Conflict, got {list_err:?}"
+            );
+
+            let search_req = json!({"profile_id": profile_id, "query": "alpha"});
+            let search_err =
+                skills_search(&vc, ro, &search_req, search_req.to_string().len(), 1_000)
+                    .await
+                    .expect_err(&format!(
+                        "{label}: skills_search must fail with Conflict, not return an empty page"
+                    ));
+            assert!(
+                matches!(search_err, Error::Conflict(_)),
+                "{label}: skills_search expected Error::Conflict, got {search_err:?}"
+            );
+
+            for (op, req) in [
+                ("view.skills.list", list_req),
+                ("view.skills.search", search_req),
+            ] {
+                let err = execute_view(&vc, ro, op, &req, req.to_string().len(), 1_000)
+                    .await
+                    .expect_err(&format!(
+                        "{label}: execute_view({op}) must fail with Conflict, not empty page"
+                    ));
+                assert!(
+                    matches!(err, Error::Conflict(_)),
+                    "{label}: execute_view({op}) expected Error::Conflict, got {err:?}"
+                );
+            }
+        }
+
+        // 2a. Corrupted raw JSON body in `objects` (malformed JSON) on 112-byte profile_id.
+        seed_profile_skill(
+            &store,
+            "ns_112_bad_raw",
+            &profile_112,
+            "cand-112-raw",
+            content_112,
+            false,
+        )
+        .await;
+        // 2b. Non-strict duplicate-key raw JSON in `objects` on 112-byte profile_id.
+        seed_profile_skill(
+            &store,
+            "ns_112_dup_raw",
+            &profile_112,
+            "cand-112-dup",
+            content_112,
+            false,
+        )
+        .await;
+        // 2c. Valid strict JSON failing `PersistentProfilePointer` schema decode.
+        {
+            let admin = Context::new("ns_112_bad_schema", "admin-1", Role::Admin).unwrap();
+            let mut s = store.session().await.unwrap();
+            let bad = json!({
+                "id": pointer_112,
+                "schema_version": PROFILE_POINTER_SCHEMA,
+                "corrupt": true,
+            });
+            s.put(&admin, "pointer", &pointer_112, admin.actor(), &bad)
+                .await
+                .unwrap();
+            s.commit().await.unwrap();
+        }
+        // 2d. Decodable inactive pointer missing Admin content witness must still return 409,
+        // never an empty page.
+        {
+            let admin = Context::new("ns_112_unwitnessed", "admin-1", Role::Admin).unwrap();
+            let mut s = store.session().await.unwrap();
+            let unwitnessed = PersistentProfilePointer {
+                id: pointer_112.clone(),
+                schema_version: PROFILE_POINTER_SCHEMA.into(),
+                profile_id: profile_112.clone(),
+                active_release_id: None,
+                active_bundle_digest: None,
+                epoch: 0,
+            };
+            s.put(&admin, "pointer", &pointer_112, admin.actor(), &unwitnessed)
+                .await
+                .unwrap();
+            s.commit().await.unwrap();
+        }
+        // 2e. Witnessed pointer with mismatched `profile_id` and witnessed inactive pointer
+        // carrying an `active_bundle_digest` must both return 409, never an empty page.
+        {
+            let admin = Context::new("ns_std_mismatch", "admin-1", Role::Admin).unwrap();
+            let mut s = store.session().await.unwrap();
+            let mismatched = PersistentProfilePointer {
+                id: "profile-pointer-std-prof".into(),
+                schema_version: PROFILE_POINTER_SCHEMA.into(),
+                profile_id: "other-prof".into(),
+                active_release_id: None,
+                active_bundle_digest: None,
+                epoch: 0,
+            };
+            s.put(
+                &admin,
+                "pointer",
+                "profile-pointer-std-prof",
+                admin.actor(),
+                &mismatched,
+            )
+            .await
+            .unwrap();
+            write_witness(
+                &mut s,
+                &admin,
+                "pointer",
+                "profile-pointer-std-prof",
+                &mismatched,
+            )
+            .await;
+            s.commit().await.unwrap();
+        }
+        {
+            let admin = Context::new("ns_std_dangling_digest", "admin-1", Role::Admin).unwrap();
+            let mut s = store.session().await.unwrap();
+            let dangling = PersistentProfilePointer {
+                id: "profile-pointer-std-prof".into(),
+                schema_version: PROFILE_POINTER_SCHEMA.into(),
+                profile_id: "std-prof".into(),
+                active_release_id: None,
+                active_bundle_digest: Some(hash(b"orphan-digest")),
+                epoch: 0,
+            };
+            s.put(
+                &admin,
+                "pointer",
+                "profile-pointer-std-prof",
+                admin.actor(),
+                &dangling,
+            )
+            .await
+            .unwrap();
+            write_witness(
+                &mut s,
+                &admin,
+                "pointer",
+                "profile-pointer-std-prof",
+                &dangling,
+            )
+            .await;
+            s.commit().await.unwrap();
+        }
+
+        // Tamper raw `objects.body` for 2a and 2b directly in SQLite.
+        let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}?mode=rw", db_path.display()))
+            .await
+            .unwrap();
+        // Duplicate-key JSON passes SQLite's `CHECK (json_valid(body))` yet fails
+        // `strict_object_json` (`plan2:H1-10`), exercising strict-JSON conflict handling.
+        let res_dup = sqlx::query(
+            "UPDATE objects SET body = ?1 WHERE namespace = ?2 AND kind = 'pointer' AND id = ?3",
+        )
+        .bind(format!(r#"{{"id":"{pointer_112}","dup":1,"dup":2}}"#))
+        .bind("ns_112_dup_raw")
+        .bind(&pointer_112)
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_eq!(res_dup.rows_affected(), 1);
+
+        // Simulate raw on-disk non-JSON corruption bypassing `CHECK (json_valid(body))`.
+        let mut conn = pool.acquire().await.unwrap();
+        sqlx::query("PRAGMA ignore_check_constraints = ON")
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        let res_raw = sqlx::query(
+            "UPDATE objects SET body = ?1 WHERE namespace = ?2 AND kind = 'pointer' AND id = ?3",
+        )
+        .bind("{corrupt-json")
+        .bind("ns_112_bad_raw")
+        .bind(&pointer_112)
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+        assert_eq!(res_raw.rows_affected(), 1);
+        drop(conn);
+        pool.close().await;
+
+        assert_corrupt_pointer_conflicts(
+            &ro,
+            "ns_112_bad_raw",
+            &profile_112,
+            "malformed raw JSON pointer (112B profile)",
+        )
+        .await;
+        assert_corrupt_pointer_conflicts(
+            &ro,
+            "ns_112_dup_raw",
+            &profile_112,
+            "duplicate-key non-strict JSON pointer (112B profile)",
+        )
+        .await;
+        assert_corrupt_pointer_conflicts(
+            &ro,
+            "ns_112_bad_schema",
+            &profile_112,
+            "schema-invalid pointer JSON (112B profile)",
+        )
+        .await;
+        assert_corrupt_pointer_conflicts(
+            &ro,
+            "ns_112_unwitnessed",
+            &profile_112,
+            "unwitnessed inactive pointer (112B profile)",
+        )
+        .await;
+        assert_corrupt_pointer_conflicts(
+            &ro,
+            "ns_std_mismatch",
+            "std-prof",
+            "witnessed pointer with mismatched profile_id",
+        )
+        .await;
+        assert_corrupt_pointer_conflicts(
+            &ro,
+            "ns_std_dangling_digest",
+            "std-prof",
+            "witnessed inactive pointer carrying active_bundle_digest",
+        )
+        .await;
 
         store.close().await;
     }

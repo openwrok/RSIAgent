@@ -792,6 +792,7 @@ mod tests {
                 expected_parent_release_id: parent_rel,
                 expected_pointer_epoch: epoch,
                 state,
+                delivery_environment_digest: None,
             };
             s.put(admin, "release", &rel.id, admin.actor(), &rel)
                 .await
@@ -1007,6 +1008,7 @@ mod tests {
                     expected_parent_release_id: None,
                     expected_pointer_epoch: ep,
                     state: PersistentReleaseState::Approved,
+                    delivery_environment_digest: None,
                 })
                 .unwrap()
             } else {

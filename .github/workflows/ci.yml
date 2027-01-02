@@ -71,6 +71,14 @@ jobs:
             echo 'evo-bridge --all-features must not depend on storage, engine or sqlx (plan2:MT-16)'
             exit 1
           fi
+      - name: Orchestrator identifier denylist
+        id: orchestrator_denylist
+        continue-on-error: true
+        run: python3 scripts/check_workspace_publish_and_denylist.py --check-denylist > out/orchestrator-denylist.txt 2>&1
+      - name: Workspace publish assertion
+        id: workspace_publish
+        continue-on-error: true
+        run: python3 scripts/check_workspace_publish_and_denylist.py --check-publish > out/workspace-publish.txt 2>&1
       - name: Format check
         id: format
         continue-on-error: true
@@ -305,6 +313,8 @@ jobs:
           README_BADGE_CHECK: ${{ steps.readme_badge_check.outcome }}
           ANCESTRY_CHECK: ${{ steps.ancestry_check.outcome }}
           BUDGET_HISTORY_CHECK: ${{ steps.budget_history_check.outcome }}
+          ORCHESTRATOR_DENYLIST: ${{ steps.orchestrator_denylist.outcome }}
+          WORKSPACE_PUBLISH: ${{ steps.workspace_publish.outcome }}
           INVENTORY: ${{ steps.inventory.outcome }}
           ARCHIVE: ${{ steps.archive.outcome }}
         run: |
@@ -331,5 +341,7 @@ jobs:
           test "$README_BADGE_CHECK" = success
           test "$ANCESTRY_CHECK" = success
           test "$BUDGET_HISTORY_CHECK" = success
+          test "$ORCHESTRATOR_DENYLIST" = success
+          test "$WORKSPACE_PUBLISH" = success
           test "$INVENTORY" = success
           test "$ARCHIVE" = success

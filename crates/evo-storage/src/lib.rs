@@ -265,6 +265,20 @@ fn permission_private_tree(
     Ok(())
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn is_cleanup_export_filename(name: &std::ffi::OsStr) -> bool {
+    let Some(text) = name.to_str() else {
+        return false;
+    };
+    let Some(job_id) = text
+        .strip_prefix("cleanup-")
+        .and_then(|rest| rest.strip_suffix(".jsonl"))
+    else {
+        return false;
+    };
+    identifier(job_id).is_ok()
+}
+
 pub fn check_local_permissions(
     target: LocalPermissionTarget<'_>,
 ) -> std::result::Result<(), LocalPermissionError> {
@@ -344,10 +358,22 @@ pub fn check_local_permissions(
                     let root = directory.join(name);
                     if let Some(info) = permission_existing(&root)? {
                         permission_directory(&info, euid)?;
-                        for namespace in std::fs::read_dir(&root)? {
-                            let namespace = namespace?.path();
-                            permission_directory(&std::fs::symlink_metadata(&namespace)?, euid)?;
-                            for export in std::fs::read_dir(namespace)? {
+                        for entry in std::fs::read_dir(&root)? {
+                            let entry = entry?;
+                            let child = entry.path();
+                            let child_info = std::fs::symlink_metadata(&child)?;
+                            if name == "exports"
+                                && child_info.is_file()
+                                && is_cleanup_export_filename(&entry.file_name())
+                            {
+                                permission_private_metadata(&child_info, euid)?;
+                                if child_info.mode() & 0o7777 != 0o600 || child_info.nlink() != 1 {
+                                    return Err(LocalPermissionError::Insecure);
+                                }
+                                continue;
+                            }
+                            permission_directory(&child_info, euid)?;
+                            for export in std::fs::read_dir(&child)? {
                                 let export = export?.path();
                                 let info = std::fs::symlink_metadata(&export)?;
                                 if info.is_file() {
@@ -609,6 +635,38 @@ pub enum ManagementResultV2 {
     ServiceRegistration(ManagementServiceRegistrationResultV2),
     DevelopmentControl(ManagementDevelopmentControlResultV2),
     HostSurface(ManagementHostSurfaceResultV2),
+    Memory(ManagementMemoryResultV2),
+}
+
+/// Closed management results of memory record archival and cleanup jobs
+/// (plan2:AM-16, plan2:AM-07, plan2:D-84, plan2:A1-14).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case", tag = "result", deny_unknown_fields)]
+pub enum ManagementMemoryResultV2 {
+    MemoryRecordsArchived {
+        archived: u64,
+        not_active: Vec<String>,
+    },
+    MemoryRecordsArchivePartial {
+        archived: u64,
+        not_active: Vec<String>,
+    },
+    MemoryCleanupCompleted {
+        snapshots_deleted: u64,
+        receipts_deleted: u64,
+        postings_deleted: u64,
+        runs_archived: u64,
+        records_archived: u64,
+        export_file: Option<String>,
+    },
+    MemoryCleanupPartial {
+        snapshots_deleted: u64,
+        receipts_deleted: u64,
+        postings_deleted: u64,
+        runs_archived: u64,
+        records_archived: u64,
+        export_file: Option<String>,
+    },
 }
 
 /// Closed management results of `service.register` (plan2:AM-38, plan2:H2-09).
@@ -1804,6 +1862,25 @@ fn import_result_binding_is_valid(job: &ManagementJobV2) -> bool {
     }
 }
 
+fn memory_result_binding_is_valid(job: &ManagementJobV2) -> bool {
+    match job.result.as_ref() {
+        Some(ManagementResultV2::Memory(
+            ManagementMemoryResultV2::MemoryRecordsArchived { .. }
+            | ManagementMemoryResultV2::MemoryRecordsArchivePartial { .. },
+        )) => job.operation == "memory.records.archive",
+        Some(ManagementResultV2::Memory(
+            ManagementMemoryResultV2::MemoryCleanupCompleted { export_file, .. }
+            | ManagementMemoryResultV2::MemoryCleanupPartial { export_file, .. },
+        )) => {
+            job.operation == "memory.cleanup.run"
+                && export_file
+                    .as_deref()
+                    .is_none_or(|path| !path.is_empty() && !path.contains('\0'))
+        }
+        _ => true,
+    }
+}
+
 fn management_job_from_value(value: Value) -> Result<VersionedManagementJob> {
     let invalid_shape = || Error::Conflict("management_job_invalid_shape".into());
     let schema = value
@@ -1842,6 +1919,7 @@ fn management_job_from_value(value: Value) -> Result<VersionedManagementJob> {
                 || !service_registration_result_binding_is_valid(&job)
                 || !development_control_result_binding_is_valid(&job)
                 || !host_surface_result_binding_is_valid(&job)
+                || !memory_result_binding_is_valid(&job)
             {
                 return Err(invalid_shape());
             }
@@ -4824,6 +4902,151 @@ impl Store {
             .join(export_id))
     }
 
+    /// Appends one page of deleted recall receipts as JSONL lines to
+    /// `<data_dir>/exports/cleanup-<job_id>.jsonl` and durably fsyncs the file,
+    /// the `exports` directory, and (when `exports` is newly created) the data
+    /// root directory before returning the relative path (plan2:AM-16,
+    /// plan2:D-84, plan2:A1-14).
+    ///
+    /// Callers must invoke this **before** committing the SQLite transaction
+    /// that deletes the receipts so no deleted receipt can vanish without a
+    /// durable export on disk.
+    pub async fn append_cleanup_receipts_jsonl(
+        &self,
+        ctx: &Context,
+        job_id: &str,
+        receipts: &[memory::cleanup::DeletedReceipt],
+    ) -> Result<String> {
+        ctx.require(&[evo_core::Role::Admin])?;
+        identifier(job_id)?;
+        if receipts.is_empty() {
+            return Err(Error::Invalid(
+                "cleanup receipt export requires at least one receipt".into(),
+            ));
+        }
+        let mut buffer = Vec::new();
+        for receipt in receipts {
+            serde_json::to_writer(&mut buffer, receipt).map_err(internal)?;
+            buffer.push(b'\n');
+        }
+        let exports_dir = self.root.join("exports");
+        let file_name = format!("cleanup-{job_id}.jsonl");
+        let dir_for_write = exports_dir.clone();
+        let file_name_for_write = file_name.clone();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            use std::io::Write;
+            let created_dir = if let Ok(meta) = std::fs::symlink_metadata(&dir_for_write) {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(Error::Invalid(
+                        "cleanup exports path is not a regular directory".into(),
+                    ));
+                }
+                false
+            } else {
+                let mut builder = std::fs::DirBuilder::new();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    builder.mode(0o700);
+                }
+                builder.create(&dir_for_write).map_err(internal)?;
+                true
+            };
+            #[cfg(unix)]
+            let (mut file, orig_len) = {
+                use rustix::fs::{AtFlags, CWD, Mode, OFlags, fstat, openat, statat, unlinkat};
+                use std::os::unix::fs::MetadataExt;
+                let euid = rustix::process::geteuid().as_raw();
+                let dir_fd = match openat(
+                    CWD,
+                    &dir_for_write,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW,
+                    Mode::empty(),
+                ) {
+                    Ok(fd) => fd,
+                    Err(err)
+                        if err == rustix::io::Errno::LOOP || err == rustix::io::Errno::NOTDIR =>
+                    {
+                        return Err(Error::Invalid(
+                            "cleanup exports path is not a regular directory".into(),
+                        ));
+                    }
+                    Err(err) => return Err(internal(err)),
+                };
+                let dir_stat = fstat(&dir_fd).map_err(internal)?;
+                if dir_stat.st_uid != euid || (dir_stat.st_mode as u32 & 0o7777) != 0o700 {
+                    if created_dir {
+                        let _ = std::fs::remove_dir(&dir_for_write);
+                    }
+                    return Err(Error::Invalid(
+                        "cleanup exports directory has insecure owner or permissions".into(),
+                    ));
+                }
+                let existed_before =
+                    statat(&dir_fd, &file_name_for_write, AtFlags::SYMLINK_NOFOLLOW).is_ok();
+                let fd = match openat(
+                    &dir_fd,
+                    &file_name_for_write,
+                    OFlags::CREATE | OFlags::APPEND | OFlags::WRONLY | OFlags::NOFOLLOW,
+                    Mode::RUSR | Mode::WUSR,
+                ) {
+                    Ok(fd) => fd,
+                    Err(err) if err == rustix::io::Errno::LOOP => {
+                        return Err(Error::Invalid(
+                            "cleanup export file must not be a symlink".into(),
+                        ));
+                    }
+                    Err(err) => return Err(internal(err)),
+                };
+                let file = File::from(fd);
+                let meta = file.metadata().map_err(internal)?;
+                if !meta.is_file()
+                    || meta.uid() != euid
+                    || (meta.mode() & 0o7777) != 0o600
+                    || meta.nlink() != 1
+                {
+                    let len = meta.len();
+                    drop(file);
+                    if !existed_before && len == 0 {
+                        let _ = unlinkat(&dir_fd, &file_name_for_write, AtFlags::empty());
+                    }
+                    return Err(Error::Invalid(
+                        "cleanup export file has insecure permissions or link count".into(),
+                    ));
+                }
+                let orig_len = meta.len();
+                (file, orig_len)
+            };
+            #[cfg(not(unix))]
+            let (mut file, orig_len) = {
+                let target = dir_for_write.join(&file_name_for_write);
+                let file = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&target)
+                    .map_err(internal)?;
+                let orig_len = file.metadata().map_err(internal)?.len();
+                (file, orig_len)
+            };
+            if let Err(err) = file
+                .write_all(&buffer)
+                .and_then(|()| file.flush())
+                .and_then(|()| file.sync_all())
+            {
+                let _ = file.set_len(orig_len);
+                let _ = file.sync_all();
+                return Err(internal(err));
+            }
+            Ok(())
+        })
+        .await
+        .map_err(internal)??;
+        // Durability order: file fsync (above) -> exports/ fsync -> data root fsync -> DB commit.
+        sync_directory(&exports_dir).await?;
+        sync_directory(&self.root).await?;
+        Ok(format!("exports/{file_name}"))
+    }
+
     /// Trace export trees live under their own root,
     /// `trace-exports/<namespace-hash>/<export_id>`, so a trace export id never
     /// shares a directory space with an E16 package export id.
@@ -6429,6 +6652,22 @@ impl Session {
             seqs.insert(entity, first_seq);
         }
         Ok(seqs)
+    }
+
+    /// Counts persisted `rsia.delivery_surface.v1` artifacts across all
+    /// namespaces in this instance (plan2:AM-07, plan2:MT-10).
+    pub async fn count_delivery_surface_records_instance(&mut self, ctx: &Context) -> Result<u64> {
+        ctx.require(&[Role::Admin])?;
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM objects
+             WHERE kind = 'artifact'
+               AND json_valid(body)
+               AND json_extract(body, '$.schema_version') = 'rsia.delivery_surface.v1'",
+        )
+        .fetch_one(&mut *self.tx)
+        .await
+        .map_err(internal)?;
+        Ok(count.max(0) as u64)
     }
 
     /// Read a bounded page without truncating the collection. Keep this Session
@@ -12819,6 +13058,117 @@ mod q03_publication_tests {
             matches!(rollback_err, Error::Internal),
             "expected Error::Internal when probe ROLLBACK fails, got {rollback_err:?}"
         );
+    }
+
+    fn write_synthetic_db_and_wal(
+        db_path: &Path,
+        main_user_version: i32,
+        frames: &[(u32, u32, Option<i32>)],
+    ) {
+        const PAGE_SIZE: usize = 4096;
+        let mut page1 = vec![0u8; PAGE_SIZE];
+        page1[..16].copy_from_slice(b"SQLite format 3\0");
+        page1[16..18].copy_from_slice(&(PAGE_SIZE as u16).to_be_bytes());
+        page1[60..64].copy_from_slice(&main_user_version.to_be_bytes());
+        std::fs::write(db_path, &page1).unwrap();
+
+        let salt1: u32 = 0x1122_3344;
+        let salt2: u32 = 0x5566_7788;
+        let mut wal = Vec::new();
+        let mut hdr = [0u8; 32];
+        hdr[0..4].copy_from_slice(&0x377f_0682u32.to_be_bytes()); // little-endian WAL checksums
+        hdr[4..8].copy_from_slice(&3_007_000u32.to_be_bytes());
+        hdr[8..12].copy_from_slice(&(PAGE_SIZE as u32).to_be_bytes());
+        hdr[12..16].copy_from_slice(&1u32.to_be_bytes());
+        hdr[16..20].copy_from_slice(&salt1.to_be_bytes());
+        hdr[20..24].copy_from_slice(&salt2.to_be_bytes());
+        let (mut s0, mut s1) = wal_checksum(&hdr[..24], false, 0, 0);
+        hdr[24..28].copy_from_slice(&s0.to_be_bytes());
+        hdr[28..32].copy_from_slice(&s1.to_be_bytes());
+        wal.extend_from_slice(&hdr);
+
+        for &(page_no, commit_db_pages, user_version) in frames {
+            let mut frame_hdr = [0u8; 24];
+            frame_hdr[0..4].copy_from_slice(&page_no.to_be_bytes());
+            frame_hdr[4..8].copy_from_slice(&commit_db_pages.to_be_bytes());
+            frame_hdr[8..12].copy_from_slice(&salt1.to_be_bytes());
+            frame_hdr[12..16].copy_from_slice(&salt2.to_be_bytes());
+            let mut payload = vec![0u8; PAGE_SIZE];
+            if page_no == 1 {
+                payload[..16].copy_from_slice(b"SQLite format 3\0");
+                payload[16..18].copy_from_slice(&(PAGE_SIZE as u16).to_be_bytes());
+                if let Some(version) = user_version {
+                    payload[60..64].copy_from_slice(&version.to_be_bytes());
+                }
+            }
+            let (mid_s0, mid_s1) = wal_checksum(&frame_hdr[..8], false, s0, s1);
+            let (next_s0, next_s1) = wal_checksum(&payload, false, mid_s0, mid_s1);
+            frame_hdr[16..20].copy_from_slice(&next_s0.to_be_bytes());
+            frame_hdr[20..24].copy_from_slice(&next_s1.to_be_bytes());
+            s0 = next_s0;
+            s1 = next_s1;
+            wal.extend_from_slice(&frame_hdr);
+            wal.extend_from_slice(&payload);
+        }
+
+        let mut wal_os = db_path.as_os_str().to_os_string();
+        wal_os.push("-wal");
+        std::fs::write(PathBuf::from(wal_os), wal).unwrap();
+    }
+
+    #[test]
+    fn wal_multi_page_tx_commits_page1_user_version_from_non_commit_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("multi-page.sqlite3");
+
+        // Multi-page transaction: frame 1 writes page 1 (user_version = 1) with
+        // commit_db_pages = 0, then frame 2 writes page 2 with commit_db_pages = 2.
+        write_synthetic_db_and_wal(&db_path, 0, &[(1, 0, Some(1)), (2, 2, None)]);
+        assert_eq!(read_wal_committed_user_version(&db_path).unwrap(), Some(1));
+        let err = check_restore_scrub_header_user_version(&db_path, false).expect_err(
+            "committed multi-page WAL transaction with page-1 user_version=1 must refuse",
+        );
+        assert!(
+            err.to_string().contains("restore_scrub_required"),
+            "unexpected error: {err:?}"
+        );
+
+        // An uncommitted page-1 frame without a following commit frame must not refuse.
+        let uncommitted_path = dir.path().join("uncommitted-page1.sqlite3");
+        write_synthetic_db_and_wal(&uncommitted_path, 0, &[(1, 0, Some(1))]);
+        assert_eq!(
+            read_wal_committed_user_version(&uncommitted_path).unwrap(),
+            None
+        );
+        check_restore_scrub_header_user_version(&uncommitted_path, false).unwrap();
+    }
+
+    #[test]
+    fn wal_multiple_committed_page1_transactions_use_last_committed_value() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Same WAL commits 0 first and then 1: the last committed value (1) must win and refuse.
+        let zero_then_one = dir.path().join("zero-then-one.sqlite3");
+        write_synthetic_db_and_wal(&zero_then_one, 0, &[(1, 1, Some(0)), (1, 1, Some(1))]);
+        assert_eq!(
+            read_wal_committed_user_version(&zero_then_one).unwrap(),
+            Some(1)
+        );
+        let err = check_restore_scrub_header_user_version(&zero_then_one, false)
+            .expect_err("same WAL committing 0 then 1 must refuse using last committed value");
+        assert!(
+            err.to_string().contains("restore_scrub_required"),
+            "unexpected error: {err:?}"
+        );
+
+        // Same WAL commits 1 first and then 0 (with clean main header 0): last committed 0 allows.
+        let one_then_zero = dir.path().join("one-then-zero.sqlite3");
+        write_synthetic_db_and_wal(&one_then_zero, 0, &[(1, 1, Some(1)), (1, 1, Some(0))]);
+        assert_eq!(
+            read_wal_committed_user_version(&one_then_zero).unwrap(),
+            Some(0)
+        );
+        check_restore_scrub_header_user_version(&one_then_zero, false).unwrap();
     }
 
     #[tokio::test]

@@ -340,7 +340,7 @@ const STAGED: &str = concat!(schema!(), " IS 'rsia.e16.staged_asset.v1'");
 /// A redacted service run keeps no `source`. A marked artifact keeps a run slot
 /// unless it has every redaction field and names the `rsia.` schema it replaced;
 /// a lawful cleanup is what frees the rest.
-const RUN_PREDICATE: &str = concat!(
+pub(crate) const RUN_PREDICATE: &str = concat!(
     "kind='run' OR (kind='artifact' AND ((json_extract(body,'$.schema_version') IS NULL \
      AND json_extract(body,'$.source')='trusted_host_snapshot') OR (",
     marker!(),
