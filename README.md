@@ -98,7 +98,7 @@ The CLI (`apps/rsia`) strictly separates agent tool surfaces from authenticated 
 3. **Execute Task** — run the task inside your host agent without evolution-path blocking.  
 4. **Feedback** — report outcome and failure class (reasoning, domain knowledge, tool-use, etc.).  
 5. **Proposal** — learnable failures produce bounded candidates with evidence, applicability bounds, and counterexamples.  
-6. **Evaluate & Release** — independent `Evaluator` acceptance → `Approved` → `Canary` → `Active`. Running the evaluation and delivering the release need a custom host in this version.  
+6. **Evaluate & Release** — independent `Evaluator` acceptance → `Approved` → `Canary` → `Active`. The shipped `formal_local_host` runs the formal authority and pure Unix-socket evaluation steps (`operator`, `execute_task`, `grade_target`, `capture_and_record_cost`); compiling candidate packages, orchestrating distinct OS accounts and sandboxes, and delivering a release registered in the current formats still require external orchestration or a custom host.  
 7. **Application Receipts** — the host reports which skills each run was offered, attached, and used, and the runtime stores it. No verified benefit is recorded.
 
 ### 5. Repository Layout
@@ -266,7 +266,7 @@ This repository is a **runtime and contract surface**, not a model-weight traini
 - Wired production writers for `repair_template.register` / `direction_hint.register` (`400 management_operation_not_wired`), `HS05` / `HS06` (excluded in Phase-1), or production approval/canary/`Active` backed by non-production evaluation
 - Complete removal of derived text after a source is revoked (see "Revocation cleanup" in [docs/known-limits.md](docs/known-limits.md))
 - Formal evaluation or activation of a candidate whose parent is another release: only candidates with an `EmptyRoot` parent are supported
-- A complete formal evaluation with the shipped programs alone: `rsia` and `formal_local_host` can register, stage, and issue tickets, but cannot run the evaluation (see "Who is affected" in [docs/known-limits.md](docs/known-limits.md))
+- A complete formal evaluation with the shipped programs alone: `rsia` and `formal_local_host` run the formal authority and pure Unix-socket evaluation operations (`operator`, `execute_task`, `grade_target`, `capture_and_record_cost`), while compiling candidate packages and orchestrating distinct OS accounts and sandboxes require external tooling or a custom host (see "Who is affected" in [docs/known-limits.md](docs/known-limits.md))
 - Delivery of a formally evaluated release through the shipped `rsia serve` or `rsia mcp`: a release registered in the current formats needs a custom host (see "Delivering a release" in [docs/known-limits.md](docs/known-limits.md))
 - A verified benefit per skill: application receipts record offered, attached, and used only
 

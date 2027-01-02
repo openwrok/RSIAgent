@@ -1147,16 +1147,166 @@ def smoke_bare_data_path(binary: Path, root: Path) -> None:
 
 
 def smoke_formal_single_writer(binary: Path, root: Path) -> None:
-    """Exercise both directions with actual CLI and finite formal subprocesses."""
+    """Exercise both directions with actual CLI and finite formal Authority subprocesses."""
     import fcntl
     import signal
     formal = binary.with_name("formal_local_host")
     if not formal.is_file():
         fail("formal_local_host must be built by the workspace test before writer smoke")
 
+    serving_key = "RSIA_SMOKE_FORMAL_SERVING_KEY"
+    serving_secret = "smoke-formal-serving-secret-32-bytes"
+    ws_dir = root / "formal-authority-ws"
+    ws_dir.mkdir(mode=0o700)
+    ws_canonical = str(ws_dir.resolve())
+    sock_dir = root / "formal-authority-sock"
+    sock_dir.mkdir(mode=0o750)
+    os.chmod(sock_dir, 0o750)
+    uid = os.stat(ws_canonical).st_uid
+    bin_digest = hashlib.sha256(formal.read_bytes()).hexdigest()
+
+    def sha256_str(text: str) -> str:
+        return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+    def canonical_fp(obj: Any) -> str:
+        raw = json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+    other_uids = [u for u in range(27001, 27010) if u != uid]
+    host_uid, grader_uid, admin_uid = other_uids[0], other_uids[1], other_uids[2]
+    principals = {
+        "id": "",
+        "schema_version": "rsia.registered_formal_principals.v1",
+        "namespace": "smoke",
+        "host_registration_id": "",
+        "version": 1,
+        "host": {
+            "uid": host_uid,
+            "actor": "smoke-host",
+            "principal": sha256_str("smoke-host-provider-secret"),
+            "credential_digest": sha256_str("smoke-host-socket-secret-32-bytes"),
+        },
+        "grader": {
+            "uid": grader_uid,
+            "actor": "smoke-grader",
+            "principal": sha256_str("smoke-grader-principal"),
+            "credential_digest": sha256_str("smoke-grader-socket-secret-32b!!"),
+        },
+        "administrator": {
+            "uid": admin_uid,
+            "actor": "smoke-admin",
+            "principal": sha256_str("smoke-admin-principal"),
+            "credential_digest": sha256_str("smoke-admin-socket-secret-32b!!!"),
+        },
+        "worker": {
+            "uid": uid,
+            "actor": "smoke-worker",
+            "principal": sha256_str("smoke-worker-principal"),
+            "credential_digest": sha256_str("smoke-worker-socket-secret-32b!!"),
+        },
+    }
+    cred_binding = canonical_fp([
+        "rsia.formal_host.credential_binding.v2",
+        {
+            "schema_version": "rsia.formal_principal_credentials.v2",
+            "namespace": "smoke",
+            "version": 1,
+            "host": principals["host"],
+            "grader": principals["grader"],
+            "administrator": principals["administrator"],
+            "worker": principals["worker"],
+        },
+    ])
+    v3_without_id = {
+        "schema_version": "rsia.registered_formal_host.v3",
+        "namespace": "smoke",
+        "host_id": "formal-local-host",
+        "host_version": "3.0.0",
+        "code_digest": sha256_str("smoke-host-bin"),
+        "grader_code_digest": sha256_str("smoke-grader-bin"),
+        "host_uid": host_uid,
+        "grader_uid": grader_uid,
+        "administrator_uid": admin_uid,
+        "host_workspace": "/tmp/smoke-distinct-host-ws",
+        "grader_workspace": "/tmp/smoke-distinct-grader-ws",
+        "grader_credential_environment_key": "RSIA_SMOKE_UNUSED_GRADER_KEY",
+        "host_principal": principals["host"]["principal"],
+        "grader_principal": principals["grader"]["principal"],
+        "administrator_principal": principals["administrator"]["principal"],
+        "worker_principal": principals["worker"]["principal"],
+        "credential_binding_digest": cred_binding,
+        "isolated_workspace_digest": sha256_str("smoke-host-ws"),
+        "grader_workspace_digest": sha256_str("smoke-grader-ws"),
+        "snapshot": {
+            "schema_version": "rsia.system_snapshot.v3",
+            "profile_id": "smoke-profile",
+            "host_id": "formal-local-host",
+            "host_version": "3.0.0",
+            "model_id": "smoke-model",
+            "tools": [],
+            "mandatory_context_digest": sha256_str("smoke-mandatory"),
+            "tool_source": {
+                "schema_version": "rsia.tool_source.v1",
+                "domain": "registered_chat_wire_v1_adapter",
+                "producer_id": "evo-engine.RegisteredExternalTransport",
+                "producer_version": "rsia.chat_wire_v1.native_tool_contract.v1",
+                "definitions": [],
+            },
+        },
+        "capabilities": {"available": [], "granted": []},
+        "host_surface_digest": sha256_str("smoke-surface"),
+        "adapter_digest": sha256_str("smoke-adapter"),
+        "authorized_by": "smoke-admin",
+        "serving_principal": {
+            "uid": uid,
+            "actor": "smoke-serving",
+            "code_digest": bin_digest,
+            "workspace": ws_canonical,
+            "principal": sha256_str(serving_secret),
+            "credential_environment_key": serving_key,
+        },
+    }
+    host_id = f"formal-host-v3-{canonical_fp(['rsia.registered_formal_host.v3', v3_without_id])}"
+    v3_host = dict(v3_without_id, id=host_id)
+    principals["host_registration_id"] = host_id
+    principals["id"] = f"formal-principals-{host_id}"
+    formal_env = {**credential_environment(), serving_key: serving_secret}
+
     def command(data: Path) -> str:
-        return json.dumps({"operation": "finalize", "database": str(data),
-            "namespace": "smoke", "actor": "grader", "ticket_id": "missing-ticket"})
+        return json.dumps({
+            "operation": "authority",
+            "database": str(data),
+            "host": v3_host,
+            "principals": principals,
+            "socket": str(sock_dir / ("s" * 180)),
+            "connections": 1,
+        })
+
+    # Verify removed legacy direct-DB finalize mode is refused without touching disk (plan2:AM-43).
+    legacy_probe = root / "legacy-direct-db-probe"
+    legacy_probe.mkdir(mode=0o700)
+    legacy_refused = run_process(
+        [str(formal)],
+        input=json.dumps({
+            "operation": "finalize",
+            "database": str(legacy_probe / "never.sqlite3"),
+            "namespace": "smoke",
+            "actor": "grader",
+            "ticket_id": "missing-ticket",
+        }),
+        capture_output=True,
+        text=True,
+        timeout=10,
+        cwd=ws_canonical,
+        env=formal_env,
+    )
+    if (
+        legacy_refused.returncode != 2
+        or legacy_refused.stdout
+        or json.loads(legacy_refused.stderr) != {"status": "refused", "reason": "invalid"}
+        or list(legacy_probe.iterdir())
+    ):
+        fail(f"removed legacy direct-DB finalize was not refused cleanly: {legacy_refused!r}")
 
     def refuse(completed: subprocess.CompletedProcess[str], label: str) -> None:
         formal_command = Path(completed.args[0]) == formal
@@ -1179,7 +1329,7 @@ def smoke_formal_single_writer(binary: Path, root: Path) -> None:
         fixture_write_private(staging / "payload.tmp", b"live payload must survive refusal")
         before = tree_digest(served)
         refused = run_process([str(formal)], input=command(served / "other.sqlite3"),
-            capture_output=True, text=True, timeout=10)
+            capture_output=True, text=True, timeout=10, cwd=ws_canonical, env=formal_env)
         refuse(refused, "formal while CLI owns the directory")
         if tree_digest(served) != before:
             fail("refused formal writer changed the CLI directory")
@@ -1202,7 +1352,8 @@ def smoke_formal_single_writer(binary: Path, root: Path) -> None:
             # This fixture supplies no formal identity or evaluation eligibility.
             blocker.execute("BEGIN IMMEDIATE")
             process = start_process([str(formal)], stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                cwd=ws_canonical, env=formal_env)
             assert process.stdin is not None
             process.stdin.write(command(data))
             process.stdin.close()
@@ -1242,7 +1393,7 @@ def smoke_formal_single_writer(binary: Path, root: Path) -> None:
                     refuse(run_process(args, input="", capture_output=True,
                         text=True, timeout=10), f"{entry} while formal owns the directory")
                 refuse(run_process([str(formal)], input=command(directory / "another.sqlite3"),
-                    capture_output=True, text=True, timeout=10), "second formal writer")
+                    capture_output=True, text=True, timeout=10, cwd=ws_canonical, env=formal_env), "second formal writer")
                 after = tree_digest(directory)
                 if after != before:
                     changed = sorted(name for name in before.keys() | after.keys() if before.get(name) != after.get(name))
@@ -1259,7 +1410,7 @@ def smoke_formal_single_writer(binary: Path, root: Path) -> None:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 fcntl.flock(lock, fcntl.LOCK_UN)
             reopened = run_process([str(formal)], input=command(data),
-                capture_output=True, text=True, timeout=15)
+                capture_output=True, text=True, timeout=15, cwd=ws_canonical, env=formal_env)
             if reopened.returncode == 0 or json.loads(reopened.stderr).get("status") != "refused":
                 fail("finite formal error did not terminate after the preceding process exited")
             if blocker.execute("SELECT COUNT(*) FROM _sqlx_migrations").fetchone()[0] == 0:

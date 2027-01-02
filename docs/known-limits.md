@@ -24,7 +24,7 @@ These can lose data, or block an instance, a namespace or a rollback for good.
 
 The **shipped programs** are the `rsia` command (`serve`, `mcp`, `manage`, `review`), `formal_local_host` and `scripts/restore_backup.py`. A **custom host** is a program you build on the library.
 
-The shipped programs cannot complete a formal evaluation from start to finish. They can register, stage an already compiled package, and issue a ticket. They stop at `formal_local_host execute`, which is refused with `data_directory_insecure`. The later commands (`grade`, `finalize`, `approve`, `canary`, `activate`) exist but have nothing to work on without an execution. Compiling a package and running the evaluation need a custom host. So does delivering a release that was registered in the current record formats: see [Delivering a release](#delivering-a-release). Changing file ownership by hand is not tested.
+The shipped `formal_local_host` binary runs all formal-plane operations as pure Unix-socket clients (`operator`, `execute_task`, `grade_target`, `capture_and_record_cost`) against `formal_local_host` `authority` (`PrincipalAuthorityService::serve_owned`); the legacy direct-database modes (`execute`, `grade`, `cost`, `capture_cost`, `finalize`) are removed (`plan2:AM-43`, `plan2:LC-05`). Compiling a package and driving an end-to-end multi-UID formal evaluation still require external orchestration and distinct OS accounts. Delivering a release registered in the current record formats has the constraints noted in [Delivering a release](#delivering-a-release). Changing file ownership by hand is not tested.
 
 | Section | Affects |
 |---|---|
@@ -151,7 +151,7 @@ Read this section before you rely on any backup. `restore_backup.py` accepts a b
 
 ### What can be evaluated
 
-- **Do not issue tickets you cannot run (shipped programs too).** Issuing an evaluation ticket uses up protected test tasks and one of the limited evaluation attempts, and nothing gives them back. Start an evaluation only when you have a custom host that can run it.
+- **Do not issue tickets you cannot run (shipped programs too).** Issuing an evaluation ticket uses up protected test tasks and one of the limited evaluation attempts, and nothing gives them back. Start an evaluation only when your multi-UID `formal_local_host` setup or custom host is ready to run it.
 - **Only `EmptyRoot` parents (shipped programs too).** An `EmptyRoot` candidate is one that starts from no earlier release. A candidate compiled from an approved release can be staged, but no evaluation ticket is issued for it. A custom host gets `unsupported formal dependency record kind`; `rsia manage` shows only `invalid_input`. Nothing is written and the active release is unaffected. The same applies when a dependency reaches a release through a run snapshot (custom hosts). Compile later candidates from `EmptyRoot`.
 - **Monitoring diagnoses (custom hosts).** A candidate that depends on a tool-only monitoring diagnosis cannot be staged for evaluation.
 - **Memory records (custom hosts).** A candidate that uses memory records, or that depends on a service run in another way, cannot pass a formal evaluation yet; the ticket is refused. Archiving the run does not change this.

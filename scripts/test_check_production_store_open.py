@@ -154,19 +154,16 @@ const C: char = '{';
                 path.write_text(original)
 
     def test_missing_guard_is_rejected(self):
-        self.mutate_authority_paths([(self.formal,"mount_gate(std::path::Path::new(database), None)","other_gate(std::path::Path::new(database), None)"),
-            (self.authority,"mount_gate(&database, None)","other_gate(&database, None)")])
+        self.mutate_authority_paths([(self.authority,"mount_gate(&database, None)","other_gate(&database, None)")])
 
     def test_guard_on_another_directory_is_rejected(self):
-        self.mutate_authority_paths([(self.formal,"mount_gate(std::path::Path::new(database), None)","mount_gate(std::path::Path::new(another_database), None)"),
-            (self.authority,"mount_gate(&database, None)","mount_gate(&another_database, None)")])
+        self.mutate_authority_paths([(self.authority,"mount_gate(&database, None)","mount_gate(&another_database, None)")])
 
     def test_early_guard_drop_is_rejected(self):
-        self.mutate_authority_paths([(self.formal,"let store = Store::open","drop(_data_lock); let store = Store::open"),
-            (self.authority,"let store = Store::open","drop(data_lock); let store = Store::open")])
+        self.mutate_authority_paths([(self.authority,"let store = Store::open","drop(data_lock); let store = Store::open")])
 
     def test_guard_hidden_in_inner_scope_is_rejected(self):
-        for path,token in [(self.formal,"let (_data_lock, gate)"),(self.authority,"let (data_lock, gate)")]:
+        for path,token in [(self.authority,"let (data_lock, gate)")]:
             self.assertEqual(check_tree(self.root), [])
             original=path.read_text();self.assertIn(token,original)
             start=original.index("pub async fn serve_owned") if path==self.authority else 0
@@ -180,8 +177,39 @@ const C: char = '{';
             (self.formal,"    evo_engine::formal_authority::PrincipalAuthorityService::serve_owned(","    let listener = tokio::net::UnixListener::bind(socket); evo_engine::formal_authority::PrincipalAuthorityService::serve_owned(")])
 
     def test_missing_admission_and_store_close_are_rejected(self):
-        self.mutate_authority_paths([(path,old,new) for path in (self.formal,self.authority)
+        self.mutate_authority_paths([(self.authority,old,new)
             for old,new in (("gate.admit()","gate.skip()"),("store.close().await","store.skip().await"))])
+
+    def test_formal_local_host_direct_store_open_and_mount_gate_are_rejected(self):
+        original = self.formal.read_text()
+        for snippet in (
+            "\nasync fn rogue_open(p: &std::path::Path) { let _ = evo_storage::Store::open(p).await; }\n",
+            "\nasync fn rogue_mount(p: &std::path::Path) { let _ = evo_engine::data_directory_lock::mount_gate(p, None).await; }\n",
+        ):
+            with self.subTest(snippet=snippet.strip()):
+                self.formal.write_text(original + snippet)
+                self.assertTrue(check_tree(self.root))
+                self.formal.write_text(original)
+                self.assertEqual(check_tree(self.root), [])
+        authority_orig = self.authority.read_text()
+        self.authority.write_text(authority_orig.replace("let store = Store::open(&database).await?;", "let store = other_open(&database).await?;", 1))
+        self.assertTrue(check_tree(self.root))
+        self.authority.write_text(authority_orig)
+        self.assertEqual(check_tree(self.root), [])
+
+    def test_cli_output_reports_dynamic_sites_count(self):
+        import subprocess
+        from check_production_store_open import SITES
+        self.assertNotIn(("crates/evo-engine/src/bin/formal_local_host.rs", "run"), SITES)
+        completed = subprocess.run(
+            [sys.executable, str(ROOT / "scripts/check_production_store_open.py"), "--repo-root", str(ROOT)],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+        self.assertEqual(
+            completed.stdout.strip(),
+            f"PRODUCTION_STORE_OPEN_OK sites={len(SITES)} shared_lock=true",
+        )
 
     def test_alternative_lock_identity_is_rejected(self):
         path = self.root / "crates/evo-engine/src/data_directory_lock.rs"

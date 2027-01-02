@@ -16,7 +16,6 @@ SITES = {
     ("apps/rsia/src/main.rs", "bootstrap"): 1,
     ("apps/rsia/src/main.rs", "upgrade_snapshot"): 1,
     ("apps/rsia/src/main.rs", "restore_scrub"): 1,
-    ("crates/evo-engine/src/bin/formal_local_host.rs", "run"): 1,
     ("crates/evo-engine/src/formal_authority.rs", "serve_owned"): 1,
     # The benchmark's own temporary database, never a data directory.
     ("apps/rsia-bench/src/capacity.rs", "fresh_store"): 1,
@@ -290,24 +289,6 @@ def check_tree(root: Path) -> list[str]:
                     or temporary_raw not in normalized_raw_body
                 ):
                     errors.append(f"{relative}:{owner[0]}: benchmark may open only its own temporary database")
-            if relative.endswith("formal_local_host.rs"):
-                gate = re.search(r"\bmount_gate\s*\(", body)
-                if gate is None or gate.start() >= offset:
-                    errors.append(f"{relative}:{owner[0]}: open precedes shared gate/lock")
-                normalized_body = re.sub(r"\s+", "", body)
-                argument = "&database" if owner[0] == "authority" else "database"
-                guarded = "let(_data_lock,gate)=mount_gate(std::path::Path::new(" + argument + "),None).await"
-                opening = "letstore=Store::open(std::path::Path::new(" + argument + ")).await?;"
-                if guarded not in normalized_body or opening not in normalized_body:
-                    errors.append(f"{relative}:{owner[0]}: gate and open must use the same database")
-                if len(re.findall(r"\b_data_lock\b", body)) != 1:
-                    errors.append(f"{relative}:{owner[0]}: guard must remain held to function return")
-                if gate is not None and body[:gate.start()].count("{") - body[:gate.start()].count("}") != 1:
-                    errors.append(f"{relative}:{owner[0]}: guard must be owned by the function scope")
-                if not re.search(r"\bgate\s*\.\s*admit\s*\(", body[offset:]):
-                    errors.append(f"{relative}:{owner[0]}: missing admission")
-                if not re.search(r"\bstore\s*\.\s*close\s*\(\s*\)\s*\.\s*await", body[offset:]):
-                    errors.append(f"{relative}:{owner[0]}: missing close before guard release")
             if relative == "crates/evo-engine/src/formal_authority.rs" and owner[0] == "serve_owned":
                 normalized = re.sub(r"\s+", "", body)
                 gate = normalized.find("let(data_lock,gate)=crate::data_directory_lock::mount_gate(&database,None).await")
@@ -337,6 +318,8 @@ def check_tree(root: Path) -> list[str]:
     expected_authority="{evo_engine::formal_authority::PrincipalAuthorityService::serve_owned(std::path::PathBuf::from(database),host,principals,std::path::PathBuf::from(socket),connections).await}"
     if len(authorities)!=1 or re.sub(r"\s+","",authorities[0]).replace(",)",")")!=expected_authority:
         errors.append("formal host authority must only call the unique owned entry")
+    if re.search(r"\bmount_gate\s*\(", binary):
+        errors.append("formal_local_host must not mount data directories directly")
     signature=re.search(r"pub\s+async\s+fn\s+serve_owned\s*\(([^{}]*)\)\s*->\s*Result<Value>\s*\{",formal)
     expected_parameters="database:std::path::PathBuf,host:LoadedRegisteredFormalHost,principals:RegisteredPrincipalSet,socket:std::path::PathBuf,connections:u16"
     if signature is None or re.sub(r"\s+","",signature[1]).rstrip(",")!=expected_parameters:
