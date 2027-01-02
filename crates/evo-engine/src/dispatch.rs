@@ -16374,68 +16374,56 @@ async fn collect_unconfigured_namespace_job_report(
                         if recovery_namespaces.contains(&namespace) {
                             continue;
                         }
-                        let mut cursor: Option<(i64, i64)> = None;
-                        let mut seen = 0_usize;
-                        let mut ns_truncated = false;
                         let mut counts: BTreeMap<&'static str, usize> = BTreeMap::new();
-                        loop {
-                            let rows = match session
-                                .unconfigured_job_rows_page_by_namespace(&namespace, cursor)
-                                .await
-                            {
-                                Ok(rows) => rows,
-                                Err(_) => {
-                                    read_errors += 1;
-                                    break;
-                                }
-                            };
-                            if rows.is_empty() {
-                                break;
-                            }
-                            for (_, row) in &rows {
-                                if seen >= UNCONFIGURED_NAMESPACE_SCAN_LIMIT {
-                                    ns_truncated = true;
-                                    truncated = true;
-                                    break;
-                                }
-                                seen += 1;
-                                match evo_storage::decode_management_job_for_recovery(
-                                    &row.id, &row.body,
-                                ) {
-                                    Err(_) => {
-                                        decode_errors += 1;
-                                        continue;
-                                    }
-                                    Ok(None) => continue,
-                                    Ok(Some(record)) => {
-                                        let identity = record.identity();
-                                        if reconstruct_persisted_job_context(
-                                            &namespace, row, &identity, &row.id,
-                                        )
-                                        .is_err()
-                                        {
+                        match session
+                            .scan_unconfigured_job_rows_by_namespace(
+                                &namespace,
+                                UNCONFIGURED_NAMESPACE_SCAN_LIMIT,
+                                |_priority, row| {
+                                    match evo_storage::decode_management_job_for_recovery(
+                                        &row.id, &row.body,
+                                    ) {
+                                        Err(_) => {
                                             decode_errors += 1;
-                                            continue;
                                         }
-                                        let state = identity.state;
-                                        if is_terminal(state) {
-                                            continue;
+                                        Ok(None) => {}
+                                        Ok(Some(record)) => {
+                                            let identity = record.identity();
+                                            if reconstruct_persisted_job_context(
+                                                &namespace, &row, &identity, &row.id,
+                                            )
+                                            .is_err()
+                                            {
+                                                decode_errors += 1;
+                                                return Ok(());
+                                            }
+                                            let state = identity.state;
+                                            if is_terminal(state) {
+                                                return Ok(());
+                                            }
+                                            let state_label = match state {
+                                                ManagementJobState::Queued => "queued",
+                                                ManagementJobState::Running => "running",
+                                                ManagementJobState::Draining => "draining",
+                                                _ => return Ok(()),
+                                            };
+                                            *counts.entry(state_label).or_insert(0) += 1;
+                                            total_non_terminal += 1;
                                         }
-                                        let state_label = match state {
-                                            ManagementJobState::Queued => "queued",
-                                            ManagementJobState::Running => "running",
-                                            ManagementJobState::Draining => "draining",
-                                            _ => continue,
-                                        };
-                                        *counts.entry(state_label).or_insert(0) += 1;
-                                        total_non_terminal += 1;
                                     }
+                                    Ok(())
+                                },
+                            )
+                            .await
+                        {
+                            Ok(ns_truncated) => {
+                                if ns_truncated {
+                                    truncated = true;
                                 }
                             }
-                            if ns_truncated {
-                                break;
+                            Err(_) => {
+                                read_errors += 1;
                             }
-                            cursor = rows.last().map(|(priority, row)| (*priority, row.rowid));
                         }
                         if !counts.is_empty() {
                             by_namespace.insert(namespace, counts);

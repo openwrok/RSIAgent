@@ -4002,6 +4002,51 @@ async fn mt12_unconfigured_namespaces_reported_in_single_stderr_json_line_withou
                 .execute(&mut conn)
                 .await
                 .expect("insert corrupt orphan job");
+            // Also insert a non-terminal management job whose physical
+            // objects.owner differs from body.owner_actor: it must be counted
+            // in decode_errors and excluded from total_non_terminal / namespaces.
+            let mismatched_job_id = stable_id(
+                "management-job",
+                &mix_admin,
+                "backup.create",
+                "mix-mismatch",
+            );
+            let mismatched_input_id = stable_id(
+                "management-input",
+                &mix_admin,
+                "backup.create",
+                "mix-mismatch",
+            );
+            let mismatched_body = json!({
+                "id": mismatched_job_id,
+                "schema_version": "rsia.management_job.v2",
+                "operation": "backup.create",
+                "request_key": "mix-mismatch",
+                "payload_digest": hash(b"mix-mismatch"),
+                "owner_actor": mix_admin.actor(),
+                "owner_role": mix_admin.role(),
+                "state": "queued",
+                "step": "queued",
+                "private_input_ref": mismatched_input_id,
+                "result": Value::Null,
+                "error_code": Value::Null,
+                "cancel_requested": false,
+                "lease_token": Value::Null,
+                "lease_until": 0,
+                "generation": 0,
+                "diagnostics": [],
+                "created_at": evo_core::now().expect("now"),
+            })
+            .to_string();
+            sqlx::query("INSERT INTO objects(namespace,kind,id,owner,body) VALUES(?,?,?,?,?)")
+                .bind(orphan_mix_ns)
+                .bind("job")
+                .bind(&mismatched_job_id)
+                .bind("mismatched-physical-owner")
+                .bind(mismatched_body)
+                .execute(&mut conn)
+                .await
+                .expect("insert binding-mismatched orphan job");
             conn.close().await.expect("close rw");
         }
         harden_data_dir(&data_dir);
@@ -4044,7 +4089,7 @@ async fn mt12_unconfigured_namespaces_reported_in_single_stderr_json_line_withou
         );
         assert_eq!(summary_events[0]["truncated"], false);
         assert_eq!(summary_events[0]["read_errors"], 0);
-        assert_eq!(summary_events[0]["decode_errors"], 1);
+        assert_eq!(summary_events[0]["decode_errors"], 2);
         serve.kill_and_wait();
     }
 
@@ -4115,11 +4160,13 @@ async fn mt12_unconfigured_namespaces_reported_in_single_stderr_json_line_withou
     }
 
     // -------------------------------------------------------------------------
-    // Case 3: Multi-page pagination (> 64 rows; 150 non-terminal jobs spanning
-    // 3 pages of 64) must count every page without stopping at page 1.
+    // Case 3: Single-query streaming scan over 150 interleaved terminal and
+    // non-terminal rows delivers all 150 rows without duplicates or skips in
+    // strict `(priority ASC, rowid DESC)` order, and `rsia serve` reports the
+    // exact non-terminal state totals.
     // -------------------------------------------------------------------------
     {
-        let scratch = Scratch::new("unconf-ns-paginated");
+        let scratch = Scratch::new("unconf-ns-stream-order");
         let data_dir = scratch.0.join("data");
         fs::DirBuilder::new()
             .mode(0o700)
@@ -4143,16 +4190,62 @@ async fn mt12_unconfigured_namespaces_reported_in_single_stderr_json_line_withou
             store.close().await;
         }
         let mut specs = Vec::with_capacity(150);
-        for i in 0..70 {
-            specs.push((format!("page-q-{i:04}"), "queued", 0));
-        }
-        for i in 0..50 {
-            specs.push((format!("page-r-{i:04}"), "running", 1));
-        }
         for i in 0..30 {
-            specs.push((format!("page-d-{i:04}"), "draining", 1));
+            specs.push((format!("stream-term-{i:04}"), "succeeded", 1));
+            specs.push((format!("stream-q-{i:04}"), "queued", 0));
+            specs.push((format!("stream-r-{i:04}"), "running", 1));
+            specs.push((format!("stream-d-{i:04}"), "draining", 1));
         }
+        for i in 30..50 {
+            specs.push((format!("stream-q-{i:04}"), "queued", 0));
+        }
+        for i in 30..40 {
+            specs.push((format!("stream-r-{i:04}"), "running", 1));
+        }
+        assert_eq!(specs.len(), 150);
         insert_bulk_unconfigured_jobs(&db_path, orphan_page_ns, "page-admin", &specs).await;
+
+        {
+            let store = Store::open(&db_path)
+                .await
+                .expect("open store for order check");
+            let mut session = store.session().await.expect("session");
+            let mut visited: Vec<(i64, i64, String)> = Vec::new();
+            let truncated = session
+                .scan_unconfigured_job_rows_by_namespace(orphan_page_ns, 10_000, |priority, row| {
+                    visited.push((priority, row.rowid, row.id));
+                    Ok(())
+                })
+                .await
+                .expect("stream 150 rows");
+            session.commit().await.expect("commit");
+            store.close().await;
+
+            assert!(!truncated, "150 rows must not truncate at 10,000 limit");
+            assert_eq!(visited.len(), 150, "all 150 rows must arrive");
+            let unique_ids: BTreeSet<&str> = visited.iter().map(|(_, _, id)| id.as_str()).collect();
+            assert_eq!(unique_ids.len(), 150, "no duplicate rows permitted");
+            for pair in visited.windows(2) {
+                let (p0, r0, _) = &pair[0];
+                let (p1, r1, _) = &pair[1];
+                assert!(
+                    p0 < p1 || (p0 == p1 && r0 > r1),
+                    "expected strict (priority ASC, rowid DESC) ordering, got {pair:?}"
+                );
+            }
+            let priority_zero_count = visited.iter().filter(|(p, _, _)| *p == 0).count();
+            let priority_one_count = visited.iter().filter(|(p, _, _)| *p == 1).count();
+            assert_eq!(priority_zero_count, 120, "120 non-terminal rows first");
+            assert_eq!(
+                priority_one_count, 30,
+                "30 terminal rows after non-terminal"
+            );
+            assert!(
+                visited[..120].iter().all(|(p, _, _)| *p == 0)
+                    && visited[120..].iter().all(|(p, _, _)| *p == 1),
+                "every priority=0 row must precede every priority=1 row"
+            );
+        }
         harden_data_dir(&data_dir);
 
         let log = scratch.0.join("serve.stderr");
@@ -4176,14 +4269,14 @@ async fn mt12_unconfigured_namespaces_reported_in_single_stderr_json_line_withou
         let summary_events =
             stderr_json_events(&log, "management_recovery_unconfigured_namespace_jobs");
         assert_eq!(summary_events.len(), 1, "{summary_events:?}");
-        assert_eq!(summary_events[0]["total_non_terminal"], 150);
+        assert_eq!(summary_events[0]["total_non_terminal"], 120);
         assert_eq!(
             summary_events[0]["namespaces"],
             json!({
                 orphan_page_ns: {
                     "draining": 30,
-                    "queued": 70,
-                    "running": 50,
+                    "queued": 50,
+                    "running": 40,
                 }
             })
         );
@@ -4194,10 +4287,11 @@ async fn mt12_unconfigured_namespaces_reported_in_single_stderr_json_line_withou
     }
 
     // -------------------------------------------------------------------------
-    // Case 4: Truncation (> 10,000 rows) + non-terminal priority: 10,060 older
-    // terminal rows precede 5 newest non-terminal rows. The scan prioritizes
-    // non-terminal rows first so all 5 newest non-terminal jobs are reported
-    // AND sets truncated: true on the single JSON summary line.
+    // Case 4: Truncation (> 10,000 rows) + non-terminal priority + timing guard
+    // (<= 2s in debug build): 10,060 older terminal rows precede 5 newest
+    // non-terminal rows. The single-query stream prioritizes non-terminal rows
+    // first so all 5 newest non-terminal jobs are reported, sets truncated: true,
+    // and completes the 10k scan well within 2 seconds.
     // -------------------------------------------------------------------------
     {
         let scratch = Scratch::new("unconf-ns-truncated");
@@ -4234,6 +4328,60 @@ async fn mt12_unconfigured_namespaces_reported_in_single_stderr_json_line_withou
             specs.push((format!("new-running-{i:02}"), "running", 1));
         }
         insert_bulk_unconfigured_jobs(&db_path, orphan_trunc_ns, "trunc-admin", &specs).await;
+
+        {
+            let store = Store::open(&db_path)
+                .await
+                .expect("open store for 10k timing");
+            let mut session = store.session().await.expect("session");
+            let mut visited_count = 0_usize;
+            let mut priority_zero_rows: Vec<i64> = Vec::new();
+            let scan_start = Instant::now();
+            let truncated = session
+                .scan_unconfigured_job_rows_by_namespace(
+                    orphan_trunc_ns,
+                    10_000,
+                    |priority, row| {
+                        if priority == 0 {
+                            assert_eq!(
+                                visited_count,
+                                priority_zero_rows.len(),
+                                "all priority=0 rows must arrive before any terminal row"
+                            );
+                            priority_zero_rows.push(row.rowid);
+                        }
+                        visited_count += 1;
+                        Ok(())
+                    },
+                )
+                .await
+                .expect("stream 10k rows");
+            let scan_elapsed = scan_start.elapsed();
+            session.commit().await.expect("commit");
+            store.close().await;
+
+            assert!(
+                truncated,
+                "10,065 rows must report truncated=true at 10,000 limit"
+            );
+            assert_eq!(
+                visited_count, 10_000,
+                "scan must cap visited rows at 10,000"
+            );
+            assert_eq!(
+                priority_zero_rows.len(),
+                5,
+                "all 5 non-terminal rows must arrive first"
+            );
+            assert!(
+                priority_zero_rows.windows(2).all(|w| w[0] > w[1]),
+                "priority=0 rows must arrive in strictly descending rowid order: {priority_zero_rows:?}"
+            );
+            assert!(
+                scan_elapsed <= Duration::from_secs(2),
+                "10k unconfigured-namespace single-query scan took {scan_elapsed:?}, exceeding 2s debug budget"
+            );
+        }
         harden_data_dir(&data_dir);
 
         let log = scratch.0.join("serve.stderr");
