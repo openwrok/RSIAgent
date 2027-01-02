@@ -9,6 +9,13 @@ fn derived(prefix: &str, preimage: &Value) -> Result<String> {
     Ok(format!("{prefix}{}", &digest[..32]))
 }
 
+/// Whether `id` has the form of every `record_id` derived here.
+pub(crate) fn is_record_id(id: &str) -> bool {
+    id.strip_prefix("rec_").is_some_and(|hex| {
+        hex.len() == 32 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
 pub fn lineage_id(bank_id: &str, scope_id: &str, signal_sha256: &str) -> Result<String> {
     derived(
         "lin_",
@@ -87,6 +94,20 @@ pub fn receipt_id(
         "rcpt_",
         &json!({"schema": "rsia.memory_recall_receipt.v1", "bank_id": bank_id,
             "bank_epoch_id": bank_epoch_id, "actor": actor, "request_key": request_key}),
+    )
+}
+
+/// Derived session scope (`sess:<32 hex>`) from `(namespace, actor, session_id)`
+/// using the canonical `rsia.session_scope.v1` JCS preimage (plan2:D-21, plan2:D-53).
+pub fn session_scope_id(namespace: &str, actor: &str, session_id: &str) -> Result<String> {
+    derived(
+        "sess:",
+        &json!({
+            "schema": "rsia.session_scope.v1",
+            "namespace": namespace,
+            "actor": actor,
+            "session_id": session_id,
+        }),
     )
 }
 
@@ -198,6 +219,26 @@ mod tests {
             )
             .unwrap();
             assert_eq!(digest, case["sha256"].as_str().unwrap(), "{}", case["name"]);
+        }
+    }
+
+    #[test]
+    fn session_scope_id_matches_norm_vectors() {
+        const SESSION_VECTORS: &str = include_str!(
+            "../../../../docs/phase2/norms/n8-client-local-formats/vectors/session-scope.json"
+        );
+        let file: Value = serde_json::from_str(SESSION_VECTORS).unwrap();
+        let cases = file["cases"].as_array().unwrap();
+        assert!(!cases.is_empty());
+        for case in cases {
+            let input = &case["input"];
+            let got = session_scope_id(
+                input["namespace"].as_str().unwrap(),
+                input["actor"].as_str().unwrap(),
+                input["session_id"].as_str().unwrap(),
+            )
+            .unwrap();
+            assert_eq!(got, case["scope_id"].as_str().unwrap());
         }
     }
 

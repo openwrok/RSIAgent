@@ -17,6 +17,7 @@ refusal too; it is raised, among other cases, when a commit cannot be found.
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 
 import owner_approval as oa
@@ -39,9 +40,21 @@ def _no_constant(name: str) -> object:
     raise ManifestError(f"{name} is not a JSON number")
 
 
+def _finite_float(raw: str) -> float:
+    value = float(raw)
+    if not math.isfinite(value):
+        raise ManifestError("non-finite JSON number")
+    return value
+
+
 def parse_json(raw: bytes) -> object:
     try:
-        return json.loads(raw.decode("utf-8"), object_pairs_hook=_no_duplicates, parse_constant=_no_constant)
+        return json.loads(
+            raw.decode("utf-8"),
+            object_pairs_hook=_no_duplicates,
+            parse_constant=_no_constant,
+            parse_float=_finite_float,
+        )
     except ManifestError:
         raise
     except (ValueError, RecursionError) as error:

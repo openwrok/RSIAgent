@@ -13,8 +13,8 @@
 //! snapshot directory and its empty `rsia.revoke_delta.v1` file.
 
 use crate::lifecycle::{
-    BACKUP_SCHEMA, BackupFileEntry, BackupManifest, BackupMigrationEntry, BackupWatermarkEntry,
-    backup_identity, check_backup_ancestors, create_backup_dir, file_entry, hex,
+    BackupFileEntry, BackupManifest, BackupMigrationEntry, BackupWatermarkEntry, backup_identity,
+    backup_schema_for_migrations, check_backup_ancestors, create_backup_dir, file_entry, hex,
     is_unopened_wal_database, publish_backup_directory, sync_directory, sync_file,
     verify_backup_members, write_backup_member,
 };
@@ -132,6 +132,8 @@ pub async fn open_upgrade_database(db_path: &Path) -> Result<UpgradeDatabaseHand
         .ok_or_else(|| Error::Conflict("database path has no parent directory".into()))?
         .to_path_buf();
 
+    crate::check_restore_scrub_header_user_version(db_path, false)?;
+
     let opts = SqliteConnectOptions::new()
         .filename(db_path)
         .create_if_missing(false)
@@ -151,6 +153,10 @@ pub async fn open_upgrade_database(db_path: &Path) -> Result<UpgradeDatabaseHand
         return Err(Error::Conflict(format!(
             "cannot enforce PRAGMA query_only=ON: {error}"
         )));
+    }
+    if let Err(error) = crate::check_restore_scrub_marker_conn(&mut conn, false).await {
+        let _ = conn.close().await;
+        return Err(error);
     }
     Ok(UpgradeDatabaseHandle {
         data_dir,
@@ -515,7 +521,7 @@ async fn run_upgrade_snapshot_inner(
     blobs.sort_by(|left, right| left.path.cmp(&right.path));
 
     let manifest = BackupManifest {
-        schema_version: BACKUP_SCHEMA.into(),
+        schema_version: backup_schema_for_migrations(&migrations).into(),
         complete: true,
         database,
         blobs,

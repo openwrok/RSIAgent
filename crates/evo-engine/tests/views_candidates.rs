@@ -687,6 +687,7 @@ async fn candidate_diff_against_empty_root_approved_release_and_v4_memory_policy
         expected_parent_release_id: None,
         expected_pointer_epoch: 0,
         state: PersistentReleaseState::Active,
+        delivery_environment_digest: None,
     };
     let parent_sel = json!({
         "id": rel1.bundle_digest,

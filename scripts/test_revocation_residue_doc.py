@@ -1,0 +1,253 @@
+"""What docs/operations.md says a revocation leaves behind (plan2:D-77)."""
+
+import re
+import sqlite3
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+HEADING = "## What a revocation leaves behind"
+SCRUB_HEADING = "## Physical erasure boundary of `rsia restore-scrub`"
+ARCHIVE_BACKUP_HEADING = "## Fresh backup after service-run archiving"
+
+# Each paragraph and every name it puts in backticks.
+TABLES = {
+    "Cleared": {"memory_records", "code_rounds", "memory_token_postings", "idempotency"},
+    "Kept, without text": {
+        "memory_recall_receipts",
+        "memory_recall_receipt_items",
+        "memory_diff_events",
+        "memory_ingests",
+        "memory_promotions",
+        "memory_snapshots",
+    },
+    "May remain on the medium": set(),
+    "Copies outside the engine": set(),
+}
+COLUMNS = {
+    "Cleared": {
+        "narrative_summary",
+        "own_details",
+        "inherited_details_block",
+        "patch_blob",
+    },
+    "Kept, without text": {
+        "content_sha256",
+        "signal_sha256",
+        "payload_sha256",
+        "original_patch_sha256",
+        "redacted_patch_sha256",
+    },
+    "May remain on the medium": set(),
+    "Copies outside the engine": set(),
+}
+# Not in the plan's list, but kept all the same.
+KEPT_BESIDES_THE_LIST = {
+    "worktree_state_sha256",
+    "request_payload_sha256",
+    "memory_context_sha256",
+    "request_digest",
+    "first_response_digest",
+    "acceptance_attestation_digest",
+    "ns_revoke_digest",
+    "policy_digest",
+    "first_response_json",
+}
+# Not a table or a column: a field of a stored body, a record format, a host's field.
+OTHER = {
+    "Cleared": {"goal"},
+    "Kept, without text": {"rsia.memory_acceptance.v1", "ingest_trace"},
+    "Copies outside the engine": {"transcript_path"},
+}
+
+
+def section(text, heading=HEADING):
+    if text.count(heading + "\n") != 1:
+        raise ValueError(f"the section {heading!r} is not there exactly once")
+    return text.split(heading + "\n")[1].split("\n## ")[0]
+
+
+def paragraphs(text):
+    """The names in backticks of each paragraph, `table.column` as two."""
+    out = {}
+    for title, body in re.findall(r"^- \*\*(.+?):\*\*(.*?)(?=^- |\Z)", text, re.M | re.S):
+        names = re.findall(r"`([^`]+)`", body)
+        out[title] = set()
+        for name in names:
+            split = re.fullmatch(r"([a-z_]+)\.([a-z_]+)", name)
+            out[title].update(split.groups() if split else [name])
+    return out
+
+
+def schema():
+    database = sqlite3.connect(":memory:")
+    for path in sorted((ROOT / "crates/evo-storage/migrations").glob("*.sql")):
+        database.executescript(path.read_text(encoding="utf-8"))
+    tables = [row[0] for row in database.execute("SELECT name FROM sqlite_schema WHERE type='table'")]
+    return {
+        table: {row[1] for row in database.execute(f'PRAGMA table_info("{table}")')}
+        for table in tables
+    }
+
+
+class RevocationResidueDoc(unittest.TestCase):
+    def setUp(self):
+        doc = (ROOT / "docs/operations.md").read_text(encoding="utf-8")
+        self.section = section(doc, HEADING)
+        self.scrub_section = section(doc, SCRUB_HEADING)
+        self.archive_backup_section = section(doc, ARCHIVE_BACKUP_HEADING)
+        self.known_limits = (ROOT / "docs/known-limits.md").read_text(encoding="utf-8")
+
+    def test_each_paragraph_names_its_tables_and_columns_and_no_others(self):
+        want = {
+            title: TABLES[title] | COLUMNS[title] | OTHER.get(title, set()) for title in TABLES
+        }
+        want["Kept, without text"] |= KEPT_BESIDES_THE_LIST
+        self.assertEqual(paragraphs(self.section), want)
+
+    def test_no_digest_column_of_a_memory_table_is_left_out(self):
+        digests = {
+            column
+            for table, columns in schema().items()
+            if table.startswith(("memory_", "code_"))
+            for column in columns
+            if column.endswith(("_sha256", "_digest"))
+        }
+        listed = COLUMNS["Kept, without text"] | KEPT_BESIDES_THE_LIST
+        self.assertEqual(digests, listed - {"first_response_json"})
+
+    def test_every_name_is_in_the_database(self):
+        tables = schema()
+        for title in TABLES:
+            self.assertLessEqual(TABLES[title], tables.keys())
+            self.assertLessEqual(COLUMNS[title], set().union(*tables.values()))
+        run = (ROOT / "crates/evo-storage/src/revocation.rs").read_text(encoding="utf-8")
+        self.assertIn("pub goal: String,", run)
+        for table, column in [
+            ("memory_records", "narrative_summary"),
+            ("memory_records", "own_details"),
+            ("memory_records", "inherited_details_block"),
+            ("memory_records", "content_sha256"),
+            ("memory_records", "signal_sha256"),
+            ("memory_ingests", "payload_sha256"),
+            ("code_rounds", "patch_blob"),
+            ("code_rounds", "original_patch_sha256"),
+            ("code_rounds", "redacted_patch_sha256"),
+        ]:
+            self.assertIn(column, tables[table], table)
+
+    def test_complete_is_not_said_to_erase_the_disk(self):
+        text = " ".join(self.section.split())
+        self.assertIn("**It does not mean that the text is gone from the disk.**", text)
+        self.assertIn(
+            "replaying `ingest_trace` with the same idempotency key returns that stored first response and does not reflect subsequent revocations",
+            text,
+        )
+        self.assertIn(
+            "Revoking a single memory record directly does not guarantee clearing code-round patches written in the same ingest; to clear every patch of that run, revoke the service run itself.",
+            text,
+        )
+
+    def test_restore_scrub_physical_erasure_boundary_is_stated(self):
+        text = " ".join(self.scrub_section.split())
+        self.assertIn("`PRAGMA secure_delete = ON`", text)
+        self.assertIn("`VACUUM`", text)
+        self.assertIn("`PRAGMA wal_checkpoint(TRUNCATE)`", text)
+        self.assertIn(
+            "raw bytes of the three SQLite files inside the restored data directory (the main database file, `-wal`, and `-shm`)",
+            text,
+        )
+        self.assertIn("older backup files", text)
+        self.assertIn("physical storage-device", text)
+        self.assertIn("free pages left behind by routine online revocation cleanup", text)
+        # Operational requirements: every restore (including zero new revocations),
+        # in-DB marker, epoch rotation, --rsia-bin / RSIA_BIN / --defer-scrub /
+        # --scrub-timeout, manual command, and leftover .dest.restore-* staging dirs.
+        self.assertIn("including restores with zero new revocations", text)
+        self.assertIn("`PRAGMA user_version = 1`", text)
+        self.assertIn("`bank_epoch_id`", text)
+        self.assertIn("`--rsia-bin /path/to/rsia`", text)
+        self.assertIn("`RSIA_BIN=/path/to/rsia`", text)
+        self.assertIn("`--defer-scrub`", text)
+        self.assertIn("`--scrub-timeout <seconds>`", text)
+        self.assertIn("rsia restore-scrub --data-dir <restored-dir> --trusted-revocations-db <trusted-anchor-db>", text)
+        self.assertIn("`.dest.restore-*`", text)
+        self.assertIn("older intermediate build that includes migration `0010`", text)
+
+        known_limits = " ".join((ROOT / "docs/known-limits.md").read_text(encoding="utf-8").split())
+        self.assertIn("including restores with zero new revocations", known_limits)
+        self.assertIn("`PRAGMA user_version = 1`", known_limits)
+        self.assertIn("`--rsia-bin <path/to/rsia>`", known_limits)
+        self.assertIn("`RSIA_BIN=<path/to/rsia>`", known_limits)
+        self.assertIn("`--defer-scrub`", known_limits)
+        self.assertIn("`bank_epoch_id`", known_limits)
+        self.assertIn(
+            "rsia restore-scrub --data-dir <restored-dir> --trusted-revocations-db <trusted-anchor-db>",
+            known_limits,
+        )
+
+    def test_fresh_backup_after_service_run_archiving_is_documented(self):
+        ops = " ".join(self.archive_backup_section.split())
+        limits = " ".join(self.known_limits.split())
+        for text in (ops, limits):
+            self.assertNotIn("cleanup or", text.lower())
+            self.assertIn("`rsia.service_run_archive.v1`", text)
+            self.assertIn(
+                "passing `run_archive_after_days` to `memory.cleanup.run` still returns HTTP 400 `management_operation_not_wired`, so no command currently produces `rsia.service_run_archive.v1` records",
+                text,
+            )
+            self.assertIn(
+                "in any namespace that has a revocation watermark in the backup, if any service run was archived after the backup",
+                text,
+            )
+            self.assertIn(
+                "namespaces without a watermark in the backup are outside this check",
+                text,
+            )
+            self.assertIn("fresh backup", text.lower())
+
+    def test_a_lost_or_foreign_name_is_seen(self):
+        for old, new in [
+            ("`code_rounds.patch_blob`", "`code_rounds.redacted_patch_sha256`"),
+            ("`memory_snapshots`", "snapshots"),
+            ("- **May remain on the medium:**", "- May remain on the medium:"),
+        ]:
+            changed = self.section.replace(old, new)
+            self.assertNotEqual(changed, self.section, old)
+            self.assertNotEqual(paragraphs(changed), paragraphs(self.section), old)
+
+    def test_memory_cleanup_doc_states_prior_retention_and_backup_restore_behavior(self):
+        ops = (ROOT / "docs/operations.md").read_text(encoding="utf-8")
+        heading = "## Memory cleanup (`memory.cleanup.run`)"
+        self.assertEqual(ops.count(heading + "\n"), 1)
+        body = " ".join(ops.split(heading + "\n")[1].split("\n## ")[0].split())
+        self.assertIn(
+            "if an earlier cleanup ran with a shorter `receipt_retention_days`, idle archiving only sees the recall receipts that still remain.",
+            body,
+        )
+        self.assertIn("`backup.create` (`Store::backup`) backs up only `rsia.sqlite3` and `blobs/` and excludes `exports/`", body)
+        self.assertIn("`scripts/restore_backup.py` refuses backup directories containing `exports/`", body)
+        self.assertIn(
+            "contain at least every deleted recall receipt and may also contain receipts that remain in the database if the process exited before commit; whether a receipt is still in the database is authoritative",
+            body,
+        )
+        self.assertIn(
+            "same recall receipt may appear across export files from different jobs; deduplicate exported records by `receipt_id`",
+            body,
+        )
+        self.assertIn(
+            "last line of an export file may be incomplete; discard a trailing line that fails to parse",
+            body,
+        )
+        self.assertIn(
+            "When a cleanup job fails and its result omits `export_file`, a file for that job id (`cleanup-<job_id>.jsonl`) may still remain under `exports/`",
+            body,
+        )
+        self.assertIn(
+            "Supplying `run_archive_after_days` currently returns HTTP 400 `management_operation_not_wired`; do not pass `run_archive_after_days` until service-run archiving is wired",
+            body,
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

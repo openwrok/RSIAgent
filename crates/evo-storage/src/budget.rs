@@ -2471,7 +2471,11 @@ impl Store {
                  FROM root_budget_calls
                  WHERE ((state='dispatched'
                        AND NOT (stage='task_execution'
-                         AND COALESCE(request_artifact_schema,'')='rsia.formal_task_request.v1'
+                         AND (COALESCE(request_artifact_schema,'')='rsia.formal_task_request.v1'
+                           OR (COALESCE(request_artifact_schema,'')='rsia.redacted.v1'
+                             AND COALESCE(json_valid(request_artifact_body),0)=1
+                             AND COALESCE(json_extract(request_artifact_body,'$.schema_version'),'')='rsia.redacted.v1'
+                             AND COALESCE(json_extract(request_artifact_body,'$.original_schema'),'')='rsia.formal_task_request.v1'))
                          AND lease_until>=? AND lease_until<=?))
                      OR (state='uncertain' AND dispatch_id IS NOT NULL AND execution_closed=0)
                      OR (state='finalized' AND dispatch_id IS NOT NULL AND execution_closed=0
@@ -2825,6 +2829,51 @@ impl Session {
             Some((per_call, _)) => StagePerCallLimit::Allocated(per_call),
             None => StagePerCallLimit::Unallocated,
         })
+    }
+
+    /// Read-only remaining total budget (`stage_total - (known_actual + held_reservation)`)
+    /// for `stage` under the active root stage plan in this Session, using
+    /// `root_budget_monetary_snapshot`'s `stage_totals`. Returns `Ok(None)` when
+    /// `billing_scope` has no active stage plan or `stage` has no allocation.
+    pub async fn root_stage_remaining_total_micros(
+        &mut self,
+        ctx: &Context,
+        billing_scope: &str,
+        stage: BudgetStage,
+    ) -> Result<Option<u128>> {
+        let Some(active) = self.active_root_stage_plan(ctx, billing_scope).await? else {
+            return Ok(None);
+        };
+        let Some((_, stage_total)) = plan_stage_limits_micros(&active.plan, stage)? else {
+            return Ok(None);
+        };
+        let snapshot = root_budget_monetary_snapshot_in_tx(&mut self.tx, billing_scope).await?;
+        let (known_actual, held_reservation) = match snapshot
+            .stage_totals
+            .iter()
+            .find(|entry| entry.stage == stage)
+        {
+            Some(entry) => (
+                entry
+                    .known_actual_micros
+                    .parse::<i128>()
+                    .map_err(|_| Error::Internal)?,
+                entry
+                    .held_reservation_micros
+                    .parse::<i128>()
+                    .map_err(|_| Error::Internal)?,
+            ),
+            None => (0_i128, 0_i128),
+        };
+        let used = known_actual
+            .checked_add(held_reservation)
+            .ok_or(Error::Internal)?;
+        let total = i128::from(stage_total);
+        if used < 0 || total <= used {
+            return Ok(Some(0));
+        }
+        let remaining = u128::try_from(total - used).map_err(|_| Error::Internal)?;
+        Ok(Some(remaining))
     }
 
     /// Writes the immutable control-to-active-plan relation in the control's

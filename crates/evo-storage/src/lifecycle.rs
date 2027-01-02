@@ -1,6 +1,7 @@
 //! Resumable cleanup derived from the authoritative tombstone, watermark and typed edges.
 
 use super::{Store, internal};
+use crate::memory::run_archive::{SERVICE_RUN_ARCHIVE_SCHEMA, service_run_archive_body};
 use evo_core::evidence::RevocableSourceKind;
 use evo_core::{Context, Error, Result, Role, fingerprint, identifier};
 use serde::{Deserialize, Serialize};
@@ -18,7 +19,49 @@ use tokio::sync::OwnedRwLockWriteGuard;
 
 pub const REVOKE_TOMBSTONE_SCHEMA: &str = "rsia.revoke_tombstone.v1";
 pub const MAX_CLEANUP_EDGE_PAGE: usize = 1_000;
-pub const BACKUP_SCHEMA: &str = "rsia.backup.v2";
+pub const BACKUP_SCHEMA: &str = "rsia.backup.v3";
+pub const BACKUP_SCHEMA_V2: &str = "rsia.backup.v2";
+pub const CURRENT_BACKUP_MIGRATIONS: [i64; 9] = [1, 2, 4, 5, 6, 7, 8, 9, 10];
+pub const V2_BACKUP_MIGRATIONS: [i64; 7] = [1, 2, 4, 5, 6, 7, 8];
+pub const V2_MIN_BACKUP_MIGRATION: i64 = 5;
+pub const V2_MAX_BACKUP_MIGRATION: i64 = 8;
+
+/// Selects the manifest `schema_version` from a database's migration ledger
+/// (`plan2:A1-03`, `plan2:AM-59`): highest version `<= 0008` writes
+/// `rsia.backup.v2`; otherwise `rsia.backup.v3`. Shared by `Store::backup`
+/// and `rsia upgrade-snapshot`.
+pub fn backup_schema_for_migrations(migrations: &[BackupMigrationEntry]) -> &'static str {
+    let max_version = migrations
+        .iter()
+        .map(|entry| entry.version)
+        .max()
+        .unwrap_or(0);
+    if max_version <= V2_MAX_BACKUP_MIGRATION {
+        BACKUP_SCHEMA_V2
+    } else {
+        BACKUP_SCHEMA
+    }
+}
+
+/// Whether `(schema_version, versions)` is an accepted backup manifest pair
+/// (`plan2:A1-03`), matching `scripts/restore_backup.py::valid_backup_schema_for_versions`:
+/// - `versions` must be a non-empty contiguous prefix of [`CURRENT_BACKUP_MIGRATIONS`];
+/// - `rsia.backup.v2` accepts `0001..N` with `5 <= N <= 8`;
+/// - `rsia.backup.v3` accepts any contiguous prefix of the current set containing `0009`.
+pub fn valid_backup_schema_for_versions(schema_version: &str, versions: &[i64]) -> bool {
+    if versions.is_empty()
+        || versions.len() > CURRENT_BACKUP_MIGRATIONS.len()
+        || versions != &CURRENT_BACKUP_MIGRATIONS[..versions.len()]
+    {
+        return false;
+    }
+    let last = *versions.last().expect("non-empty versions");
+    match schema_version {
+        BACKUP_SCHEMA_V2 => (V2_MIN_BACKUP_MIGRATION..=V2_MAX_BACKUP_MIGRATION).contains(&last),
+        BACKUP_SCHEMA => last >= 9,
+        _ => false,
+    }
+}
 
 /// A single validated component beneath this Store's fixed backup root.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -215,8 +258,9 @@ impl BackupPreparation {
         lease_token: Option<String>,
     ) -> Result<PreparingBackup> {
         let guard = self.store.blob_lock.clone().write_owned().await;
-        // A successful pool borrow precedes even the first filesystem operation.
-        let connection = self.store.pool.acquire().await.map_err(internal)?;
+        // A successful pool borrow and pending-scrub check precede even the first filesystem operation.
+        let mut connection = self.store.pool.acquire().await.map_err(internal)?;
+        crate::check_restore_scrub_marker_conn(&mut connection, false).await?;
         if !cfg!(any(target_os = "linux", target_os = "macos")) {
             return Err(Error::Invalid("backup unsupported platform".into()));
         }
@@ -452,6 +496,7 @@ impl PreparingBackup {
 
     async fn snapshot(&mut self, deadline: Instant, stopped: Arc<AtomicBool>) -> Result<()> {
         let mut connection = self.store.pool.acquire().await.map_err(internal)?;
+        crate::check_restore_scrub_marker_conn(&mut connection, false).await?;
         if backup_identity(&self.root, true)? != self.progress.source
             || backup_identity(&self.parent, true)? != self.progress.parent
             || backup_identity(&self.temp, true)? != self.progress.temporary
@@ -501,7 +546,7 @@ impl PreparingBackup {
         let mut blobs = copy_backup_blobs(&self.store, &self.temp).await?;
         blobs.sort_by(|left, right| left.path.cmp(&right.path));
         let manifest = BackupManifest {
-            schema_version: BACKUP_SCHEMA.into(),
+            schema_version: backup_schema_for_migrations(&migrations).into(),
             complete: true,
             database,
             blobs,
@@ -703,8 +748,24 @@ pub(crate) async fn write_backup_member(path: &Path, bytes: &[u8]) -> Result<()>
     file.sync_all().await.map_err(internal)
 }
 
+/// Whether a backup manifest carries a supported schema version paired with
+/// an allowed migration ledger (`plan2:A1-03`):
+/// - every entry must have `success == true`;
+/// - `(schema_version, versions)` must satisfy [`valid_backup_schema_for_versions`].
+pub fn valid_backup_manifest_schema(manifest: &BackupManifest) -> bool {
+    if !manifest.migrations.iter().all(|entry| entry.success) {
+        return false;
+    }
+    let versions: Vec<i64> = manifest
+        .migrations
+        .iter()
+        .map(|entry| entry.version)
+        .collect();
+    valid_backup_schema_for_versions(&manifest.schema_version, &versions)
+}
+
 pub(crate) async fn verify_backup_members(root: &Path, manifest: &BackupManifest) -> Result<()> {
-    if manifest.schema_version != BACKUP_SCHEMA
+    if !valid_backup_manifest_schema(manifest)
         || !manifest.complete
         || manifest.database.path != "rsia.sqlite3"
     {
@@ -984,7 +1045,19 @@ impl LifecycleStore {
         validate_source(&source)?;
         evo_core::text(reason, "revoke reason", 512)?;
         valid_time(now)?;
-        let existing_source = session.object_row(ctx, &source.kind, &source.id).await?;
+        let source_exists = if source.kind == "memory_record" {
+            crate::revocation::registered_memory_record_in_tx(
+                &mut session.tx,
+                ctx.namespace(),
+                &source.id,
+            )
+            .await?
+        } else {
+            session
+                .object_row(ctx, &source.kind, &source.id)
+                .await?
+                .is_some()
+        };
         let existing_tombstone = session
             .object_row(ctx, "tombstone", &source.id)
             .await?
@@ -996,12 +1069,12 @@ impl LifecycleStore {
                     })
             })
             .transpose()?;
-        if existing_source.is_none() && existing_tombstone.is_none() {
+        if !source_exists && existing_tombstone.is_none() {
             return Err(Error::NotFound);
         }
         if let Some(tombstone) = existing_tombstone {
-            // A tombstone is keyed by the id of its source alone, so a run and an
-            // artifact that share an id share one tombstone, written for whichever
+            // A tombstone is keyed by the id of its source alone, so two sources
+            // of different kinds that share an id share one tombstone, written for whichever
             // was revoked first. A request for the other kind finds no job of its
             // own under that tombstone: it is a name conflict, not corruption (this
             // used to fall through to `Internal` below). Nothing is written for it:
@@ -1010,11 +1083,11 @@ impl LifecycleStore {
             // watermark sequence. Keying the tombstone by kind as well (§11.1) is a
             // separate change.
             if tombstone.source_kind != source.kind {
-                if existing_source.is_none() {
+                if !source_exists {
                     return Err(Error::NotFound);
                 }
                 let revoked_as = match tombstone.source_kind.as_str() {
-                    kind @ ("run" | "artifact") => kind,
+                    kind @ ("run" | "artifact" | "memory_record") => kind,
                     // Not a kind `begin_revoke` writes; do not echo a stored string.
                     _ => "an unrecognised source kind",
                 };
@@ -1037,7 +1110,9 @@ impl LifecycleStore {
             return status.ok_or(Error::Internal);
         }
         if source.kind == "artifact" {
-            existing_source.ok_or(Error::NotFound)?;
+            if !source_exists {
+                return Err(Error::NotFound);
+            }
             if !crate::revocation::registered_source_in_tx(
                 &mut session.tx,
                 ctx.namespace(),
@@ -1073,14 +1148,13 @@ impl LifecycleStore {
         session
             .put(ctx, "tombstone", &source.id, ctx.actor(), &tombstone)
             .await?;
-        let job_hash = fingerprint(&(
+        let job_id = revoke_cleanup_job_id(
             ctx.namespace(),
             &source.kind,
             &source.id,
             watermark_seq,
             &watermark_digest,
-        ))?;
-        let job_id = format!("revoke-{}", &job_hash[..32]);
+        )?;
         sqlx::query(
             "INSERT INTO revoke_cleanup_jobs(
                namespace,job_id,source_kind,source_id,watermark_seq,watermark_digest,
@@ -1196,6 +1270,7 @@ impl LifecycleStore {
         .execute(&mut **tx)
         .await
         .map_err(internal)?;
+        let mut memory_rows = crate::memory::cleanup::MAX_CLEANUP_PAGE;
         for _ in 0..edge_page_limit.min(128) {
             let frontier = sqlx::query(
                 "SELECT seq,node_kind,node_id,cursor_src_kind,cursor_src_id
@@ -1204,22 +1279,27 @@ impl LifecycleStore {
             )
             .bind(ctx.namespace())
             .bind(job_id)
-            .fetch_optional(&mut **tx)
+            .fetch_optional(&mut *session.tx)
             .await
             .map_err(internal)?;
             let Some(frontier) = frontier else { break };
-            expand_frontier(
-                tx,
+            let page_left = expand_frontier(
+                session,
                 store,
                 ctx,
                 job_id,
                 &status.source,
                 &frontier,
+                &mut memory_rows,
                 edge_page_limit,
                 now,
             )
             .await?;
+            if !page_left {
+                break;
+            }
         }
+        let tx = &mut session.tx;
         let formal_caught_up =
             catch_up_old_formal_cleanup(tx, ctx, job_id, edge_page_limit, now).await?;
         let pending: i64 = sqlx::query_scalar(
@@ -2065,24 +2145,27 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+/// `false`: the memory rows of the step are used up and the node stays queued.
 #[allow(clippy::too_many_arguments)]
 async fn expand_frontier(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    session: &mut crate::Session,
     store: &Store,
     ctx: &Context,
     job_id: &str,
     source: &TypedObjectRef,
     frontier: &sqlx::sqlite::SqliteRow,
+    memory_rows: &mut usize,
     limit: usize,
     now: i64,
-) -> Result<()> {
+) -> Result<bool> {
+    let tx = &mut session.tx;
     let seq: i64 = frontier.try_get("seq").map_err(internal)?;
     let node_kind: String = frontier.try_get("node_kind").map_err(internal)?;
     let node_id: String = frontier.try_get("node_id").map_err(internal)?;
     let cursor_kind: Option<String> = frontier.try_get("cursor_src_kind").map_err(internal)?;
     let cursor_id: Option<String> = frontier.try_get("cursor_src_id").map_err(internal)?;
     if node_kind == "__world_scan" {
-        return expand_world_scan(
+        expand_world_scan(
             tx,
             ctx,
             job_id,
@@ -2092,10 +2175,11 @@ async fn expand_frontier(
             limit,
             now,
         )
-        .await;
+        .await?;
+        return Ok(true);
     }
     if node_kind == "__budget_scan" {
-        return expand_budget_scan(
+        expand_budget_scan(
             tx,
             ctx,
             job_id,
@@ -2108,7 +2192,8 @@ async fn expand_frontier(
             limit,
             now,
         )
-        .await;
+        .await?;
+        return Ok(true);
     }
     let query_limit =
         i64::try_from(limit.checked_add(1).ok_or(Error::Internal)?).map_err(|_| Error::Internal)?;
@@ -2161,11 +2246,6 @@ async fn expand_frontier(
         .await
         .map_err(internal)?;
     } else {
-        sqlx::query("UPDATE revoke_cleanup_frontier SET expanded=1 WHERE seq=?")
-            .bind(seq)
-            .execute(&mut **tx)
-            .await
-            .map_err(internal)?;
         sqlx::query(
             "UPDATE idempotency SET response='null',redacted=1
              WHERE namespace=? AND subject_id=?",
@@ -2175,19 +2255,23 @@ async fn expand_frontier(
         .execute(&mut **tx)
         .await
         .map_err(internal)?;
-        cleanup_node_content(
-            tx,
-            store,
-            ctx,
-            job_id,
-            source,
-            &TypedObjectRef {
-                kind: node_kind.clone(),
-                id: node_id.clone(),
-            },
-            now,
-        )
-        .await?;
+        let node = TypedObjectRef {
+            kind: node_kind.clone(),
+            id: node_id.clone(),
+        };
+        if !session
+            .revoke_memory_page(ctx, source, &node, memory_rows)
+            .await?
+        {
+            return Ok(false);
+        }
+        let tx = &mut session.tx;
+        sqlx::query("UPDATE revoke_cleanup_frontier SET expanded=1 WHERE seq=?")
+            .bind(seq)
+            .execute(&mut **tx)
+            .await
+            .map_err(internal)?;
+        cleanup_node_content(tx, store, ctx, job_id, source, &node, now).await?;
         sqlx::query(
             "UPDATE revoke_cleanup_jobs SET processed_nodes=processed_nodes+1,updated_at=?
              WHERE namespace=? AND job_id=?",
@@ -2212,7 +2296,7 @@ async fn expand_frontier(
         )
         .await?;
     }
-    Ok(())
+    Ok(true)
 }
 
 /// A private per-job frontier cursor, not a DataObject kind or a new source.
@@ -3951,7 +4035,7 @@ async fn cleanup_node_content(
     node: &TypedObjectRef,
     now: i64,
 ) -> Result<()> {
-    if node.kind == "run" && node.kind == source.kind && node.id == source.id {
+    if deletes_source_run(source, node) {
         sqlx::query("DELETE FROM objects WHERE namespace=? AND kind='run' AND id=?")
             .bind(ctx.namespace())
             .bind(&node.id)
@@ -4066,27 +4150,12 @@ async fn cleanup_node_content(
     if node.kind == "blob" {
         return cleanup_e16_blob(tx, store, ctx, job_id, node, now).await;
     }
-    let row: Option<(String, i64, String)> = sqlx::query_as(
-        "SELECT body, CASE WHEN objects.kind='artifact' AND json_valid(objects.body)
-         THEN EXISTS (
-             SELECT 1 FROM json_each(objects.body) AS member
-             WHERE member.key='schema_version' AND member.type='text'
-               AND member.value='rsia.host_surface_record.v2'
-         ) ELSE 0 END, owner
-         FROM objects WHERE namespace=? AND kind=? AND id=?",
-    )
-    .bind(ctx.namespace())
-    .bind(&node.kind)
-    .bind(&node.id)
-    .fetch_optional(&mut **tx)
-    .await
-    .map_err(internal)?;
-    let (body, value, owner) = match row {
-        Some((body, current_host_surface, owner)) => {
-            let value =
-                crate::decode_object_row_body::<serde_json::Value>(&body, current_host_surface)?;
-            (Some(body), Some(value), Some(owner))
-        }
+    // Its content is in the memory tables, which `revoke_memory_page` cleans.
+    if node.kind == "memory_record" {
+        return Ok(());
+    }
+    let (body, value, owner) = match load_node_object(tx, ctx, node).await? {
+        Some((body, value, owner)) => (Some(body), Some(value), Some(owner)),
         None => (None, None, None),
     };
     let redacted_export = node.kind == "artifact"
@@ -4271,6 +4340,7 @@ async fn cleanup_node_content(
             | "execution_receipt_v2"
             | "independent_grader_receipt_v2"
             | "formal_evaluation_v2"
+            // Covers "rsia.model_projection_control.v1" and "rsia.development_step_control.v1" stored inside typed envelopes.
             | "development_control_v1"
             | "development_execution_receipt_v1"
             | "development_grader_receipt_v1"
@@ -4279,6 +4349,9 @@ async fn cleanup_node_content(
         ("release", "rsia.persistent_release.v1", _)
         | ("pointer", "rsia.profile_pointer.v1", _)
         | ("tombstone", "rsia.revoke_tombstone.v1", _) => true,
+        // Delivery surface records and current-pointer selections record serve
+        // configuration identity, not source-derived content; keep across revocations.
+        ("artifact", "rsia.delivery_surface.v1" | "rsia.delivery_surface_selection.v1", _) => true,
         // Monitoring facts that are scope management, accounting or results: the
         // consolidation scope index, the terminal run record (outcome and the
         // budget call ids it reconciles) and an environment-drift invalidation
@@ -4353,12 +4426,16 @@ async fn cleanup_node_content(
         // redacted below), so a job survives a source revocation. Revocation must
         // not erase a performed action.
         ("job", "rsia.management_job.v1" | "rsia.management_job.v2", _) => true,
+        // An archived service run holds no goal or capabilities, only ids,
+        // times and the digest of the replaced body. It stays a source.
+        ("artifact", SERVICE_RUN_ARCHIVE_SCHEMA, _) => {
+            service_run_archive_body(&value).is_some_and(|run| run.id == node.id)
+        }
         (
             "artifact",
             "rsia.registered_formal_host.v3"
             | "rsia.formal_principal_set_observation.v2"
-            | "rsia.formal_registration_version.v1"
-            | "rsia.environment_signature.v1",
+            | "rsia.formal_registration_version.v1",
             _,
         ) => true,
         // Host certification records (`rsia.host_certification.v1`, plan2:AM-41)
@@ -4374,8 +4451,8 @@ async fn cleanup_node_content(
         }
         _ => false,
     };
-    let redact = match (node.kind.as_str(), schema, record_kind) {
-        (_, "rsia.redacted.v1", _) => {
+    let redact = match schema {
+        "rsia.redacted.v1" => {
             // A candidate cleared by an earlier build can still have its bundle.
             if matches!(
                 value["original_schema"].as_str(),
@@ -4394,8 +4471,146 @@ async fn cleanup_node_content(
             }
             return Ok(());
         }
+        _ => redacts_content(node, &value),
+    };
+    if !redact && !preserve {
+        return mark_unknown_scope(
+            tx,
+            ctx,
+            job_id,
+            node,
+            &format!("blocked_unknown_scope:{}:{schema}:{record_kind}", node.kind),
+            now,
+        )
+        .await;
+    }
+    if preserve {
+        insert_cleanup_event(
+            tx,
+            ctx.namespace(),
+            job_id,
+            Some(node),
+            "historical_fact_preserved",
+            now,
+            json!({"kind":node.kind}),
+        )
+        .await?;
+        if schema == "rsia.typed_artifact_envelope.v1"
+            && let Some(report_id) = crate::projection::report_id_from_envelope(record_kind, &value)
+        {
+            crate::projection::mark_report_projection_revoked(tx, ctx.namespace(), &report_id)
+                .await?;
+        }
+        return Ok(());
+    }
+    let redacted = redacted_object_body(&node.kind, &node.id, &value, &body);
+    let mut details = json!({"original_digest":evo_core::hash(body.as_bytes())});
+    if schema == "rsia.optimization.stage_fact.v2" {
+        details["job_scope_digest"] = json!(fingerprint(&value["payload"]["job_scope"])?);
+    }
+    sqlx::query(
+        "UPDATE objects SET body=?,revision=revision+1 WHERE namespace=? AND kind=? AND id=?",
+    )
+    .bind(redacted.to_string())
+    .bind(ctx.namespace())
+    .bind(&node.kind)
+    .bind(&node.id)
+    .execute(&mut **tx)
+    .await
+    .map_err(internal)?;
+    insert_cleanup_event(
+        tx,
+        ctx.namespace(),
+        job_id,
+        Some(node),
+        "content_redacted",
+        now,
+        details,
+    )
+    .await?;
+    if matches!(
+        schema,
+        "rsia.release_candidate.v1" | "rsia.release_candidate.v2"
+    ) {
+        crate::projection::mark_candidate_projection_revoked(tx, ctx.namespace(), &node.id).await?;
+        let digest = value["bundle_digest"].as_str();
+        Box::pin(redact_candidate_bundle(tx, ctx, job_id, digest, now)).await?;
+    }
+    Ok(())
+}
+
+/// The content of this node is a row that the cleanup deletes.
+fn deletes_source_run(source: &TypedObjectRef, node: &TypedObjectRef) -> bool {
+    node.kind == "run" && node == source
+}
+
+/// Body, parsed body and owner of the object row of `node`.
+async fn load_node_object(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    ctx: &Context,
+    node: &TypedObjectRef,
+) -> Result<Option<(String, serde_json::Value, String)>> {
+    let row: Option<(String, i64, String)> = sqlx::query_as(
+        "SELECT body, CASE WHEN objects.kind='artifact' AND json_valid(objects.body)
+         THEN EXISTS (
+             SELECT 1 FROM json_each(objects.body) AS member
+             WHERE member.key='schema_version' AND member.type='text'
+               AND member.value='rsia.host_surface_record.v2'
+         ) ELSE 0 END, owner
+         FROM objects WHERE namespace=? AND kind=? AND id=?",
+    )
+    .bind(ctx.namespace())
+    .bind(&node.kind)
+    .bind(&node.id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(internal)?;
+    row.map(|(body, current_host_surface, owner)| {
+        let value =
+            crate::decode_object_row_body::<serde_json::Value>(&body, current_host_surface)?;
+        Ok((body, value, owner))
+    })
+    .transpose()
+}
+
+/// Whether the cleanup of `source` clears the content that the run `node` has
+/// of its own, or has cleared it already.
+pub(crate) async fn clears_run_content(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    ctx: &Context,
+    source: &TypedObjectRef,
+    node: &TypedObjectRef,
+) -> Result<bool> {
+    if !matches!(node.kind.as_str(), "run" | "artifact") {
+        return Ok(false);
+    }
+    if deletes_source_run(source, node) {
+        return Ok(true);
+    }
+    Ok(load_node_object(tx, ctx, node)
+        .await?
+        .is_some_and(|(_, value, _)| {
+            value["schema_version"] == "rsia.redacted.v1"
+                || redacts_content(node, &value)
+                // Archiving cleared the body; the patches of its rounds remain.
+                || (node.kind == "artifact"
+                    && service_run_archive_body(&value).is_some_and(|run| run.id == node.id))
+        }))
+}
+
+/// The objects whose body the cleanup replaces with `redacted_object_body`.
+fn redacts_content(node: &TypedObjectRef, value: &serde_json::Value) -> bool {
+    let schema = value
+        .get("schema_version")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let record_kind = value
+        .get("record_kind")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    match (node.kind.as_str(), schema, record_kind) {
         // Only complete native Host authorities qualify, bound to this closure node.
-        ("run", "rsia.optimization.source.v1", _) => valid_native_trace_authority(node, &value),
+        ("run", "rsia.optimization.source.v1", _) => valid_native_trace_authority(node, value),
         ("artifact", "rsia.optimization.stage_fact.v1" | "rsia.optimization.stage_fact.v2", _) => {
             matches!(
                 value["kind"].as_str(),
@@ -4502,10 +4717,10 @@ async fn cleanup_node_content(
         // E09 practice attempt sets carry source-derived scores and output digests.
         ("artifact", "rsia.practice_attempt_set.v1" | "rsia.practice_attempt_set.v2", _) => true,
         // Service Run is bare content; its strict shape bounds this case.
-        ("artifact", "", _) if crate::revocation::service_run_body(&value).is_some() => true,
+        ("artifact", "", _) if crate::revocation::service_run_body(value).is_some() => true,
         // What that run's caller reported and proposed, in the same bare form.
-        ("feedback", "", _) if service_feedback_body(&node.id, &value) => true,
-        ("candidate", "", _) if service_proposal_body(&node.id, &value) => true,
+        ("feedback", "", _) if service_feedback_body(&node.id, value) => true,
+        ("candidate", "", _) if service_proposal_body(&node.id, value) => true,
         // E03's persisted SourceSelection predates a schema field; exact fields define its shape.
         ("artifact", "", _) => value.as_object().is_some_and(|m| {
             m.len() == 4
@@ -4524,71 +4739,7 @@ async fn cleanup_node_content(
         ) => true,
         ("artifact", "rsia.monitoring.environment.v2", "tool_only_diagnostic") => true,
         _ => false,
-    };
-    if !redact && !preserve {
-        return mark_unknown_scope(
-            tx,
-            ctx,
-            job_id,
-            node,
-            &format!("blocked_unknown_scope:{}:{schema}:{record_kind}", node.kind),
-            now,
-        )
-        .await;
     }
-    if preserve {
-        insert_cleanup_event(
-            tx,
-            ctx.namespace(),
-            job_id,
-            Some(node),
-            "historical_fact_preserved",
-            now,
-            json!({"kind":node.kind}),
-        )
-        .await?;
-        if schema == "rsia.typed_artifact_envelope.v1"
-            && let Some(report_id) = crate::projection::report_id_from_envelope(record_kind, &value)
-        {
-            crate::projection::mark_report_projection_revoked(tx, ctx.namespace(), &report_id)
-                .await?;
-        }
-        return Ok(());
-    }
-    let redacted = redacted_object_body(&node.kind, &node.id, &value, &body);
-    let mut details = json!({"original_digest":evo_core::hash(body.as_bytes())});
-    if schema == "rsia.optimization.stage_fact.v2" {
-        details["job_scope_digest"] = json!(fingerprint(&value["payload"]["job_scope"])?);
-    }
-    sqlx::query(
-        "UPDATE objects SET body=?,revision=revision+1 WHERE namespace=? AND kind=? AND id=?",
-    )
-    .bind(redacted.to_string())
-    .bind(ctx.namespace())
-    .bind(&node.kind)
-    .bind(&node.id)
-    .execute(&mut **tx)
-    .await
-    .map_err(internal)?;
-    insert_cleanup_event(
-        tx,
-        ctx.namespace(),
-        job_id,
-        Some(node),
-        "content_redacted",
-        now,
-        details,
-    )
-    .await?;
-    if matches!(
-        schema,
-        "rsia.release_candidate.v1" | "rsia.release_candidate.v2"
-    ) {
-        crate::projection::mark_candidate_projection_revoked(tx, ctx.namespace(), &node.id).await?;
-        let digest = value["bundle_digest"].as_str();
-        Box::pin(redact_candidate_bundle(tx, ctx, job_id, digest, now)).await?;
-    }
-    Ok(())
 }
 
 /// Clears the compiled bundle record of a cleared candidate: it holds the same
@@ -5110,9 +5261,10 @@ async fn insert_cleanup_event(
 }
 
 fn validate_source(source: &TypedObjectRef) -> Result<()> {
-    if source.kind != "run" && source.kind != "artifact" {
+    if !matches!(source.kind.as_str(), "run" | "artifact" | "memory_record") {
         return Err(Error::Invalid(
-            "initial E08 revoke source must be a run or strict E16 import_source artifact".into(),
+            "a revoke source must be a run, a strict E16 import_source artifact or a memory record"
+                .into(),
         ));
     }
     identifier(&source.id)
@@ -5215,9 +5367,34 @@ pub const PROTECTED_ACTION_SCHEMA_VERSIONS: [&str; 14] = [
     "rsia.practice_attempt_set.v2",
 ];
 
+/// Archiving is a performed action that a restore must not undo: a backup that
+/// holds the run in its present form is behind the anchor (plan2:AM-50).
+/// `restore_backup.py` lists it with the two sets above.
+pub const PROTECTED_ARCHIVE_SCHEMA_VERSIONS: [&str; 1] = [SERVICE_RUN_ARCHIVE_SCHEMA];
+
 fn is_protected_schema(schema: &str) -> bool {
     PROTECTED_SCHEMA_VERSIONS.contains(&schema)
         || PROTECTED_ACTION_SCHEMA_VERSIONS.contains(&schema)
+        || PROTECTED_ARCHIVE_SCHEMA_VERSIONS.contains(&schema)
+}
+
+/// Deterministic cleanup job identifier shared by `begin_revoke_in_session`,
+/// `scripts/restore_backup.py::replay_delta`, and `startup_gate::compare_facts`.
+pub fn revoke_cleanup_job_id(
+    namespace: &str,
+    source_kind: &str,
+    source_id: &str,
+    watermark_seq: u64,
+    watermark_digest: &str,
+) -> Result<String> {
+    let job_hash = fingerprint(&(
+        namespace,
+        source_kind,
+        source_id,
+        watermark_seq,
+        watermark_digest,
+    ))?;
+    Ok(format!("revoke-{}", &job_hash[..32]))
 }
 
 /// The exact table selector `restore_backup.py::protected_facts` uses. SQLite
@@ -5226,6 +5403,52 @@ fn is_protected_schema(schema: &str) -> bool {
 pub const ROOT_BUDGET_TABLE_QUERY: &str =
     "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'root_budget%'";
 
+/// Immutable identity and digest columns of the 0009 read-only projection
+/// tables (`view_candidate_index`, `view_report_index`) compared before scrub;
+/// mutable `state` is verified post-scrub (`plan2:AM-47`, `plan2:A1-03`).
+pub const PROJECTION_IMMUTABLE_TABLES: [(&str, &[&str]); 2] = [
+    (
+        "view_candidate_index",
+        &[
+            "namespace",
+            "seq",
+            "candidate_id",
+            "parent_digest",
+            "bundle_digest",
+            "edit_manifest_digest",
+            "report_id",
+            "report_digest",
+            "profile_id",
+            "proposer_actor",
+            "created_at_ms",
+        ],
+    ),
+    (
+        "view_report_index",
+        &[
+            "namespace",
+            "seq",
+            "report_id",
+            "report_digest",
+            "record_kind",
+            "report_kind",
+            "verdict",
+            "grader_isolation",
+            "applicable_config_json",
+            "model_unverified",
+            "created_at_ms",
+        ],
+    ),
+];
+
+/// The three 0010 routing and service registration tables included in
+/// [`ControlPlaneFacts`] (`plan2:A1-03`).
+pub const ROUTING_TABLES: [&str; 3] = [
+    "model_routing_policies",
+    "model_routing_bindings",
+    "model_service_registrations",
+];
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WatermarkFact {
     pub seq: i64,
@@ -5233,7 +5456,7 @@ pub struct WatermarkFact {
 }
 
 /// One database's recovery-relevant facts, read through a read-only connection.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Eq)]
 pub struct ControlPlaneFacts {
     /// Every namespace present in `revoke_watermark`, `objects`, or `audit`
     /// (`restore_backup.py::database_namespaces`; plan2:D-119).
@@ -5255,6 +5478,29 @@ pub struct ControlPlaneFacts {
     /// comma-joined SQLite `quote()` of its columns, so value types are part of
     /// the fact (integer 1 and text '1' differ).
     pub root_budget_tables: BTreeMap<String, Vec<String>>,
+    /// Immutable columns of the 0009 projection tables (`view_candidate_index`,
+    /// `view_report_index`), sorted canonical rows (`quote()`-joined).
+    pub projection_tables: BTreeMap<String, Vec<String>>,
+    /// All columns of the three 0010 routing/service tables, sorted canonical
+    /// rows (`quote()`-joined).
+    pub routing_tables: BTreeMap<String, Vec<String>>,
+    /// `(namespace, source_id)` of tombstones stored under `owner = 'restore'`.
+    /// Read in the same transaction as the facts above so the startup gate can
+    /// bind exempted `source.revoke` jobs without TOCTOU; deliberately excluded
+    /// from [`PartialEq`] because tombstone owner differs on replayed rows.
+    pub restore_owned_tombstones: BTreeSet<(String, String)>,
+}
+
+impl PartialEq for ControlPlaneFacts {
+    fn eq(&self, other: &Self) -> bool {
+        self.namespaces == other.namespaces
+            && self.watermarks == other.watermarks
+            && self.tombstones == other.tombstones
+            && self.protected_objects == other.protected_objects
+            && self.root_budget_tables == other.root_budget_tables
+            && self.projection_tables == other.projection_tables
+            && self.routing_tables == other.routing_tables
+    }
 }
 
 /// Read the recovery facts of `path` without `Store::open`.
@@ -5396,9 +5642,10 @@ async fn read_facts_from(
     let namespaces: BTreeSet<String> = namespace_rows.into_iter().collect();
 
     let mut tombstones = BTreeMap::new();
+    let mut restore_owned_tombstones = BTreeSet::new();
     let mut protected_objects = BTreeMap::new();
     let rows = sqlx::query(
-        "SELECT namespace,kind,id,body,
+        "SELECT namespace,kind,id,owner,body,
          CASE WHEN objects.kind='artifact' AND json_valid(objects.body)
          THEN EXISTS (
              SELECT 1 FROM json_each(objects.body) AS member
@@ -5416,6 +5663,7 @@ async fn read_facts_from(
             .map_err(unreadable("object namespace"))?;
         let kind: String = row.try_get("kind").map_err(unreadable("object kind"))?;
         let id: String = row.try_get("id").map_err(unreadable("object id"))?;
+        let owner: String = row.try_get("owner").map_err(unreadable("object owner"))?;
         let body: String = row.try_get("body").map_err(unreadable("object body"))?;
         let current_host_surface: i64 = row
             .try_get("current_host_surface")
@@ -5456,6 +5704,9 @@ async fn read_facts_from(
             }
         }
         if kind == "tombstone" {
+            if owner == "restore" {
+                restore_owned_tombstones.insert((namespace.clone(), id.clone()));
+            }
             tombstones.insert((namespace.clone(), id.clone()), value.clone());
         }
         if PROTECTED_OBJECT_KINDS.contains(&kind.as_str())
@@ -5501,6 +5752,73 @@ async fn read_facts_from(
         rows.sort();
         root_budget_tables.insert(table, rows);
     }
+
+    let mut projection_tables = BTreeMap::new();
+    for (table, columns) in PROJECTION_IMMUTABLE_TABLES {
+        let existing: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM pragma_table_info(?) ORDER BY cid")
+                .bind(table)
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(unreadable("projection table columns unreadable"))?;
+        if existing.is_empty()
+            || columns
+                .iter()
+                .any(|column| !existing.iter().any(|name| name == column))
+        {
+            return Err(Error::Invalid(format!(
+                "projection table {table} is missing expected immutable columns"
+            )));
+        }
+        let quoted = columns
+            .iter()
+            .map(|column| format!("quote({})", quote_identifier(column)))
+            .collect::<Vec<_>>()
+            .join("||','||");
+        // Audited: table and column names come from compiled constants and are
+        // quoted as SQL identifiers.
+        let mut rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT {quoted} FROM {}",
+            quote_identifier(table)
+        )))
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(unreadable("projection table rows unreadable"))?;
+        rows.sort();
+        projection_tables.insert(table.to_owned(), rows);
+    }
+
+    let mut routing_tables = BTreeMap::new();
+    for table in ROUTING_TABLES {
+        let columns: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM pragma_table_info(?) ORDER BY cid")
+                .bind(table)
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(unreadable("model routing table columns unreadable"))?;
+        if columns.is_empty() {
+            return Err(Error::Invalid(format!(
+                "model routing table {table} has no columns"
+            )));
+        }
+        let quoted = columns
+            .iter()
+            .map(|column| format!("quote({})", quote_identifier(column)))
+            .collect::<Vec<_>>()
+            .join("||','||");
+        // Audited: table name comes from a compiled constant and column names
+        // come from pragma_table_info, each quoted as an SQL identifier.
+        let mut rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT {quoted} FROM {}",
+            quote_identifier(table)
+        )))
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(unreadable("model routing table rows unreadable"))?;
+        rows.sort();
+        routing_tables.insert(table.to_owned(), rows);
+    }
+
     tx.rollback()
         .await
         .map_err(unreadable("cannot end read transaction"))?;
@@ -5510,6 +5828,9 @@ async fn read_facts_from(
         tombstones,
         protected_objects,
         root_budget_tables,
+        projection_tables,
+        routing_tables,
+        restore_owned_tombstones,
     })
 }
 

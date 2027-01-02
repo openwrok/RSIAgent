@@ -1,5 +1,7 @@
 //! Bound Invalid reports retain the actual ticket's complete ordered failures.
 //! ProgramFixture receipts and stored equality are local software evidence only.
+#[path = "support/historical_catalog.rs"]
+mod historical_catalog;
 #[path = "support/trusted_compiler_inputs.rs"]
 mod trusted_compiler_inputs;
 
@@ -289,9 +291,10 @@ print(json.dumps({key:value for key,value in case.items() if key!='files'}))
     assert_eq!(money.dispatch_groups[0].stop_committed_at, Some(40));
     let evaluator = Context::new(NAMESPACE, "evaluator", Role::Evaluator).unwrap();
     let worker = Context::new(NAMESPACE, "executor", Role::Worker).unwrap();
+    let historical = catalog(&db_path);
     let store = Store::open(&db_path).await.unwrap();
     let before = catalog(&db_path);
-    assert_eq!(before["tables"].as_array().unwrap().len(), 41);
+    historical_catalog::assert_historical_objects_preserved(&historical, &before);
     let admin = Context::new(NAMESPACE, "admin", Role::Admin).unwrap();
     let mut session = store.session().await.unwrap();
     assert_eq!(

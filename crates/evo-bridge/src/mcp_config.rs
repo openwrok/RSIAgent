@@ -537,6 +537,50 @@ struct ClaudeCodeMcpServer {
 }
 
 #[derive(Serialize)]
+struct StandardMcpFile {
+    #[serde(rename = "mcpServers")]
+    mcp_servers: StandardMcpServers,
+}
+
+#[derive(Serialize)]
+struct StandardMcpServers {
+    rsiagent: StandardMcpServer,
+}
+
+#[derive(Serialize)]
+struct StandardMcpServer {
+    command: &'static str,
+    args: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct OpenCodeV1McpFile {
+    mcp: OpenCodeMcpServers,
+}
+
+#[derive(Serialize)]
+struct OpenCodeV2McpFile {
+    mcp: OpenCodeV2McpSection,
+}
+
+#[derive(Serialize)]
+struct OpenCodeV2McpSection {
+    servers: OpenCodeMcpServers,
+}
+
+#[derive(Serialize)]
+struct OpenCodeMcpServers {
+    rsiagent: OpenCodeLocalMcpServer,
+}
+
+#[derive(Serialize)]
+struct OpenCodeLocalMcpServer {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    command: Vec<String>,
+}
+
+#[derive(Serialize)]
 struct ClaudeCodeHooksFile {
     hooks: ClaudeCodeHooks,
 }
@@ -598,6 +642,61 @@ fn hook_entry(matcher: Option<&'static str>, command: String, timeout: u32) -> H
     }
 }
 
+fn push_toml_basic_string(out: &mut String, value: &str) {
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\u{0008}' => out.push_str("\\b"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\u{000C}' => out.push_str("\\f"),
+            '\r' => out.push_str("\\r"),
+            c if (c as u32) < 0x20 || c == '\u{007F}' => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04X}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+/// Renders the Codex TOML `[mcp_servers.rsiagent]` stdio entry
+/// (official docs & `RawMcpServerConfig` schema checked 2026-12-31:
+/// `https://developers.openai.com/codex/mcp`,
+/// `https://github.com/openai/codex/blob/main/codex-rs/core/config.schema.json`).
+fn render_codex_mcp(request: &Request) -> String {
+    let args = bridge_args(request);
+    let mut out = String::from("[mcp_servers.rsiagent]\ncommand = \"rsia\"\nargs = [\n");
+    for (idx, arg) in args.iter().enumerate() {
+        out.push_str("  ");
+        push_toml_basic_string(&mut out, arg);
+        if idx + 1 < args.len() {
+            out.push(',');
+        }
+        out.push('\n');
+    }
+    out.push_str("]\n");
+    out
+}
+
+/// Renders the MCP server fragment for every listed `--tool` (plan2:MT-18,
+/// plan2:D-115).
+///
+/// Primary vendor documentation & schemas checked 2026-12-31:
+/// - `codex`: `https://developers.openai.com/codex/mcp` and
+///   `https://github.com/openai/codex/blob/main/codex-rs/core/config.schema.json`
+/// - `gemini-cli`: `https://geminicli.com/docs/tools/mcp-server/` and
+///   `https://github.com/google-gemini/gemini-cli/blob/main/docs/tools/mcp-server.md`
+/// - `opencode`: `https://opencode.ai/docs/mcp-servers/` and
+///   `https://opencode.ai/config.json` (`McpLocalConfig` for v1,
+///   `Mcp.LocalConfigEncoded` under `mcp.servers` for v2)
+/// - `antigravity`: `https://antigravity.google/docs/mcp`
+/// - `cursor`: `https://cursor.com/docs/context/mcp`
+/// - `pi`: `https://pi.dev/schemas/mcp.schema.json` and
+///   `https://github.com/earendil-works/pi/blob/main/packages/coding-agent/src/core/mcp-config-schema.ts`
 fn render_mcp_inner(request: &Request) -> Result<String, Error> {
     match request.tool {
         Tool::ClaudeCode => {
@@ -615,6 +714,43 @@ fn render_mcp_inner(request: &Request) -> Result<String, Error> {
             out.push('\n');
             Ok(out)
         }
+        Tool::Codex => Ok(render_codex_mcp(request)),
+        Tool::GeminiCli | Tool::Antigravity | Tool::Cursor | Tool::Pi => {
+            let file = StandardMcpFile {
+                mcp_servers: StandardMcpServers {
+                    rsiagent: StandardMcpServer {
+                        command: "rsia",
+                        args: bridge_args(request),
+                    },
+                },
+            };
+            let mut out = serde_json::to_string_pretty(&file)
+                .expect("serializing standard mcpServers fragment is infallible");
+            out.push('\n');
+            Ok(out)
+        }
+        Tool::OpenCode => {
+            let mut command = vec!["rsia".to_owned()];
+            command.extend(bridge_args(request));
+            let servers = OpenCodeMcpServers {
+                rsiagent: OpenCodeLocalMcpServer {
+                    kind: "local",
+                    command,
+                },
+            };
+            let mut out = match request.opencode_generation.unwrap_or_default() {
+                OpenCodeGeneration::V1 => {
+                    serde_json::to_string_pretty(&OpenCodeV1McpFile { mcp: servers })
+                        .expect("serializing opencode v1 MCP fragment is infallible")
+                }
+                OpenCodeGeneration::V2 => serde_json::to_string_pretty(&OpenCodeV2McpFile {
+                    mcp: OpenCodeV2McpSection { servers },
+                })
+                .expect("serializing opencode v2 MCP fragment is infallible"),
+            };
+            out.push('\n');
+            Ok(out)
+        }
         Tool::Generic => {
             let mut argv = vec!["rsia".to_owned()];
             argv.extend(bridge_args(request));
@@ -623,7 +759,6 @@ fn render_mcp_inner(request: &Request) -> Result<String, Error> {
             out.push('\n');
             Ok(out)
         }
-        other => Err(Error::McpFormatNotAvailable(other)),
     }
 }
 
@@ -1048,7 +1183,7 @@ mod tests {
     #[test]
     fn public_render_rejects_hooks_before_v2_with_exact_error_and_exit_code() {
         let values = args_values();
-        for tool in [Tool::ClaudeCode, Tool::Generic, Tool::Codex] {
+        for tool in Tool::ALL {
             let mut req = base_request(tool, Part::Hooks);
             req.state_dir = Some(values["state-dir"].as_str().unwrap().to_owned());
             let err = render(&req).expect_err("hooks must be rejected before v2");
@@ -1060,8 +1195,8 @@ mod tests {
     }
 
     #[test]
-    fn six_listed_tools_return_mcp_format_not_available_distinct_from_unknown_tool() {
-        let unavailable = [
+    fn mcp_format_not_available_error_contract_and_hooks_format_not_available_stay_intact() {
+        let six_tools = [
             Tool::Codex,
             Tool::GeminiCli,
             Tool::OpenCode,
@@ -1069,13 +1204,13 @@ mod tests {
             Tool::Cursor,
             Tool::Pi,
         ];
-        for tool in unavailable {
-            let req = base_request(tool, Part::Mcp);
-            let err = render(&req).expect_err("format should not be available yet");
-            assert_eq!(err, Error::McpFormatNotAvailable(tool));
+        for tool in six_tools {
+            let err = Error::McpFormatNotAvailable(tool);
+            assert_eq!(err.code(), MCP_FORMAT_NOT_AVAILABLE_CODE);
             assert_eq!(err.code(), "mcp_format_not_available");
             assert_ne!(err, Error::UnknownTool);
             assert_eq!(err.cli_exit_code(), 1);
+            assert!(err.to_string().contains(tool.as_str()));
 
             let mut hooks_req = base_request(tool, Part::Hooks);
             hooks_req.state_dir = Some("/tmp/fake dir/state".to_owned());
@@ -1085,6 +1220,176 @@ mod tests {
             assert_eq!(hooks_err.cli_exit_code(), 1);
         }
         assert_eq!(Error::UnknownTool.cli_exit_code(), 2);
+    }
+
+    #[test]
+    fn codex_mcp_renders_valid_toml_table_with_strict_basic_string_escaping() {
+        let mut req = base_request(Tool::Codex, Part::Mcp);
+        req.endpoint = "http://[::1]:7788".to_owned();
+        req.bank_id = Some("bank_vec".to_owned());
+        req.scopes = vec![
+            "proj:00000000000000000000000000000000".to_owned(),
+            "proj:11111111111111111111111111111111".to_owned(),
+        ];
+
+        let rendered = render(&req).expect("codex mcp should render");
+        assert!(rendered.ends_with('\n'));
+        assert!(!rendered.ends_with("\n\n"));
+        assert_eq!(
+            rendered,
+            concat!(
+                "[mcp_servers.rsiagent]\n",
+                "command = \"rsia\"\n",
+                "args = [\n",
+                "  \"mcp-bridge\",\n",
+                "  \"--tool\",\n",
+                "  \"codex\",\n",
+                "  \"--endpoint\",\n",
+                "  \"http://[::1]:7788\",\n",
+                "  \"--token-file\",\n",
+                "  \"/tmp/fake dir/fake agent token.txt\",\n",
+                "  \"--bank-id\",\n",
+                "  \"bank_vec\",\n",
+                "  \"--scope\",\n",
+                "  \"proj:00000000000000000000000000000000\",\n",
+                "  \"--scope\",\n",
+                "  \"proj:11111111111111111111111111111111\"\n",
+                "]\n",
+            )
+        );
+
+        let mut tricky = base_request(Tool::Codex, Part::Mcp);
+        tricky.token_file =
+            "/tmp/路径/a\"b\\c\td\ne\rf\u{0008}g\u{000C}h\u{0001}i\u{007F}j".to_owned();
+        let escaped = render(&tricky).expect("codex mcp should escape special chars");
+        assert!(
+            escaped.contains("\"/tmp/路径/a\\\"b\\\\c\\td\\ne\\rf\\bg\\fh\\u0001i\\u007Fj\""),
+            "unexpected escaped codex TOML:\n{escaped}"
+        );
+    }
+
+    #[test]
+    fn gemini_cli_antigravity_cursor_and_pi_mcp_render_standard_mcp_servers_without_always_load() {
+        for tool in [Tool::GeminiCli, Tool::Antigravity, Tool::Cursor, Tool::Pi] {
+            let mut req = base_request(tool, Part::Mcp);
+            req.endpoint = "http://[::1]:7788".to_owned();
+            req.token_file = "/tmp/路径/it's token.txt".to_owned();
+            req.bank_id = Some("bank_vec".to_owned());
+            req.scopes = vec![
+                "proj:00000000000000000000000000000000".to_owned(),
+                "proj:11111111111111111111111111111111".to_owned(),
+            ];
+
+            let rendered =
+                render(&req).unwrap_or_else(|e| panic!("{} mcp should render: {e}", tool.as_str()));
+            assert!(rendered.ends_with('\n'), "{}", tool.as_str());
+            assert!(!rendered.ends_with("\n\n"), "{}", tool.as_str());
+            assert!(rendered.contains("\"/tmp/路径/it's token.txt\""));
+            assert!(!rendered.contains("\\/"));
+
+            let parsed: serde_json::Value =
+                serde_json::from_str(&rendered).expect("valid JSON output");
+            let root = parsed.as_object().expect("top-level JSON object");
+            assert_eq!(root.len(), 1, "tool {}", tool.as_str());
+            let servers = root["mcpServers"].as_object().expect("mcpServers object");
+            assert_eq!(servers.len(), 1, "tool {}", tool.as_str());
+            let entry = servers["rsiagent"].as_object().expect("rsiagent entry");
+            assert_eq!(
+                entry.len(),
+                2,
+                "tool {} must emit only command and args",
+                tool.as_str()
+            );
+            assert!(!entry.contains_key("alwaysLoad"), "tool {}", tool.as_str());
+            assert_eq!(entry["command"], "rsia");
+            assert_eq!(
+                entry["args"],
+                serde_json::json!([
+                    "mcp-bridge",
+                    "--tool",
+                    tool.as_str(),
+                    "--endpoint",
+                    "http://[::1]:7788",
+                    "--token-file",
+                    "/tmp/路径/it's token.txt",
+                    "--bank-id",
+                    "bank_vec",
+                    "--scope",
+                    "proj:00000000000000000000000000000000",
+                    "--scope",
+                    "proj:11111111111111111111111111111111",
+                ])
+            );
+        }
+    }
+
+    #[test]
+    fn opencode_mcp_defaults_to_v1_and_supports_v2_servers_nesting() {
+        let mut default_req = base_request(Tool::OpenCode, Part::Mcp);
+        default_req.endpoint = "http://[::1]:7788".to_owned();
+        default_req.token_file = "/tmp/路径/it's token.txt".to_owned();
+        default_req.bank_id = Some("bank_vec".to_owned());
+        default_req.scopes = vec!["proj:00000000000000000000000000000000".to_owned()];
+
+        let default_rendered = render(&default_req).expect("opencode default v1 should render");
+        assert!(default_rendered.ends_with('\n'));
+        assert!(!default_rendered.ends_with("\n\n"));
+
+        let mut explicit_v1 = default_req.clone();
+        explicit_v1.opencode_generation = Some(OpenCodeGeneration::V1);
+        let explicit_v1_rendered =
+            render(&explicit_v1).expect("opencode explicit v1 should render");
+        assert_eq!(default_rendered, explicit_v1_rendered);
+
+        let expected_command = serde_json::json!([
+            "rsia",
+            "mcp-bridge",
+            "--tool",
+            "opencode",
+            "--endpoint",
+            "http://[::1]:7788",
+            "--token-file",
+            "/tmp/路径/it's token.txt",
+            "--bank-id",
+            "bank_vec",
+            "--scope",
+            "proj:00000000000000000000000000000000",
+        ]);
+
+        let parsed_v1: serde_json::Value =
+            serde_json::from_str(&default_rendered).expect("valid v1 JSON");
+        let v1_root = parsed_v1.as_object().expect("v1 root object");
+        assert_eq!(v1_root.len(), 1);
+        assert!(!v1_root.contains_key("mcpServers"));
+        let v1_mcp = v1_root["mcp"].as_object().expect("v1 mcp object");
+        assert_eq!(v1_mcp.len(), 1);
+        let v1_entry = v1_mcp["rsiagent"].as_object().expect("v1 rsiagent object");
+        assert_eq!(v1_entry.len(), 2);
+        assert_eq!(v1_entry["type"], "local");
+        assert_eq!(v1_entry["command"], expected_command);
+
+        let mut v2_req = default_req;
+        v2_req.opencode_generation = Some(OpenCodeGeneration::V2);
+        let v2_rendered = render(&v2_req).expect("opencode v2 should render");
+        assert!(v2_rendered.ends_with('\n'));
+        assert!(!v2_rendered.ends_with("\n\n"));
+        let parsed_v2: serde_json::Value =
+            serde_json::from_str(&v2_rendered).expect("valid v2 JSON");
+        let v2_root = parsed_v2.as_object().expect("v2 root object");
+        assert_eq!(v2_root.len(), 1);
+        let v2_mcp = v2_root["mcp"].as_object().expect("v2 mcp object");
+        assert_eq!(v2_mcp.len(), 1);
+        assert!(!v2_mcp.contains_key("rsiagent"));
+        let v2_servers = v2_mcp["servers"]
+            .as_object()
+            .expect("v2 mcp.servers object");
+        assert_eq!(v2_servers.len(), 1);
+        let v2_entry = v2_servers["rsiagent"]
+            .as_object()
+            .expect("v2 rsiagent object");
+        assert_eq!(v2_entry.len(), 2);
+        assert_eq!(v2_entry["type"], "local");
+        assert_eq!(v2_entry["command"], expected_command);
     }
 
     #[test]
@@ -1131,21 +1436,28 @@ mod tests {
 
     #[test]
     fn opencode_generation_is_rejected_for_non_opencode_tools_and_allowed_for_opencode() {
-        let mut req = base_request(Tool::ClaudeCode, Part::Mcp);
-        req.opencode_generation = Some(OpenCodeGeneration::V2);
-        let err = render(&req).expect_err("--opencode-generation on claude-code must fail");
-        assert_eq!(
-            err,
-            Error::OpencodeGenerationNotApplicable(Tool::ClaudeCode)
-        );
-        assert_eq!(err.cli_exit_code(), 2);
+        for tool in Tool::ALL {
+            if tool == Tool::OpenCode {
+                continue;
+            }
+            for generation in [OpenCodeGeneration::V1, OpenCodeGeneration::V2] {
+                let mut req = base_request(tool, Part::Mcp);
+                req.opencode_generation = Some(generation);
+                let err =
+                    render(&req).expect_err("--opencode-generation on non-opencode must fail");
+                assert_eq!(err, Error::OpencodeGenerationNotApplicable(tool));
+                assert_eq!(err.cli_exit_code(), 2);
+            }
+        }
 
-        let mut opencode_req = base_request(Tool::OpenCode, Part::Mcp);
-        opencode_req.opencode_generation = Some(OpenCodeGeneration::V2);
-        assert_eq!(
-            render(&opencode_req),
-            Err(Error::McpFormatNotAvailable(Tool::OpenCode))
-        );
+        for generation in [OpenCodeGeneration::V1, OpenCodeGeneration::V2] {
+            let mut opencode_req = base_request(Tool::OpenCode, Part::Mcp);
+            opencode_req.opencode_generation = Some(generation);
+            assert!(
+                render(&opencode_req).is_ok(),
+                "opencode generation {generation} must render"
+            );
+        }
     }
 
     #[test]
@@ -1236,7 +1548,7 @@ mod tests {
         let host_token = dir.path().join("nonexistent-host.tok");
         let state = dir.path().join("nonexistent-state");
 
-        for tool in [Tool::ClaudeCode, Tool::Generic] {
+        for tool in Tool::ALL {
             let mcp_req = Request {
                 tool,
                 part: Part::Mcp,
@@ -1250,6 +1562,14 @@ mod tests {
             };
             render(&mcp_req).expect("mcp render");
 
+            if tool == Tool::OpenCode {
+                let mut v2_req = mcp_req.clone();
+                v2_req.opencode_generation = Some(OpenCodeGeneration::V2);
+                render(&v2_req).expect("opencode v2 mcp render");
+            }
+        }
+
+        for tool in [Tool::ClaudeCode, Tool::Generic] {
             let hooks_req = Request {
                 tool,
                 part: Part::Hooks,

@@ -17,9 +17,11 @@ use evo_engine::startup_gate::{
 };
 use evo_storage::Store;
 use evo_storage::lifecycle::{
-    BackupManifest, BackupName, LifecycleStore, PROTECTED_ACTION_SCHEMA_VERSIONS,
-    PROTECTED_OBJECT_KINDS, PROTECTED_SCHEMA_VERSIONS, ROOT_BUDGET_TABLE_QUERY, RevokeTombstone,
-    TypedObjectRef, read_anchor_control_plane_facts, read_control_plane_facts,
+    BACKUP_SCHEMA, BACKUP_SCHEMA_V2, BackupManifest, BackupName, LifecycleStore,
+    PROJECTION_IMMUTABLE_TABLES, PROTECTED_ACTION_SCHEMA_VERSIONS,
+    PROTECTED_ARCHIVE_SCHEMA_VERSIONS, PROTECTED_OBJECT_KINDS, PROTECTED_SCHEMA_VERSIONS,
+    ROOT_BUDGET_TABLE_QUERY, ROUTING_TABLES, RevokeTombstone, TypedObjectRef,
+    read_anchor_control_plane_facts, read_control_plane_facts, revoke_cleanup_job_id,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -216,6 +218,7 @@ impl Fixture {
             .arg(&delta)
             .arg("--trusted-revocations-db")
             .arg(&live)
+            .arg("--defer-scrub")
             .output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -225,6 +228,7 @@ impl Fixture {
             String::from_utf8_lossy(&output.stderr)
         );
         let data = restored.join("rsia.sqlite3");
+        scrub_restored_dir(&data).await;
         Self {
             _guard: guard,
             root,
@@ -477,7 +481,7 @@ async fn a_restored_directory_without_an_anchor_is_quarantined_untouched() {
     let before = snapshot(&fixture.restored);
     assert_eq!(
         before.keys().map(String::as_str).collect::<Vec<_>>(),
-        vec!["restore.json", "rsia.sqlite3"]
+        vec!["restore.json", "restore.scrub.json", "rsia.sqlite3"]
     );
 
     expect_quarantine(
@@ -1635,6 +1639,7 @@ fn protected_fact_selectors_match_restore_backup_py() {
     let mut rust_schemas: Vec<String> = PROTECTED_SCHEMA_VERSIONS
         .iter()
         .chain(PROTECTED_ACTION_SCHEMA_VERSIONS.iter())
+        .chain(PROTECTED_ARCHIVE_SCHEMA_VERSIONS.iter())
         .map(|s| (*s).to_owned())
         .collect();
     assert!(!kinds.is_empty() && !schemas.is_empty());
@@ -1653,6 +1658,23 @@ fn protected_fact_selectors_match_restore_backup_py() {
         protected.contains(ROOT_BUDGET_TABLE_QUERY),
         "root budget table selector drifted"
     );
+    // backup schema constants, projection immutable columns, and routing tables stay in lockstep
+    assert!(script.contains(&format!("BACKUP_SCHEMA = \"{BACKUP_SCHEMA}\"")));
+    assert!(script.contains(&format!("BACKUP_SCHEMA_V2 = \"{BACKUP_SCHEMA_V2}\"")));
+    let script_routing = python_tuple(&script, "ROUTING_TABLES = (");
+    let rust_routing: Vec<String> = ROUTING_TABLES.iter().map(|s| (*s).to_owned()).collect();
+    assert_eq!(rust_routing, script_routing, "routing tables drifted");
+    let proj_region = &script[script.find("PROJECTION_IMMUTABLE_TABLES = (").unwrap()..];
+    let proj_region = &proj_region[..proj_region.find("ROUTING_TABLES = (").unwrap()];
+    for (table, columns) in PROJECTION_IMMUTABLE_TABLES {
+        let marker = format!("\"{table}\",\n        (");
+        let script_cols = python_tuple(proj_region, &marker);
+        let rust_cols: Vec<String> = columns.iter().map(|s| (*s).to_owned()).collect();
+        assert_eq!(
+            rust_cols, script_cols,
+            "projection immutable columns drifted for {table}"
+        );
+    }
     // and the tombstone / watermark / receipt vocabulary the gate relies on
     assert!(script.contains("kind='tombstone'"));
     assert!(script.contains("SELECT namespace,seq,digest FROM revoke_watermark"));
@@ -2122,6 +2144,15 @@ fn add_level_zero_row(database: &Path, namespace: &str) {
     );
 }
 
+async fn scrub_restored_dir(data: &Path) {
+    let store = Store::open_for_restore_scrub(data).await.unwrap();
+    evo_storage::memory::scrub::restore_scrub(&store)
+        .await
+        .unwrap();
+    store.close().await;
+    evo_engine::startup_gate::write_restore_scrub_receipt(data).unwrap();
+}
+
 fn run_restore(backup: &Path, dest: &Path, delta: &Path, anchor: &Path) -> (bool, String) {
     let output = Command::new("python3")
         .env("PYTHONDONTWRITEBYTECODE", "1")
@@ -2134,6 +2165,7 @@ fn run_restore(backup: &Path, dest: &Path, delta: &Path, anchor: &Path) -> (bool
         .arg(delta)
         .arg("--trusted-revocations-db")
         .arg(anchor)
+        .arg("--defer-scrub")
         .output()
         .unwrap();
     (
@@ -2271,6 +2303,7 @@ async fn a_direct_backup_with_level_zero_watermark_restores_against_a_newer_anch
             "{output}"
         );
         let data = restored.join("rsia.sqlite3");
+        scrub_restored_dir(&data).await;
         let decision = StartupGate::new(&data, Some(&live))
             .evaluate()
             .await
@@ -2392,6 +2425,7 @@ async fn a_level_zero_row_only_in_the_backup_copy_is_refused_by_script_and_gate(
     let (ok, output) = run_restore(&backup, &dest, &delta_path, &with_row);
     assert!(ok, "{output}");
     let data = dest.join("rsia.sqlite3");
+    scrub_restored_dir(&data).await;
     expect_quarantine(
         &StartupGate::new(&data, Some(&fixture.live)),
         &dest,
@@ -2444,6 +2478,7 @@ async fn a_new_level_zero_namespace_recorded_in_v3_receipt_is_admitted() {
     );
 
     let data = restored.join("rsia.sqlite3");
+    scrub_restored_dir(&data).await;
     let decision = StartupGate::new(&data, Some(&anchor))
         .evaluate()
         .await
@@ -2477,6 +2512,7 @@ async fn v3_new_namespaces_are_independently_verified_and_strictly_parsed() {
     );
     assert!(ok && output.contains("RESTORE_OK events=1"), "{output}");
     let data = restored.join("rsia.sqlite3");
+    scrub_restored_dir(&data).await;
     let receipt_path = restored.join(RESTORE_RECEIPT_FILE);
     let original_receipt = std::fs::read(&receipt_path).unwrap();
     let original_value: Value = serde_json::from_slice(&original_receipt).unwrap();
@@ -2634,7 +2670,9 @@ async fn v2_restore_receipt_remains_strictly_parsed_and_enforces_v2_rules() {
     )
     .await;
 
-    // 3. Valid v2 receipt with matching anchor is admitted cleanly.
+    // 3. Valid v2 receipt with matching anchor is admitted cleanly once its
+    //    scrub receipt is bound to the rewritten v2 receipt bytes.
+    evo_engine::startup_gate::write_restore_scrub_receipt(&fixture.data).unwrap();
     let decision = fixture.with_anchor(&fixture.live).evaluate().await.unwrap();
     assert_eq!(decision.posture(), RecoveryPosture::RestoredVerified);
     decision.admit().unwrap();
@@ -2672,4 +2710,640 @@ async fn v3_unwatermarked_backup_namespace_revoked_later_is_quarantined() {
         )
         .await;
     }
+}
+
+/// plan2:A1-03 / plan2:AM-47: StartupGate compares immutable columns of
+/// `view_candidate_index` and `view_report_index` (ignoring mutable `state`)
+/// and all columns of the three routing/service tables.
+#[tokio::test]
+async fn v3_projection_immutable_and_routing_tables_gate_enforcement() {
+    let fixture = Fixture::new().await;
+    let d1 = "1".repeat(64);
+    let d2 = "2".repeat(64);
+    let d3 = "3".repeat(64);
+    let d4 = "4".repeat(64);
+    let seed = format!(
+        "INSERT INTO view_candidate_index(namespace,seq,candidate_id,parent_digest,bundle_digest,edit_manifest_digest,report_id,report_digest,profile_id,proposer_actor,state,created_at_ms) \
+         VALUES('n',1,'cand-1','{d1}','{d2}','{d3}',NULL,NULL,'prof-1','agent','pending',1000);
+         INSERT INTO view_report_index(namespace,seq,report_id,report_digest,record_kind,report_kind,verdict,grader_isolation,applicable_config_json,model_unverified,state,created_at_ms) \
+         VALUES('n',1,'rep-1','{d4}','formal_evaluation_v2','formal','improved',NULL,'{{}}',0,'active',2000);
+         INSERT INTO model_routing_policies(namespace,policy_digest,policy_json,created_by,created_at_ms) \
+         VALUES('n','{d1}','{{\"version\":1}}','admin',3000);
+         INSERT INTO model_routing_bindings(namespace,binding_seq,policy_digest,bound_by,bound_at_ms,request_key,request_sha256) \
+         VALUES('n',1,'{d1}','admin',3001,'rk-1','{d2}');
+         INSERT INTO model_service_registrations(namespace,service_id,revision,state,registration_json,registration_digest,registered_by,registered_at_ms,request_key,request_sha256) \
+         VALUES('n','svc-1',1,'active','{{\"id\":\"svc-1\"}}','{d3}','admin',3002,'rk-2','{d4}');"
+    );
+    sql(&fixture.data, &seed);
+    sql(&fixture.live, &seed);
+
+    // Changing only mutable `state` on the anchor still admits before scrub.
+    let anchor_state_only = fixture.independent_anchor("proj-state-only");
+    sql(
+        &anchor_state_only,
+        "UPDATE view_candidate_index SET state='revoked' WHERE candidate_id='cand-1';
+         UPDATE view_report_index SET state='revoked' WHERE report_id='rep-1';",
+    );
+    let decision = fixture
+        .with_anchor(&anchor_state_only)
+        .evaluate()
+        .await
+        .unwrap();
+    assert_eq!(decision.posture(), RecoveryPosture::RestoredVerified);
+
+    // Changing any immutable projection column quarantines.
+    let d5 = "5".repeat(64);
+    for (label, stmt) in [
+        (
+            "cand-bundle",
+            format!(
+                "UPDATE view_candidate_index SET bundle_digest='{d5}' WHERE candidate_id='cand-1';"
+            ),
+        ),
+        (
+            "rep-digest",
+            format!("UPDATE view_report_index SET report_digest='{d5}' WHERE report_id='rep-1';"),
+        ),
+    ] {
+        let anchor = fixture.independent_anchor(label);
+        sql(&anchor, &stmt);
+        expect_quarantine(
+            &fixture.with_anchor(&anchor),
+            &fixture.restored,
+            "projection index tables differ",
+        )
+        .await;
+    }
+
+    // Changing any of the three routing/service tables quarantines.
+    for (label, stmt) in [
+        (
+            "routing-policy",
+            format!(
+                "INSERT INTO model_routing_policies(namespace,policy_digest,policy_json,created_by,created_at_ms) VALUES('n','{d5}','{{\"version\":2}}','admin',3100);"
+            ),
+        ),
+        (
+            "routing-binding",
+            format!(
+                "INSERT INTO model_routing_bindings(namespace,binding_seq,policy_digest,bound_by,bound_at_ms,request_key,request_sha256) VALUES('n',2,'{d1}','admin',3101,'rk-2','{d5}');"
+            ),
+        ),
+        (
+            "service-reg",
+            format!(
+                "INSERT INTO model_service_registrations(namespace,service_id,revision,state,registration_json,registration_digest,registered_by,registered_at_ms,request_key,request_sha256) VALUES('n','svc-2',1,'active','{{\"id\":\"svc-2\"}}','{d5}','admin',3102,'rk-3','{d5}');"
+            ),
+        ),
+    ] {
+        let anchor = fixture.independent_anchor(label);
+        sql(&anchor, &stmt);
+        expect_quarantine(
+            &fixture.with_anchor(&anchor),
+            &fixture.restored,
+            "model routing tables differ",
+        )
+        .await;
+    }
+}
+
+/// plan2:A1-03 / plan2:AM-47: StartupGate exempts only anchor-only monotonic
+/// `source.revoke` `rsia.management_job.v2` objects bound 1-to-1 to tombstones
+/// replayed in this restore, and quarantines every non-bound, duplicate,
+/// mismatched, failed, or other management job difference.
+#[tokio::test]
+async fn v3_source_revoke_exemption_one_to_one_allow_and_refuse() {
+    let fixture = Fixture::new().await;
+    let facts = read_control_plane_facts(&fixture.live).await.unwrap();
+    let tomb = &facts.tombstones[&("n".to_owned(), "run-2".to_owned())];
+    let seq = tomb["watermark_seq"].as_u64().unwrap();
+    let digest = tomb["watermark_digest"].as_str().unwrap();
+    let cleanup_job_id = revoke_cleanup_job_id("n", "run", "run-2", seq, digest).unwrap();
+
+    let make_revoke_job =
+        |job_id: &str, state: &str, source_kind: &str, source_id: &str, wseq: u64, cjob: &str| {
+            json!({
+                "id": job_id,
+                "schema_version": "rsia.management_job.v2",
+                "operation": "source.revoke",
+                "request_key": format!("rk-{job_id}"),
+                "payload_digest": "a".repeat(64),
+                "owner_actor": "admin",
+                "owner_role": "admin",
+                "state": state,
+                "step": "source_revoked",
+                "private_input_ref": format!("priv-{job_id}"),
+                "result": {
+                    "result": "source_revoked",
+                    "source_kind": source_kind,
+                    "source_id": source_id,
+                    "cleanup_job_id": cjob,
+                    "watermark_seq": wseq,
+                    "cleanup_state": "complete",
+                },
+                "error_code": null,
+                "cancel_requested": false,
+                "lease_token": null,
+                "lease_until": 0,
+                "generation": 1,
+                "diagnostics": [],
+                "created_at": 10,
+            })
+        };
+    let insert_job = |db: &Path, job_id: &str, body: &Value| {
+        let escaped = body.to_string().replace('\'', "''");
+        sql(
+            db,
+            &format!(
+                "INSERT INTO objects(namespace,kind,id,owner,body) VALUES('n','job','{job_id}','admin','{escaped}');"
+            ),
+        );
+    };
+
+    // 1. Exact 1-to-1 anchor-only source.revoke job bound to replayed `run-2` ADMITS.
+    let anchor_ok = fixture.independent_anchor("revoke-job-ok");
+    let valid_job = make_revoke_job(
+        "job-rev-1",
+        "succeeded",
+        "run",
+        "run-2",
+        seq,
+        &cleanup_job_id,
+    );
+    insert_job(&anchor_ok, "job-rev-1", &valid_job);
+    let decision = fixture.with_anchor(&anchor_ok).evaluate().await.unwrap();
+    assert_eq!(decision.posture(), RecoveryPosture::RestoredVerified);
+
+    // 2. Duplicate second source.revoke job for the SAME replayed tombstone QUARANTINES,
+    //    even when `replayed_revoke_events` is 2 (proving 1-to-1 per-tombstone uniqueness,
+    //    not just the total event-count cap).
+    let anchor_dup = fixture.independent_anchor("revoke-job-dup");
+    insert_job(&anchor_dup, "job-rev-1", &valid_job);
+    let dup_job = make_revoke_job(
+        "job-rev-2",
+        "succeeded",
+        "run",
+        "run-2",
+        seq,
+        &cleanup_job_id,
+    );
+    insert_job(&anchor_dup, "job-rev-2", &dup_job);
+    expect_quarantine(
+        &fixture.with_anchor(&anchor_dup),
+        &fixture.restored,
+        "consumed accounting facts differ",
+    )
+    .await;
+    let orig_receipt = fixture.receipt_bytes();
+    let mut receipt_two: Value = serde_json::from_slice(&orig_receipt).unwrap();
+    receipt_two["replayed_revoke_events"] = json!(2);
+    std::fs::write(
+        fixture.receipt_path(),
+        serde_json::to_vec(&receipt_two).unwrap(),
+    )
+    .unwrap();
+    expect_quarantine(
+        &fixture.with_anchor(&anchor_dup),
+        &fixture.restored,
+        "consumed accounting facts differ",
+    )
+    .await;
+    std::fs::write(fixture.receipt_path(), &orig_receipt).unwrap();
+
+    // 3. Mismatched cleanup_job_id, wrong watermark_seq, failed state, wrong source_kind,
+    //    or non-source.revoke job ALL QUARANTINE.
+    for (label, bad_job) in [
+        (
+            "bad-cleanup-id",
+            make_revoke_job("job-bad-1", "succeeded", "run", "run-2", seq, "revoke-0000"),
+        ),
+        (
+            "bad-seq",
+            make_revoke_job(
+                "job-bad-2",
+                "succeeded",
+                "run",
+                "run-2",
+                seq + 1,
+                &cleanup_job_id,
+            ),
+        ),
+        (
+            "failed-state",
+            make_revoke_job("job-bad-3", "failed", "run", "run-2", seq, &cleanup_job_id),
+        ),
+        (
+            "wrong-kind",
+            make_revoke_job(
+                "job-bad-4",
+                "succeeded",
+                "artifact",
+                "run-2",
+                seq,
+                &cleanup_job_id,
+            ),
+        ),
+        (
+            "other-operation",
+            json!({
+                "id": "job-bad-6",
+                "schema_version": "rsia.management_job.v2",
+                "operation": "cleanup.continue",
+                "request_key": "rk-other",
+                "payload_digest": "a".repeat(64),
+                "owner_actor": "admin",
+                "owner_role": "admin",
+                "state": "succeeded",
+                "step": "cleanup_continued",
+                "private_input_ref": "priv-other",
+                "result": null,
+                "error_code": null,
+                "cancel_requested": false,
+                "lease_token": null,
+                "lease_until": 0,
+                "generation": 1,
+                "diagnostics": [],
+                "created_at": 10,
+            }),
+        ),
+    ] {
+        let anchor = fixture.independent_anchor(label);
+        insert_job(&anchor, bad_job["id"].as_str().unwrap(), &bad_job);
+        expect_quarantine(
+            &fixture.with_anchor(&anchor),
+            &fixture.restored,
+            "consumed accounting facts differ",
+        )
+        .await;
+    }
+
+    // 4. Pre-backup tombstone (present in both data & anchor with owner='admin',
+    //    not newly replayed) CANNOT exempt an anchor-only source.revoke job.
+    let pre_digest = hash(b"pre-backup-tomb");
+    let pre_tomb = json!({
+        "id": "run-1",
+        "schema_version": "rsia.revoke_tombstone.v1",
+        "source_kind": "run",
+        "reason": "pre-backup",
+        "watermark_seq": 1,
+        "watermark_digest": pre_digest,
+        "created_at": 5,
+    });
+    let pre_tomb_sql = format!(
+        "INSERT INTO objects(namespace,kind,id,owner,body) VALUES('n','tombstone','run-1','admin','{}');",
+        pre_tomb.to_string().replace('\'', "''")
+    );
+    let pre_cjob = revoke_cleanup_job_id("n", "run", "run-1", 1, &pre_digest).unwrap();
+    let pre_job = make_revoke_job("job-bad-pre", "succeeded", "run", "run-1", 1, &pre_cjob);
+    sql(&fixture.data, &pre_tomb_sql);
+    let anchor_pre = fixture.independent_anchor("pre-backup-tomb");
+    sql(&anchor_pre, &pre_tomb_sql);
+    insert_job(&anchor_pre, "job-bad-pre", &pre_job);
+    expect_quarantine(
+        &fixture.with_anchor(&anchor_pre),
+        &fixture.restored,
+        "consumed accounting facts differ",
+    )
+    .await;
+}
+
+/// plan2:D-119 #4: StartupGate exempts at most one `backup.create` job matching
+/// all five conditions against `receipt.backup_manifest_sha256` and quarantines
+/// every violation (including unverified/Blocked publication and a second job).
+#[tokio::test]
+async fn v3_backup_create_exemption_d119_allow_and_refuse() {
+    let fixture = Fixture::new().await;
+    let receipt: Value = serde_json::from_slice(&fixture.receipt_bytes()).unwrap();
+    let manifest_sha = receipt["backup_manifest_sha256"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let backup_side = |id: &str, phase: &str, state: &str| {
+        json!({
+            "id": id,
+            "schema_version": "rsia.management_job.v2",
+            "operation": "backup.create",
+            "request_key": format!("rk-{id}"),
+            "payload_digest": "b".repeat(64),
+            "owner_actor": "admin",
+            "owner_role": "admin",
+            "state": state,
+            "step": "claimed",
+            "private_input_ref": format!("priv-{id}"),
+            "result": null,
+            "error_code": null,
+            "cancel_requested": false,
+            "lease_token": "lease",
+            "lease_until": 300,
+            "generation": 1,
+            "diagnostics": [],
+            "created_at": 123,
+            "backup": {
+                "phase": phase,
+                "durability": "unverified",
+                "snapshot_generation": 1,
+                "snapshot_lease_token": "lease",
+            },
+        })
+    };
+    let anchor_side = |id: &str, state: &str, durability: &str, sha: &str, err: Option<&str>| {
+        json!({
+            "id": id,
+            "schema_version": "rsia.management_job.v2",
+            "operation": "backup.create",
+            "request_key": format!("rk-{id}"),
+            "payload_digest": "b".repeat(64),
+            "owner_actor": "admin",
+            "owner_role": "admin",
+            "state": state,
+            "step": "backup_published",
+            "private_input_ref": format!("priv-{id}"),
+            "result": {
+                "result": "backup_created",
+                "relative_name": "snap",
+                "manifest_sha256": sha,
+                "durability": durability,
+            },
+            "error_code": err,
+            "cancel_requested": false,
+            "lease_token": null,
+            "lease_until": 0,
+            "generation": 1,
+            "diagnostics": [],
+            "created_at": 123,
+            "backup": {
+                "phase": "published",
+                "durability": durability,
+                "snapshot_generation": 1,
+                "snapshot_lease_token": null,
+                "manifest_sha256": sha,
+            },
+        })
+    };
+    let put_job = |db: &Path, id: &str, body: &Value| {
+        let escaped = body.to_string().replace('\'', "''");
+        sql(
+            db,
+            &format!(
+                "INSERT OR REPLACE INTO objects(namespace,kind,id,owner,body) VALUES('n','job','{id}','admin','{escaped}');"
+            ),
+        );
+    };
+
+    // 1. All five conditions satisfied -> ADMITS.
+    put_job(
+        &fixture.data,
+        "bk-1",
+        &backup_side("bk-1", "preparing", "running"),
+    );
+    let anchor_ok = fixture.independent_anchor("bk-ok");
+    put_job(
+        &anchor_ok,
+        "bk-1",
+        &anchor_side("bk-1", "succeeded", "verified", &manifest_sha, None),
+    );
+    let decision = fixture.with_anchor(&anchor_ok).evaluate().await.unwrap();
+    assert_eq!(decision.posture(), RecoveryPosture::RestoredVerified);
+
+    // 2. Unverified/Blocked publication, wrong manifest_sha256, and every identity mismatch QUARANTINE.
+    let wrong_sha = "c".repeat(64);
+    let mut bad_cases: Vec<(&str, Value)> = vec![
+        (
+            "blocked-unverified",
+            anchor_side(
+                "bk-1",
+                "blocked",
+                "unverified",
+                &manifest_sha,
+                Some("backup_publication_unverified"),
+            ),
+        ),
+        (
+            "succeeded-unverified",
+            anchor_side("bk-1", "succeeded", "unverified", &manifest_sha, None),
+        ),
+        ("succeeded-unverified-no-backup", {
+            let mut job = anchor_side("bk-1", "succeeded", "unverified", &manifest_sha, None);
+            job["backup"] = Value::Null;
+            job
+        }),
+        (
+            "wrong-manifest-sha",
+            anchor_side("bk-1", "succeeded", "verified", &wrong_sha, None),
+        ),
+        ("wrong-result-sha-no-backup", {
+            let mut job = anchor_side("bk-1", "succeeded", "verified", &wrong_sha, None);
+            job["backup"] = Value::Null;
+            job
+        }),
+    ];
+    for (field, new_val) in [
+        ("request_key", json!("rk-other")),
+        ("payload_digest", json!("d".repeat(64))),
+        ("owner_actor", json!("other-admin")),
+        ("owner_role", json!("host")),
+        ("private_input_ref", json!("priv-other")),
+        ("created_at", json!(999)),
+    ] {
+        let mut tampered = anchor_side("bk-1", "succeeded", "verified", &manifest_sha, None);
+        tampered[field] = new_val;
+        bad_cases.push((field, tampered));
+    }
+    for (label, anchor_job) in bad_cases {
+        let anchor = fixture.independent_anchor(&format!("bk-bad-{label}"));
+        put_job(&anchor, "bk-1", &anchor_job);
+        expect_quarantine(
+            &fixture.with_anchor(&anchor),
+            &fixture.restored,
+            "consumed accounting facts differ",
+        )
+        .await;
+    }
+
+    // 3. Second distinct backup.create job exceeding cardinality 1 QUARANTINES.
+    let anchor_two = fixture.independent_anchor("bk-two");
+    put_job(
+        &fixture.data,
+        "bk-2",
+        &backup_side("bk-2", "preparing", "running"),
+    );
+    put_job(
+        &anchor_two,
+        "bk-1",
+        &anchor_side("bk-1", "succeeded", "verified", &manifest_sha, None),
+    );
+    put_job(
+        &anchor_two,
+        "bk-2",
+        &anchor_side("bk-2", "succeeded", "verified", &manifest_sha, None),
+    );
+    expect_quarantine(
+        &fixture.with_anchor(&anchor_two),
+        &fixture.restored,
+        "consumed accounting facts differ",
+    )
+    .await;
+
+    // 4. Backup side with phase != "preparing" QUARANTINES.
+    sql(&fixture.data, "DELETE FROM objects WHERE id='bk-2';");
+    put_job(
+        &fixture.data,
+        "bk-1",
+        &backup_side("bk-1", "prepared", "running"),
+    );
+    expect_quarantine(
+        &fixture.with_anchor(&anchor_ok),
+        &fixture.restored,
+        "consumed accounting facts differ",
+    )
+    .await;
+}
+
+/// plan2:A1-03: v3 restore receipt accepts `upgraded_from: "rsia.backup.v2"` and
+/// rejects any other value.
+#[tokio::test]
+async fn v3_restore_receipt_upgraded_from_validation() {
+    let fixture = Fixture::new().await;
+    let receipt_path = fixture.receipt_path();
+    let mut receipt: Value = serde_json::from_slice(&fixture.receipt_bytes()).unwrap();
+
+    for bad in ["rsia.backup.v1", "rsia.backup.v3", ""] {
+        receipt["upgraded_from"] = json!(bad);
+        std::fs::write(&receipt_path, serde_json::to_vec(&receipt).unwrap()).unwrap();
+        expect_quarantine(&fixture.anchored(), &fixture.restored, "upgraded_from").await;
+    }
+
+    receipt["upgraded_from"] = json!(BACKUP_SCHEMA_V2);
+    std::fs::write(&receipt_path, serde_json::to_vec(&receipt).unwrap()).unwrap();
+    evo_engine::startup_gate::write_restore_scrub_receipt(&fixture.data).unwrap();
+    let decision = fixture.anchored().evaluate().await.unwrap();
+    assert_eq!(decision.posture(), RecoveryPosture::RestoredVerified);
+}
+
+#[tokio::test]
+async fn formal_local_host_refuses_pending_scrub_database_with_zero_writes() {
+    use std::io::Write as _;
+    use std::process::Stdio;
+    let fixture = Fixture::new().await;
+    let restored = fixture.root.join("restored-for-formal-host");
+    let (ok, output) = run_restore(
+        &fixture.root.join("backups/backup"),
+        &restored,
+        &fixture.root.join("delta.json"),
+        &fixture.live,
+    );
+    assert!(ok, "{output}");
+    // Delete restore.json so only the in-DB pending-scrub marker (`PRAGMA user_version = 1`) remains.
+    std::fs::remove_file(restored.join(RESTORE_RECEIPT_FILE)).unwrap();
+    let db = restored.join("rsia.sqlite3");
+    let before = snapshot(&restored);
+
+    let payload = serde_json::to_vec(&json!({
+        "operation": "finalize",
+        "database": db.to_str().unwrap(),
+        "namespace": "n",
+        "actor": "evaluator",
+        "ticket_id": "ticket-1",
+    }))
+    .unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_formal_local_host"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(&payload).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        !out.status.success(),
+        "formal_local_host must exit non-zero on pending-scrub DB: out={} err={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        snapshot(&restored),
+        before,
+        "formal_local_host refusal must leave restored dir byte-identical with zero writes"
+    );
+    assert!(!restored.join(".rsia.lock").exists());
+}
+
+#[tokio::test]
+async fn formal_local_host_refuses_restored_directory_missing_scrub_receipt_with_zero_writes() {
+    use std::io::Write as _;
+    use std::process::Stdio;
+    let fixture = Fixture::new().await;
+    // Fixture::new() produces a scrubbed restored directory (`PRAGMA user_version = 0`)
+    // containing `restore.json` and `restore.scrub.json` without `restore.admitted.json`.
+    // Remove `restore.scrub.json` so the restored directory has no scrub receipt.
+    std::fs::remove_file(
+        fixture
+            .restored
+            .join(evo_engine::startup_gate::RESTORE_SCRUB_FILE),
+    )
+    .unwrap();
+    let before = snapshot(&fixture.restored);
+
+    let run_formal_finalize = || {
+        let payload = serde_json::to_vec(&json!({
+            "operation": "finalize",
+            "database": fixture.data.to_str().unwrap(),
+            "namespace": "n",
+            "actor": "evaluator",
+            "ticket_id": "ticket-1",
+        }))
+        .unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_formal_local_host"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(&payload).unwrap();
+        child.wait_with_output().unwrap()
+    };
+
+    let refused = run_formal_finalize();
+    assert!(
+        !refused.status.success(),
+        "formal_local_host must exit non-zero when restore.scrub.json is missing: out={} err={}",
+        String::from_utf8_lossy(&refused.stdout),
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    assert!(refused.stdout.is_empty());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&refused.stderr).unwrap(),
+        json!({"status": "refused", "reason": "conflict"})
+    );
+    assert_eq!(
+        snapshot(&fixture.restored),
+        before,
+        "formal_local_host refusal without scrub receipt must leave restored dir untouched"
+    );
+    assert!(!fixture.restored.join(".rsia.lock").exists());
+
+    // Anchored startup gate also refuses explicitly for missing scrub receipt with zero writes.
+    expect_quarantine(
+        &fixture.with_anchor(&fixture.live),
+        &fixture.restored,
+        "restored data directory has not been scrubbed; run rsia restore-scrub",
+    )
+    .await;
+    assert_eq!(snapshot(&fixture.restored), before);
+
+    // Once the scrub receipt is present and first-start admission completes, formal_local_host
+    // passes mount_gate and reaches the ticket lookup ("missing").
+    evo_engine::startup_gate::write_restore_scrub_receipt(&fixture.data).unwrap();
+    let decision = fixture.with_anchor(&fixture.live).evaluate().await.unwrap();
+    assert_eq!(decision.posture(), RecoveryPosture::RestoredVerified);
+    decision.admit().unwrap();
+
+    let admitted = run_formal_finalize();
+    assert!(!admitted.status.success());
+    assert!(admitted.stdout.is_empty());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&admitted.stderr).unwrap(),
+        json!({"status": "refused", "reason": "missing"})
+    );
 }

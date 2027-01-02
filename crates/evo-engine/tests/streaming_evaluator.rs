@@ -1933,3 +1933,127 @@ async fn old_control_cannot_issue_a_new_ticket_after_a_plan_switch() {
     assert_eq!(status.ticket.id, fixture.ticket_id);
     fixture.store.close().await;
 }
+
+/// Stopping the formal evaluation root budget via `budget.root.amend` refuses
+/// both starting an already-reserved formal call (dispatch gate) and reserving
+/// any new formal call (reserve gate) with zero dispatches and zero new calls.
+#[tokio::test]
+async fn a_stopped_root_via_budget_amend_refuses_formal_evaluation_reserve_and_start_execution() {
+    use evo_engine::dispatch::ManagementOutcome;
+    use evo_storage::budget::BudgetCallState;
+
+    let fixture = fixture(2, false).await;
+    let admin = Context::new("n", "admin", Role::Admin).unwrap();
+    let view0 = IndependentEvaluationControl::broker_task(
+        &fixture.worker,
+        &fixture.store,
+        &fixture.ticket_id,
+        "r0",
+        ExecutionSide::Baseline,
+    )
+    .await
+    .unwrap();
+    let reserved = fixture
+        .store
+        .reserve_budget_call_with_e05_ticket(
+            &fixture.worker,
+            &BudgetCallReservation {
+                billing_scope: "billing-1".into(),
+                call_id: "call-formal-pre-stop".into(),
+                dispatch_group_id: fixture.ticket_id.clone(),
+                stage: BudgetStage::TaskExecution,
+                actual_input_digest: view0.request_digest.clone(),
+                request_artifact: None,
+                max_cost_micros: 100,
+                lease_token: "formal-lease-pre-stop".into(),
+                lease_until: 1_010,
+                now: 10,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(reserved.state, BudgetCallState::Reserved);
+
+    let dispatcher = ManagementDispatcher::new(fixture.store.clone(), vec![admin.clone()]).unwrap();
+    let outcome = dispatcher
+        .execute(
+            &admin,
+            "budget.root.amend",
+            json!({
+                "request_key": "stop-formal-eval",
+                "billing_scope": "billing-1",
+                "stop": true,
+                "reason": "halt-formal-eval",
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(outcome, ManagementOutcome::Command(v) if v["stopped"] == true));
+
+    // Gate 2: pre-stop Reserved call cannot transition to Dispatched via start_execution.
+    let start_err = IndependentEvaluationControl::start_execution(
+        &fixture.worker,
+        &fixture.store,
+        StartExecutionRequest {
+            ticket_id: fixture.ticket_id.clone(),
+            target_id: "r0".into(),
+            side: ExecutionSide::Baseline,
+            fence: BudgetCallFence {
+                billing_scope: "billing-1".into(),
+                call_id: reserved.call_id.clone(),
+                actual_input_digest: view0.request_digest,
+                lease_token: reserved.lease_token.clone(),
+                lease_epoch: reserved.lease_epoch,
+                now: 11,
+            },
+        },
+    )
+    .await
+    .expect_err("start_execution must refuse after budget.root.amend stop");
+    assert!(matches!(start_err, Error::Cancelled), "{start_err:?}");
+
+    // Gate 1: new formal evaluation reservation is refused with zero new rows.
+    let view1 = IndependentEvaluationControl::broker_task(
+        &fixture.worker,
+        &fixture.store,
+        &fixture.ticket_id,
+        "r1",
+        ExecutionSide::Baseline,
+    )
+    .await
+    .unwrap();
+    let reserve_err = fixture
+        .store
+        .reserve_budget_call_with_e05_ticket(
+            &fixture.worker,
+            &BudgetCallReservation {
+                billing_scope: "billing-1".into(),
+                call_id: "call-formal-post-stop".into(),
+                dispatch_group_id: fixture.ticket_id.clone(),
+                stage: BudgetStage::TaskExecution,
+                actual_input_digest: view1.request_digest,
+                request_artifact: None,
+                max_cost_micros: 100,
+                lease_token: "formal-lease-post-stop".into(),
+                lease_until: 1_020,
+                now: 12,
+            },
+        )
+        .await
+        .expect_err("new formal evaluation reservation must refuse after stop");
+    assert!(matches!(reserve_err, Error::Cancelled), "{reserve_err:?}");
+
+    let mut session = fixture.store.session().await.unwrap();
+    let snapshot = session
+        .root_budget_monetary_snapshot(&admin, "billing-1")
+        .await
+        .unwrap();
+    session.commit().await.unwrap();
+    assert!(snapshot.root.stopped);
+    assert_eq!(snapshot.calls.len(), 1, "{:?}", snapshot.calls);
+    assert_eq!(snapshot.calls[0].call_id, "call-formal-pre-stop");
+    assert_eq!(snapshot.calls[0].state, BudgetCallState::Reserved);
+    assert_eq!(snapshot.calls[0].dispatch_id, None);
+    assert_eq!(snapshot.root.spent_micros, 0);
+    fixture.store.close().await;
+}

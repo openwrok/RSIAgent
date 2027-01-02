@@ -1,6 +1,8 @@
 //! Versioned complete-batch verdicts and frozen registration compatibility.
 // The execution fixture is copied from streaming_evaluator.rs; all model calls
 // are local deterministic receipts, not provider invocations.
+#[path = "support/historical_catalog.rs"]
+mod historical_catalog;
 #[path = "support/trusted_compiler_inputs.rs"]
 mod trusted_compiler_inputs;
 
@@ -260,9 +262,10 @@ print(json.dumps({'control_utf8':case['control_utf8'],'holdout_utf8':case['holdo
     assert_eq!(money.root.total_limit_micros, 1000);
     let evaluator = Context::new("n", "evaluator", Role::Evaluator).unwrap();
     let worker = Context::new("n", "executor", Role::Worker).unwrap();
+    let historical = legacy_catalog(&db_path);
     let store = Store::open(&db_path).await.unwrap();
     let initial_catalog = legacy_catalog(&db_path);
-    assert_eq!(initial_catalog["tables"].as_array().unwrap().len(), 41);
+    historical_catalog::assert_historical_objects_preserved(&historical, &initial_catalog);
     for (id, sha) in metadata["raw_object_sha256"].as_object().unwrap() {
         assert_eq!(&initial_catalog["raw_object_sha256"][id], sha);
     }

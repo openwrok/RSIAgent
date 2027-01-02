@@ -1,5 +1,5 @@
 //! Host surface registration, atomic certification persistence, chain re-read,
-//! patch renewal, D-59 item 2 selection, and revocation cleanup preservation
+//! patch renewal, plan2:D-59 item 2 selection, and revocation cleanup preservation
 //! (plan2:D-57, plan2:D-59, plan2:AM-41, plan2:H2-10, plan2:D-121).
 use evo_core::contract::{
     CapabilityLevel, HostCapabilities, HostSurfaceClassificationV2, HostSurfaceRegistrationV2,
@@ -537,7 +537,7 @@ async fn certified_claude_code_writes_atomically_and_fault_injection_rolls_back_
     );
 }
 
-/// H2-10(4)(7) + D-121 item 2: Every single one of the 12 conditions (9 base +
+/// H2-10(4)(7) + plan2:D-121 item 2: Every single one of the 12 conditions (9 base +
 /// 3 renewal) rejects at submit time with host_certification_invalid and zero
 /// writes; in-job write-transaction re-check failures end Failed with the exact
 /// same error_code and zero surface/certification writes.
@@ -1272,7 +1272,7 @@ async fn chain_reread_requires_prefix_matching_admin_witnessed_certification() {
 
 /// H2-10(6): Patch renewal keeps capability_surface_digest invariant to
 /// host_version, increments id to hostcert-<host>-<minor>-2, leaves the old
-/// record immutable, and exercises both D-59 item 2 selection cases (certified
+/// record immutable, and exercises both plan2:D-59 item 2 selection cases (certified
 /// max (certified_at_utc, n) AND uncertified max first register audit.seq).
 #[tokio::test]
 async fn patch_renewal_and_d59_item2_selection_both_cases() {
@@ -1322,7 +1322,7 @@ async fn patch_renewal_and_d59_item2_selection_both_cases() {
     };
 
     // 2. Patch renewal 2.1.4 -> same capability_surface_digest, id ends in -2,
-    //    same certified_at_utc as cert_1 so n=2 beats n=1 under D-59 item 2.
+    //    same certified_at_utc as cert_1 so n=2 beats n=1 under plan2:D-59 item 2.
     let src_2 = source_envelope("claude-code", "2.1.4");
     let cert_2 = build_cert(
         &src_2,
@@ -1392,7 +1392,7 @@ async fn patch_renewal_and_d59_item2_selection_both_cases() {
         }
     };
 
-    // D-59 item 2 tie-break: same certified_at_utc -> larger n (2) wins.
+    // plan2:D-59 item 2 tie-break: same certified_at_utc -> larger n (2) wins.
     let selected_tie = select_for("claude-code")
         .await
         .expect("certified surface selected");
@@ -1435,7 +1435,7 @@ async fn patch_renewal_and_d59_item2_selection_both_cases() {
         .expect("latest certified surface selected");
     assert_eq!(selected_latest.id, "claude-2-1-5");
 
-    // 4. D-59 item 2 uncertified case: two uncertified surfaces for reference-host;
+    // 4. plan2:D-59 item 2 uncertified case: two uncertified surfaces for reference-host;
     //    re-registering the earlier one must NOT overtake the second surface's
     //    higher first-registration audit.seq.
     let ref_1 = source_envelope("reference-host", "1.0.0");

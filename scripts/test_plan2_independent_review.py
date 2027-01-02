@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 import owner_approval as oa
 import plan2_independent_review as independent
+import plan2_manifest_lib as manifest_lib
 from test_owner_approval import FakeGitHub, comment, git
 
 REVIEWER = 4242
@@ -82,6 +83,18 @@ class IndependentReviewTest(unittest.TestCase):
         for constant in (b"NaN", b"Infinity", b"-Infinity"):
             with self.subTest(constant=constant), self.assertRaisesRegex(independent.ManifestError, "not a JSON number"):
                 independent.parse_json(b'{"bytes": ' + constant + b"}")
+
+    def test_overflowing_floats_are_refused(self):
+        self.assertEqual(
+            manifest_lib.parse_json(b'[0.0, -1.5e3, 1.7976931348623157e308, "1e999"]'),
+            [0.0, -1500.0, 1.7976931348623157e308, "1e999"],
+        )
+        for literal in (b"1e999", b"-1e999", b"1e309", b"-1e309", b"1.8e308"):
+            raw = b'{"bytes": ' + literal + b"}"
+            for parser in (independent.parse_json, manifest_lib.parse_json):
+                with self.subTest(literal=literal, parser=parser.__module__):
+                    with self.assertRaisesRegex(independent.ManifestError, "finite"):
+                        parser(raw)
 
     def test_check_commit_is_the_only_entry(self):
         self.assertTrue(callable(independent.check_commit))

@@ -1740,6 +1740,18 @@ async fn r9_healthy_chain(
     (dir, store, record)
 }
 
+async fn scrub_restored_db(path: &Path) {
+    assert!(
+        Store::open(path).await.is_err(),
+        "deferred restored database must refuse Store::open before restore_scrub"
+    );
+    let scrub_store = Store::open_for_restore_scrub(path).await.unwrap();
+    evo_storage::memory::scrub::restore_scrub(&scrub_store)
+        .await
+        .unwrap();
+    scrub_store.close().await;
+}
+
 async fn r9_restore_chain(
     store: &Store,
     dir: &Path,
@@ -1795,6 +1807,7 @@ async fn r9_restore_chain(
     assert_eq!(capture_raw_database_family(&anchor), before);
     let response: Value = serde_json::from_slice(&output.stdout).unwrap();
     let restored_path = Path::new(response["restored"].as_str().unwrap()).join("rsia.sqlite3");
+    scrub_restored_db(&restored_path).await;
     let restored = Store::open(&restored_path).await.unwrap();
     let admin = context(Role::Admin);
     let mut session = restored.session().await.unwrap();
@@ -1815,9 +1828,9 @@ async fn r9_restore_chain(
         .unwrap();
     restored.close().await;
     for destination in response["equivalents"].as_array().unwrap() {
-        let restored = Store::open(&Path::new(destination.as_str().unwrap()).join("rsia.sqlite3"))
-            .await
-            .unwrap();
+        let eq_path = Path::new(destination.as_str().unwrap()).join("rsia.sqlite3");
+        scrub_restored_db(&eq_path).await;
+        let restored = Store::open(&eq_path).await.unwrap();
         let mut session = restored.session().await.unwrap();
         let loaded: HostSurfaceRecordV2 =
             session.need(&admin, "artifact", SURFACE_ID).await.unwrap();
@@ -2559,6 +2572,7 @@ async fn r10_restore_text_content(
     assert_eq!(response["text_isolated"].as_u64(), Some(160));
     assert_eq!(response["shape_isolated"].as_u64(), Some(2));
     let path = Path::new(response["restored"].as_str().unwrap()).join("rsia.sqlite3");
+    scrub_restored_db(&path).await;
     let restored = Store::open(&path).await.unwrap();
     let admin = context(Role::Admin);
     let mut session = restored.session().await.unwrap();
@@ -3038,6 +3052,7 @@ async fn r11_number_admission_matrix() {
     }
     for (field, changed) in [("restored", false), ("equivalent", true)] {
         let path = Path::new(response[field].as_str().unwrap()).join("rsia.sqlite3");
+        scrub_restored_db(&path).await;
         let restored = Store::open(&path).await.unwrap();
         let mut session = restored.session().await.unwrap();
         let listed: Vec<HostSurfaceRecordV2> = session.list(&admin, "artifact").await.unwrap();

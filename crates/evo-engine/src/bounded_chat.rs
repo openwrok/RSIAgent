@@ -16,6 +16,7 @@ pub(crate) struct BoundedChatCall<'a> {
     pub expected_model: &'a str,
     pub input_micros_per_million_tokens: u64,
     pub output_micros_per_million_tokens: u64,
+    pub allow_empty_output: bool,
 }
 
 pub(crate) struct BoundedChatResponse {
@@ -68,12 +69,28 @@ pub(crate) fn bounded_chat_request(
     Ok(request)
 }
 
+pub(crate) fn is_loopback_url(url: &reqwest::Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+        return ip.is_loopback();
+    }
+    if let Some(ipv6) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
+        && let Ok(ip) = ipv6.parse::<std::net::Ipv6Addr>()
+    {
+        return ip.is_loopback() || ip.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback());
+    }
+    false
+}
+
 pub(crate) async fn send_bounded_chat(call: BoundedChatCall<'_>) -> Result<BoundedChatResponse> {
     let request = bounded_chat_request(call.endpoint, call.credential, call.wire, call.timeout_ms)?;
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|_| Error::Internal)?;
+    let mut client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
+    if is_loopback_url(request.url()) {
+        client = client.no_proxy();
+    }
+    let client = client.build().map_err(|_| Error::Internal)?;
     let mut response = client.execute(request).await.map_err(|_| Error::Internal)?;
     if !response.status().is_success() {
         return Err(Error::Conflict(
@@ -106,11 +123,6 @@ pub(crate) async fn send_bounded_chat(call: BoundedChatCall<'_>) -> Result<Bound
             "provider actual model differs; retain unknown usage".into(),
         ));
     }
-    let output = value["choices"][0]["message"]["content"]
-        .as_str()
-        .ok_or(Error::Internal)?
-        .to_string();
-    evo_core::text(&output, "actual provider output", 256 * 1024)?;
     let input = value["usage"]["prompt_tokens"]
         .as_u64()
         .ok_or(Error::Internal)?;
@@ -126,6 +138,34 @@ pub(crate) async fn send_bounded_chat(call: BoundedChatCall<'_>) -> Result<Bound
         .ok_or(Error::Budget)?
         / 1_000_000;
     let actual_cost_micros = i64::try_from(micros).map_err(|_| Error::Budget)?;
+    let output = if call.allow_empty_output {
+        let message = value
+            .get("choices")
+            .and_then(Value::as_array)
+            .and_then(|choices| choices.first())
+            .and_then(|choice| choice.get("message"))
+            .and_then(Value::as_object)
+            .ok_or(Error::Internal)?;
+        match message.get("content") {
+            None | Some(Value::Null) => String::new(),
+            Some(Value::String(text)) => {
+                if text.len() > 256 * 1024 || text.contains('\0') {
+                    return Err(Error::Invalid(
+                        "actual provider output: expected text <= 262144 bytes".into(),
+                    ));
+                }
+                text.clone()
+            }
+            Some(_) => return Err(Error::Internal),
+        }
+    } else {
+        let output = value["choices"][0]["message"]["content"]
+            .as_str()
+            .ok_or(Error::Internal)?
+            .to_string();
+        evo_core::text(&output, "actual provider output", 256 * 1024)?;
+        output
+    };
     Ok(BoundedChatResponse {
         id,
         output,

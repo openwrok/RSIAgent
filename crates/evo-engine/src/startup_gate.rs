@@ -39,8 +39,8 @@ use crate::capacity::{
 use crate::executor::IsolationPolicy;
 use evo_core::{Error, hash};
 use evo_storage::lifecycle::{
-    ControlPlaneFacts, WatermarkFact, parse_strict_json, read_anchor_control_plane_facts,
-    read_control_plane_facts,
+    BACKUP_SCHEMA_V2, ControlPlaneFacts, WatermarkFact, parse_strict_json,
+    read_anchor_control_plane_facts, read_control_plane_facts, revoke_cleanup_job_id,
 };
 use evo_storage::{LocalPermissionTarget, ZERO_WATERMARK_DIGEST, check_local_permissions};
 use serde::{Deserialize, Serialize};
@@ -54,6 +54,8 @@ use std::path::{Path, PathBuf};
 
 pub const RESTORE_RECEIPT_FILE: &str = "restore.json";
 pub const RESTORE_ADMISSION_FILE: &str = "restore.admission.json";
+pub const RESTORE_SCRUB_FILE: &str = "restore.scrub.json";
+pub const RESTORE_SCRUB_FORMAT: &str = "restore_scrub_v1";
 pub const RESTORE_RECEIPT_V2_SCHEMA: &str = "rsia.restore_receipt.v2";
 pub const RESTORE_RECEIPT_SCHEMA: &str = "rsia.restore_receipt.v3";
 pub const RESTORE_ADMISSION_SCHEMA: &str = "rsia.restore_admission.v1";
@@ -133,6 +135,159 @@ pub fn deployment_config(trusted_revocations_db: Option<&Path>) -> DeploymentSec
 /// parent of a bare file name read as the current directory.
 pub fn data_directory(data: &Path) -> PathBuf {
     evo_storage::local_data_directory(data)
+}
+
+/// `D/restore.scrub.json`. Proves offline `rsia restore-scrub` completed for
+/// the exact `restore.json` bytes before the first service mount (`plan2:AM-47`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RestoreScrubReceipt {
+    pub format: String,
+    /// sha256 of the exact `restore.json` bytes this scrub covers.
+    pub receipt_sha256: String,
+    /// Unix seconds when `rsia restore-scrub` completed.
+    pub scrubbed_at: i64,
+    pub scope: String,
+}
+
+/// Returns `true` when `D/restore.json` is present and `D/restore.admission.json`
+/// is absent (an unadmitted restore that requires scrub verification before mount).
+/// Never writes anything.
+pub fn needs_restore_scrub_verification(data: &Path) -> Result<bool, StartupGateError> {
+    check_local_permissions(LocalPermissionTarget::Database(data))
+        .map_err(|error| StartupGateError::Rejected(error.to_string()))?;
+    let dir = data_directory(data);
+    let receipt_path = dir.join(RESTORE_RECEIPT_FILE);
+    if !entry_present(&receipt_path, "restore receipt")? {
+        return Ok(false);
+    }
+    let admission_path = dir.join(RESTORE_ADMISSION_FILE);
+    Ok(!entry_present(&admission_path, "restore admission record")?)
+}
+
+/// Removes any prior `D/restore.scrub.json` and fsyncs the data directory before
+/// a re-run of `rsia restore-scrub` modifies the database, so an interrupted
+/// re-run always returns the directory to the pending-scrub state (`plan2:AM-47`).
+pub fn clear_restore_scrub_receipt(data: &Path) -> Result<(), StartupGateError> {
+    let failed = |what: &str, error: &dyn fmt::Display| {
+        StartupGateError::Admission(format!("{what}: {error}"))
+    };
+    let dir = data_directory(data);
+    let target = dir.join(RESTORE_SCRUB_FILE);
+    match std::fs::remove_file(&target) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(failed("cannot clear prior restore scrub receipt", &error)),
+    }
+    std::fs::File::open(&dir)
+        .and_then(|directory| directory.sync_all())
+        .map_err(|error| failed("cannot fsync the data directory", &error))
+}
+
+/// Read-only pre-mount check that an unadmitted restored directory has a valid
+/// `restore.scrub.json` bound to its exact `restore.json` bytes (`plan2:AM-47`).
+/// Never writes anything.
+pub fn require_restore_scrub_receipt(data: &Path) -> Result<(), StartupGateError> {
+    check_local_permissions(LocalPermissionTarget::Database(data))
+        .map_err(|error| StartupGateError::Rejected(error.to_string()))?;
+    let dir = data_directory(data);
+    let receipt_path = dir.join(RESTORE_RECEIPT_FILE);
+    if !entry_present(&receipt_path, "restore receipt")? {
+        return Ok(());
+    }
+    let admission_path = dir.join(RESTORE_ADMISSION_FILE);
+    if entry_present(&admission_path, "restore admission record")? {
+        return Ok(());
+    }
+    let receipt_bytes = read_small_regular_file(&receipt_path, "restore receipt")?;
+    let receipt_sha256 = hash(&receipt_bytes);
+    let scrub_path = dir.join(RESTORE_SCRUB_FILE);
+    if !entry_present(&scrub_path, "restore scrub receipt")? {
+        return Err(quarantine(
+            "restored data directory has not been scrubbed; run rsia restore-scrub",
+        ));
+    }
+    let scrub_bytes = read_small_regular_file(&scrub_path, "restore scrub receipt")?;
+    let text = std::str::from_utf8(&scrub_bytes)
+        .map_err(|_| quarantine("restore scrub receipt is not valid UTF-8"))?;
+    let value = parse_strict_json(text).map_err(|error| {
+        quarantine(format!(
+            "restore scrub receipt is not strict JSON: {}",
+            error_reason(&error)
+        ))
+    })?;
+    let record: RestoreScrubReceipt = serde_json::from_value(value).map_err(|error| {
+        quarantine(format!(
+            "restore scrub receipt does not match its schema: {error}"
+        ))
+    })?;
+    if record.format != RESTORE_SCRUB_FORMAT
+        || record.scope != RECEIPT_SCOPE
+        || !is_lower_hex64(&record.receipt_sha256)
+        || record.receipt_sha256 != receipt_sha256
+        || record.scrubbed_at < 0
+    {
+        return Err(quarantine(
+            "restore scrub receipt is malformed or bound to a different restore receipt",
+        ));
+    }
+    Ok(())
+}
+
+/// Atomically writes `D/restore.scrub.json` bound to `D/restore.json` after
+/// `rsia restore-scrub` has completed and closed the store (`plan2:AM-47`).
+/// No-op when `D/restore.json` is absent.
+pub fn write_restore_scrub_receipt(data: &Path) -> Result<(), StartupGateError> {
+    let failed = |what: &str, error: &dyn fmt::Display| {
+        StartupGateError::Admission(format!("{what}: {error}"))
+    };
+    let dir = data_directory(data);
+    let receipt_path = dir.join(RESTORE_RECEIPT_FILE);
+    if !entry_present(&receipt_path, "restore receipt")? {
+        return Ok(());
+    }
+    let receipt_bytes = read_small_regular_file(&receipt_path, "restore receipt")?;
+    let record = RestoreScrubReceipt {
+        format: RESTORE_SCRUB_FORMAT.into(),
+        receipt_sha256: hash(&receipt_bytes),
+        scrubbed_at: evo_core::now().map_err(|error| failed("clock_regressed", &error))?,
+        scope: RECEIPT_SCOPE.into(),
+    };
+    let mut bytes = serde_json::to_vec(&record)
+        .map_err(|error| failed("cannot serialize the restore scrub receipt", &error))?;
+    bytes.push(b'\n');
+
+    let unique = evo_core::clock::unix_nanos_at(std::time::SystemTime::now())
+        .map_err(|error| failed("clock_regressed", &error))?;
+    let temp = dir.join(format!(
+        ".{RESTORE_SCRUB_FILE}.tmp-{}-{unique}",
+        std::process::id()
+    ));
+    let target = dir.join(RESTORE_SCRUB_FILE);
+
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let mut file = options
+        .open(&temp)
+        .map_err(|error| failed("cannot create the restore scrub temp file", &error))?;
+    let published = file
+        .write_all(&bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(|error| failed("cannot write the restore scrub temp file", &error))
+        .and_then(|()| {
+            std::fs::rename(&temp, &target)
+                .map_err(|error| failed("cannot publish the restore scrub receipt", &error))
+        });
+    drop(file);
+    if published.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    published?;
+    std::fs::File::open(&dir)
+        .and_then(|directory| directory.sync_all())
+        .map_err(|error| failed("cannot fsync the data directory", &error))
 }
 
 /// `D/restore.admission.json`. Field order is the on-disk order.
@@ -220,6 +375,7 @@ impl GateDecision {
 pub struct StartupGate {
     data: PathBuf,
     trusted_anchor: Option<PathBuf>,
+    allow_pending_scrub: bool,
 }
 
 impl StartupGate {
@@ -227,6 +383,19 @@ impl StartupGate {
         Self {
             data: data.to_path_buf(),
             trusted_anchor: trusted_anchor.map(Path::to_path_buf),
+            allow_pending_scrub: false,
+        }
+    }
+
+    /// Gate constructor exclusively for offline `rsia restore-scrub`
+    /// (`plan2:AM-47`, `plan2:LC-05`). Permits opening a database whose
+    /// in-database pending-scrub marker (`PRAGMA user_version = 1`) is still
+    /// set while enforcing every anchor, receipt, and permission check.
+    pub fn new_for_restore_scrub(data: &Path, trusted_anchor: Option<&Path>) -> Self {
+        Self {
+            data: data.to_path_buf(),
+            trusted_anchor: trusted_anchor.map(Path::to_path_buf),
+            allow_pending_scrub: true,
         }
     }
 
@@ -248,6 +417,11 @@ impl StartupGate {
             if self.trusted_anchor.is_some() {
                 return Err(StartupGateError::Rejected(ANCHOR_WITHOUT_RESTORE.into()));
             }
+            if !self.allow_pending_scrub {
+                evo_storage::check_restore_scrub_not_pending_readonly(&self.data)
+                    .await
+                    .map_err(|error| quarantine(error_reason(&error)))?;
+            }
             code_execution_gate(&isolation)?;
             return Ok(decision(RecoveryPosture::Normal, None));
         }
@@ -266,6 +440,11 @@ impl StartupGate {
             if self.trusted_anchor.is_some() {
                 return Err(StartupGateError::Rejected(ANCHOR_WITHOUT_RESTORE.into()));
             }
+            if !self.allow_pending_scrub {
+                evo_storage::check_restore_scrub_not_pending_readonly(&self.data)
+                    .await
+                    .map_err(|error| quarantine(error_reason(&error)))?;
+            }
             code_execution_gate(&isolation)?;
             return Ok(decision(RecoveryPosture::AdmittedPreviously, None));
         }
@@ -275,9 +454,23 @@ impl StartupGate {
                 "restored data directory has no admission record and no --trusted-revocations-db anchor was given",
             ));
         };
+        if !self.allow_pending_scrub {
+            // Pure file-I/O header + WAL check runs BEFORE `verify_restored` opens
+            // SQLite so an unscrubbed restored database with an uncheckpointed `-wal`
+            // is refused with zero `-shm` creation or mutation.
+            evo_storage::check_restore_scrub_not_pending_readonly(&self.data)
+                .await
+                .map_err(|error| quarantine(error_reason(&error)))?;
+        }
         let pending = self
             .verify_restored(&dir, &receipt_bytes, receipt_sha256, anchor, &isolation)
             .await?;
+        if !self.allow_pending_scrub {
+            require_restore_scrub_receipt(&self.data)?;
+            evo_storage::memory::scrub::verify_restored_scrubbed_readonly(&self.data)
+                .await
+                .map_err(|error| quarantine(error_reason(&error)))?;
+        }
         Ok(decision(RecoveryPosture::RestoredVerified, Some(pending)))
     }
 
@@ -319,9 +512,21 @@ impl StartupGate {
             .map_err(|error| {
                 quarantine(format!("trusted anchor database: {}", error_reason(&error)))
             })?;
+        let newly_replayed: BTreeSet<(String, String)> = data_facts
+            .restore_owned_tombstones
+            .difference(&anchor_facts.restore_owned_tombstones)
+            .cloned()
+            .collect();
 
-        // (d) equality
-        compare_facts(&data_facts, &anchor_facts, &receipt).map_err(|reason| {
+        // (d) equality (with strictly bounded source.revoke & backup.create exemptions)
+        compare_facts(
+            &data_facts,
+            &anchor_facts,
+            &receipt,
+            &newly_replayed,
+            self.allow_pending_scrub,
+        )
+        .map_err(|reason| {
             quarantine(format!(
                 "{reason}{}",
                 anchor_hint(&receipt.trusted_anchor.path_local_only, anchor_text)
@@ -428,7 +633,6 @@ fn is_lower_hex64(value: &str) -> bool {
 struct RestoreReceiptV2 {
     schema_version: String,
     backup_manifest_sha256: String,
-    #[allow(dead_code)]
     replayed_revoke_events: u64,
     isolated: bool,
     trusted_anchor: ReceiptAnchor,
@@ -441,12 +645,13 @@ struct RestoreReceiptV2 {
 struct RestoreReceiptV3 {
     schema_version: String,
     backup_manifest_sha256: String,
-    #[allow(dead_code)]
     replayed_revoke_events: u64,
     isolated: bool,
     trusted_anchor: ReceiptAnchor,
     receipt_scope: String,
     new_namespaces: Vec<String>,
+    #[serde(default)]
+    upgraded_from: Option<String>,
 }
 
 /// Parsed restore receipt normalized across v2 and v3 while retaining which
@@ -455,10 +660,12 @@ struct RestoreReceiptV3 {
 struct RestoreReceipt {
     is_v3: bool,
     backup_manifest_sha256: String,
+    replayed_revoke_events: u64,
     isolated: bool,
     trusted_anchor: ReceiptAnchor,
     receipt_scope: String,
     new_namespaces: Vec<String>,
+    upgraded_from: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -505,10 +712,12 @@ fn parse_receipt(bytes: &[u8]) -> Result<RestoreReceipt, String> {
             RestoreReceipt {
                 is_v3: false,
                 backup_manifest_sha256: v2.backup_manifest_sha256,
+                replayed_revoke_events: v2.replayed_revoke_events,
                 isolated: v2.isolated,
                 trusted_anchor: v2.trusted_anchor,
                 receipt_scope: v2.receipt_scope,
                 new_namespaces: Vec::new(),
+                upgraded_from: None,
             }
         }
         Some(RESTORE_RECEIPT_SCHEMA) => {
@@ -517,6 +726,13 @@ fn parse_receipt(bytes: &[u8]) -> Result<RestoreReceipt, String> {
             })?;
             if v3.schema_version != RESTORE_RECEIPT_SCHEMA {
                 return Err("restore receipt schema_version changed during parsing".into());
+            }
+            if let Some(ref upgraded_from) = v3.upgraded_from
+                && upgraded_from != BACKUP_SCHEMA_V2
+            {
+                return Err(format!(
+                    "restore receipt upgraded_from {upgraded_from:?} is unsupported"
+                ));
             }
             if v3.new_namespaces.iter().any(String::is_empty) {
                 return Err("restore receipt new_namespaces contains an empty namespace".into());
@@ -540,10 +756,12 @@ fn parse_receipt(bytes: &[u8]) -> Result<RestoreReceipt, String> {
             RestoreReceipt {
                 is_v3: true,
                 backup_manifest_sha256: v3.backup_manifest_sha256,
+                replayed_revoke_events: v3.replayed_revoke_events,
                 isolated: v3.isolated,
                 trusted_anchor: v3.trusted_anchor,
                 receipt_scope: v3.receipt_scope,
                 new_namespaces: v3.new_namespaces,
+                upgraded_from: v3.upgraded_from,
             }
         }
         Some(other) => {
@@ -830,10 +1048,198 @@ fn is_level_zero(mark: &WatermarkFact) -> bool {
     mark.seq == 0 && mark.digest == ZERO_WATERMARK_DIGEST
 }
 
+fn non_empty_str<'a>(object: &'a serde_json::Map<String, Value>, key: &str) -> Option<&'a str> {
+    object
+        .get(key)
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+}
+
+/// Whether an anchor-only `rsia.management_job.v2` object is a monotonic
+/// `source.revoke` job bound 1-to-1 to a tombstone replayed in this restore
+/// (`plan2:AM-47`, `plan2:A1-03`). Returns the bound tombstone key `(ns, source_id)`.
+fn exempt_source_revoke_job(
+    namespace: &str,
+    id: &str,
+    body: &Value,
+    tombstones: &BTreeMap<(String, String), Value>,
+    newly_replayed: &BTreeSet<(String, String)>,
+) -> Option<(String, String)> {
+    let job = body.as_object()?;
+    if job.get("id").and_then(Value::as_str) != Some(id)
+        || job.get("schema_version").and_then(Value::as_str) != Some("rsia.management_job.v2")
+        || job.get("operation").and_then(Value::as_str) != Some("source.revoke")
+        || job.get("state").and_then(Value::as_str) != Some("succeeded")
+        || job.get("step").and_then(Value::as_str) != Some("source_revoked")
+        || !job.get("error_code").is_some_and(Value::is_null)
+        || job.get("owner_role").and_then(Value::as_str) != Some("admin")
+    {
+        return None;
+    }
+    non_empty_str(job, "request_key")?;
+    if !non_empty_str(job, "payload_digest").is_some_and(is_lower_hex64) {
+        return None;
+    }
+    non_empty_str(job, "owner_actor")?;
+    non_empty_str(job, "private_input_ref")?;
+    if job
+        .get("created_at")
+        .and_then(Value::as_i64)
+        .is_none_or(|t| t < 0)
+    {
+        return None;
+    }
+    let result = job.get("result").and_then(Value::as_object)?;
+    if result.len() != 6 || result.get("result").and_then(Value::as_str) != Some("source_revoked") {
+        return None;
+    }
+    let source_kind = result.get("source_kind").and_then(Value::as_str)?;
+    if !matches!(source_kind, "run" | "artifact" | "memory_record") {
+        return None;
+    }
+    let source_id = non_empty_str(result, "source_id")?;
+    let cleanup_job_id = non_empty_str(result, "cleanup_job_id")?;
+    let watermark_seq = result.get("watermark_seq").and_then(Value::as_i64)?;
+    if watermark_seq < 1 {
+        return None;
+    }
+    let cleanup_state = result.get("cleanup_state").and_then(Value::as_str)?;
+    if !matches!(cleanup_state, "pending" | "running" | "complete" | "failed") {
+        return None;
+    }
+    let key = (namespace.to_owned(), source_id.to_owned());
+    if !newly_replayed.contains(&key) {
+        return None;
+    }
+    let tombstone = tombstones.get(&key)?.as_object()?;
+    if tombstone.get("source_kind").and_then(Value::as_str) != Some(source_kind)
+        || tombstone.get("watermark_seq").and_then(Value::as_i64) != Some(watermark_seq)
+    {
+        return None;
+    }
+    let watermark_digest = tombstone.get("watermark_digest").and_then(Value::as_str)?;
+    let expected_job_id = revoke_cleanup_job_id(
+        namespace,
+        source_kind,
+        source_id,
+        u64::try_from(watermark_seq).ok()?,
+        watermark_digest,
+    )
+    .ok()?;
+    if cleanup_job_id != expected_job_id {
+        return None;
+    }
+    Some(key)
+}
+
+/// Whether a differing `rsia.management_job.v2` object present on both sides is
+/// the single `backup.create` job that produced this backup (`plan2:D-119`).
+fn is_exempt_backup_create_job(
+    id: &str,
+    data_body: &Value,
+    anchor_body: &Value,
+    manifest_sha256: &str,
+) -> bool {
+    let (Some(data_job), Some(anchor_job)) = (data_body.as_object(), anchor_body.as_object())
+    else {
+        return false;
+    };
+    if data_job.get("schema_version").and_then(Value::as_str) != Some("rsia.management_job.v2")
+        || anchor_job.get("schema_version").and_then(Value::as_str)
+            != Some("rsia.management_job.v2")
+        || data_job.get("operation").and_then(Value::as_str) != Some("backup.create")
+        || anchor_job.get("operation").and_then(Value::as_str) != Some("backup.create")
+        || data_job.get("id").and_then(Value::as_str) != Some(id)
+        || anchor_job.get("id").and_then(Value::as_str) != Some(id)
+    {
+        return false;
+    }
+    for field in [
+        "request_key",
+        "owner_actor",
+        "owner_role",
+        "private_input_ref",
+    ] {
+        let Some(left) = non_empty_str(data_job, field) else {
+            return false;
+        };
+        if non_empty_str(anchor_job, field) != Some(left) {
+            return false;
+        }
+    }
+    let Some(payload_digest) = non_empty_str(data_job, "payload_digest") else {
+        return false;
+    };
+    if !is_lower_hex64(payload_digest)
+        || non_empty_str(anchor_job, "payload_digest") != Some(payload_digest)
+    {
+        return false;
+    }
+    let Some(created_at) = data_job.get("created_at").and_then(Value::as_i64) else {
+        return false;
+    };
+    if created_at < 0 || anchor_job.get("created_at").and_then(Value::as_i64) != Some(created_at) {
+        return false;
+    }
+    // Condition (3): backup/data side is Running with backup.phase = Preparing.
+    if data_job.get("state").and_then(Value::as_str) != Some("running")
+        || !data_job.get("result").is_some_and(Value::is_null)
+        || !data_job.get("error_code").is_some_and(Value::is_null)
+    {
+        return false;
+    }
+    if data_job
+        .get("backup")
+        .and_then(Value::as_object)
+        .and_then(|backup| backup.get("phase"))
+        .and_then(Value::as_str)
+        != Some("preparing")
+    {
+        return false;
+    }
+    // Condition (4) & (5): trusted/anchor side is Succeeded with durability = Verified
+    // and result.manifest_sha256 equal to the backup manifest SHA-256.
+    if anchor_job.get("state").and_then(Value::as_str) != Some("succeeded")
+        || !anchor_job.get("error_code").is_some_and(Value::is_null)
+    {
+        return false;
+    }
+    let Some(result) = anchor_job.get("result").and_then(Value::as_object) else {
+        return false;
+    };
+    if result.len() != 4
+        || result.get("result").and_then(Value::as_str) != Some("backup_created")
+        || non_empty_str(result, "relative_name").is_none()
+        || result.get("durability").and_then(Value::as_str) != Some("verified")
+        || result.get("manifest_sha256").and_then(Value::as_str) != Some(manifest_sha256)
+    {
+        return false;
+    }
+    if let Some(backup) = anchor_job.get("backup")
+        && !backup.is_null()
+    {
+        let Some(backup) = backup.as_object() else {
+            return false;
+        };
+        if backup.get("durability").and_then(Value::as_str) != Some("verified") {
+            return false;
+        }
+        if let Some(digest) = backup.get("manifest_sha256")
+            && !digest.is_null()
+            && digest.as_str() != Some(manifest_sha256)
+        {
+            return false;
+        }
+    }
+    true
+}
+
 fn compare_facts(
     data: &ControlPlaneFacts,
     anchor: &ControlPlaneFacts,
     receipt: &RestoreReceipt,
+    newly_replayed: &BTreeSet<(String, String)>,
+    allow_pending_scrub: bool,
 ) -> Result<(), String> {
     const RERUN: &str = "re-run restore_backup.py from a fresh backup";
 
@@ -990,14 +1396,57 @@ fn compare_facts(
         ));
     }
 
-    let objects = |facts: &ControlPlaneFacts| -> BTreeMap<String, Value> {
-        facts
-            .protected_objects
-            .iter()
-            .map(|((namespace, kind, id), body)| (format!("{namespace}/{kind}/{id}"), body.clone()))
-            .collect()
-    };
-    if let Some(difference) = describe_diff(&objects(data), &objects(anchor)) {
+    let mut data_objects = BTreeMap::new();
+    let mut anchor_objects = BTreeMap::new();
+    let mut all_keys: BTreeSet<&(String, String, String)> = BTreeSet::new();
+    all_keys.extend(data.protected_objects.keys());
+    all_keys.extend(anchor.protected_objects.keys());
+    let mut exempted_backup_jobs: usize = 0;
+    let mut exempted_revoke_tombstones: BTreeSet<(String, String)> = BTreeSet::new();
+    for key in all_keys {
+        let (namespace, kind, id) = key;
+        let label = format!("{namespace}/{kind}/{id}");
+        match (
+            data.protected_objects.get(key),
+            anchor.protected_objects.get(key),
+        ) {
+            (Some(left), Some(right)) if left == right => {}
+            (Some(left), Some(right)) => {
+                if kind == "job"
+                    && exempted_backup_jobs == 0
+                    && is_exempt_backup_create_job(id, left, right, &receipt.backup_manifest_sha256)
+                {
+                    exempted_backup_jobs += 1;
+                } else {
+                    data_objects.insert(label.clone(), left.clone());
+                    anchor_objects.insert(label, right.clone());
+                }
+            }
+            (None, Some(right)) => {
+                if kind == "job"
+                    && u64::try_from(exempted_revoke_tombstones.len())
+                        .is_ok_and(|count| count < receipt.replayed_revoke_events)
+                    && let Some(tomb_key) = exempt_source_revoke_job(
+                        namespace,
+                        id,
+                        right,
+                        &data.tombstones,
+                        newly_replayed,
+                    )
+                    && exempted_revoke_tombstones.insert(tomb_key)
+                {
+                    // Exempted 1-to-1 with a replayed delta tombstone.
+                } else {
+                    anchor_objects.insert(label, right.clone());
+                }
+            }
+            (Some(left), None) => {
+                data_objects.insert(label, left.clone());
+            }
+            (None, None) => {}
+        }
+    }
+    if let Some(difference) = describe_diff(&data_objects, &anchor_objects) {
         return Err(format!(
             "consumed accounting facts differ between the data directory and the trusted anchor ({difference}); {RERUN}"
         ));
@@ -1006,6 +1455,28 @@ fn compare_facts(
     if let Some(difference) = describe_diff(&data.root_budget_tables, &anchor.root_budget_tables) {
         return Err(format!(
             "root budget tables differ between the data directory and the trusted anchor ({difference}); {RERUN}"
+        ));
+    }
+
+    // For an upgraded v2 backup before offline `restore-scrub` runs Rust
+    // `backfill_projections`, the newly created 0009 projection tables are still
+    // empty while the live anchor may already be backfilled; skip the
+    // pre-backfill projection diff only during pending-scrub evaluation, then
+    // enforce strict equality post-scrub and on every normal startup gate.
+    let defer_v2_projection_check = allow_pending_scrub
+        && receipt.is_v3
+        && receipt.upgraded_from.as_deref() == Some(BACKUP_SCHEMA_V2);
+    if !defer_v2_projection_check
+        && let Some(difference) = describe_diff(&data.projection_tables, &anchor.projection_tables)
+    {
+        return Err(format!(
+            "projection index tables differ between the data directory and the trusted anchor ({difference}); {RERUN}"
+        ));
+    }
+
+    if let Some(difference) = describe_diff(&data.routing_tables, &anchor.routing_tables) {
+        return Err(format!(
+            "model routing tables differ between the data directory and the trusted anchor ({difference}); {RERUN}"
         ));
     }
     Ok(())
@@ -1054,12 +1525,24 @@ pub fn facts_digest(facts: &ControlPlaneFacts) -> String {
         .iter()
         .map(|(table, rows)| (table.clone(), serde_json::json!(rows)))
         .collect();
+    let projections: serde_json::Map<String, Value> = facts
+        .projection_tables
+        .iter()
+        .map(|(table, rows)| (table.clone(), serde_json::json!(rows)))
+        .collect();
+    let routing: serde_json::Map<String, Value> = facts
+        .routing_tables
+        .iter()
+        .map(|(table, rows)| (table.clone(), serde_json::json!(rows)))
+        .collect();
     let document = serde_json::json!({
         "schema": "rsia.restore_admission.verified_facts.v1",
         "watermarks": watermarks,
         "tombstones": tombstones,
         "protected_objects": protected,
         "root_budget_tables": tables,
+        "projection_tables": projections,
+        "routing_tables": routing,
     });
     let mut canonical = String::new();
     canonical_json(&document, &mut canonical);
@@ -1149,6 +1632,9 @@ mod tests {
             tombstones: BTreeMap::new(),
             protected_objects: BTreeMap::new(),
             root_budget_tables: BTreeMap::new(),
+            projection_tables: BTreeMap::new(),
+            routing_tables: BTreeMap::new(),
+            restore_owned_tombstones: BTreeSet::new(),
         };
         let digest = facts_digest(&base);
         assert_eq!(digest.len(), 64);
@@ -1168,11 +1654,27 @@ mod tests {
         budgeted
             .root_budget_tables
             .insert("root_budgets".into(), vec!["1,'a'".into()]);
-        let digests: BTreeSet<String> = [&base, &moved, &tombstoned, &accounted, &budgeted]
-            .into_iter()
-            .map(facts_digest)
-            .collect();
-        assert_eq!(digests.len(), 5);
+        let mut projected = base.clone();
+        projected
+            .projection_tables
+            .insert("view_candidate_index".into(), vec!["'n',1,'c1'".into()]);
+        let mut routed = base.clone();
+        routed
+            .routing_tables
+            .insert("model_routing_policies".into(), vec!["'n','p1'".into()]);
+        let digests: BTreeSet<String> = [
+            &base,
+            &moved,
+            &tombstoned,
+            &accounted,
+            &budgeted,
+            &projected,
+            &routed,
+        ]
+        .into_iter()
+        .map(facts_digest)
+        .collect();
+        assert_eq!(digests.len(), 7);
     }
 
     #[test]

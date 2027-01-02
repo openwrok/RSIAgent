@@ -856,6 +856,7 @@ async fn real_phase1_service_release_and_revocation_flow_scans_with_zero_hard_bl
         expected_parent_release_id: None,
         expected_pointer_epoch: 0,
         state: PersistentReleaseState::Active,
+        delivery_environment_digest: None,
     };
     let pointer = PersistentProfilePointer {
         id: pointer_id.clone(),

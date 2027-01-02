@@ -1,6 +1,9 @@
 //! Software fixtures for the GA-18 candidate/source and actual stored fact pins.
 //! These local receipts are ProgramFixture, never production or provider proof.
 use evo_core::Strategy;
+#[allow(dead_code)]
+#[path = "support/memory_record.rs"]
+mod memory_record;
 #[path = "support/trusted_compiler_inputs.rs"]
 mod trusted_compiler_inputs;
 
@@ -3085,5 +3088,81 @@ async fn a_shared_compiled_bundle_survives_until_its_last_candidate_is_cleaned()
 
         revoke_and_clean(&fx, if first == "S3" { "S2" } else { "S3" }).await;
         assert_skill_cleared(&fx).await;
+    }
+}
+
+/// plan2:A1-19: the record leads to the service run it was extracted from, which
+/// no formal dependency can pin, so the ticket is refused and nothing is written.
+#[tokio::test]
+async fn issue_refuses_a_candidate_that_depends_on_an_extracted_record() {
+    let fx = prepared(2, true).await;
+    let record = memory_record::memory_record(&fx.store, "n").await;
+    add_edge(
+        &fx,
+        "artifact",
+        &fx.holdout.pair.candidate_digest,
+        "memory_record",
+        &record,
+    )
+    .await;
+    let mut session = fx.store.session().await.unwrap();
+    assert_eq!(
+        session
+            .dependency_edges(&fx.evaluator, "memory_record", &record)
+            .await
+            .unwrap(),
+        vec![("artifact".to_string(), "memory-run".to_string())]
+    );
+    session.commit().await.unwrap();
+    let before = catalog(&fx).await;
+    let refused = issue(&fx).await;
+    assert!(
+        matches!(&refused, Err(Error::Invalid(reason)) if reason == "formal dependency has no schema"),
+        "{refused:?}"
+    );
+    assert_eq!(catalog(&fx).await, before);
+    assert!(matches!(
+        IndependentEvaluationControl::status(&fx.evaluator, &fx.store, fx.ticket_id()).await,
+        Err(Error::NotFound)
+    ));
+}
+
+/// plan2:AM-50: archiving the run changes nothing for a candidate that leads to
+/// it. The run is still no formal dependency, so the ticket is refused and
+/// nothing is written; the reason names the form that was found.
+#[tokio::test]
+async fn issue_refuses_a_candidate_that_leads_to_an_archived_service_run() {
+    let fx = prepared(2, true).await;
+    let admin = Context::new("n", "admin", Role::Admin).unwrap();
+    let record = memory_record::memory_record(&fx.store, "n").await;
+    add_edge(&fx, "artifact", "memory-run", "artifact", "snapshot").await;
+    add_edge(
+        &fx,
+        "artifact",
+        &fx.holdout.pair.candidate_digest,
+        "memory_record",
+        &record,
+    )
+    .await;
+    for (archive, reason) in [
+        (false, "formal dependency has no schema"),
+        (true, "unsupported formal dependency schema"),
+    ] {
+        if archive {
+            let mut session = fx.store.session().await.unwrap();
+            let page = session
+                .archive_service_runs(&admin, 31 * 86_400_000, 30, 10)
+                .await
+                .unwrap();
+            assert_eq!(page.archived, 1);
+            session.commit().await.unwrap();
+        }
+        let before = catalog(&fx).await;
+        let refused = issue(&fx).await;
+        assert!(
+            matches!(&refused, Err(Error::Invalid(found)) if found == reason),
+            "{refused:?}"
+        );
+        assert_eq!(catalog(&fx).await, before);
     }
 }
