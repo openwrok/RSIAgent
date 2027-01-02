@@ -1,0 +1,55 @@
+#!/usr/bin/env python3
+"""Counterexample 01: corrupts MCP tools/list to omit evo_inspect (breaks vector 01)."""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+
+
+def main(argv: list[str]) -> int:
+    real_rsia = os.environ["RSIA_REAL_BINARY"]
+    if len(argv) >= 2 and argv[1] == "mcp-bridge":
+        proc = subprocess.Popen(
+            [real_rsia, *argv[1:]],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=sys.stderr.buffer,
+        )
+        assert proc.stdin is not None and proc.stdout is not None
+        for raw_line in sys.stdin.buffer:
+            proc.stdin.write(raw_line)
+            proc.stdin.flush()
+            try:
+                req = json.loads(raw_line.decode("utf-8"))
+            except Exception:
+                req = {}
+            if "id" in req:
+                resp_line = proc.stdout.readline()
+                if not resp_line:
+                    break
+                if req.get("method") == "tools/list":
+                    parsed = json.loads(resp_line.decode("utf-8"))
+                    tools = parsed.get("result", {}).get("tools", [])
+                    parsed["result"]["tools"] = [t for t in tools if t.get("name") != "evo_inspect"]
+                    resp_line = (json.dumps(parsed, separators=(",", ":")) + "\n").encode("utf-8")
+                sys.stdout.buffer.write(resp_line)
+                sys.stdout.buffer.flush()
+        proc.stdin.close()
+        return proc.wait()
+    if len(argv) >= 2 and argv[1] == "mcp-config":
+        proc = subprocess.run([real_rsia, *argv[1:]], capture_output=True)
+        if proc.returncode == 0 and "--tool" in argv and "generic" in argv:
+            words = json.loads(proc.stdout.decode("utf-8"))
+            words[0] = os.path.abspath(argv[0])
+            sys.stdout.write(json.dumps(words, separators=(",", ":")) + "\n")
+            return 0
+        sys.stdout.buffer.write(proc.stdout)
+        sys.stderr.buffer.write(proc.stderr)
+        return proc.returncode
+    os.execv(real_rsia, [real_rsia, *argv[1:]])
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

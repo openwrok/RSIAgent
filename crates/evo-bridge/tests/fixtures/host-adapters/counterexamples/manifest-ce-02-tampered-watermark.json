@@ -1,0 +1,13 @@
+{
+  "schema": "rsia.host_adapter_manifest.v1",
+  "adapter_name": "ce-02-tampered-watermark",
+  "recall_command": [
+    "ce-02-tampered-watermark",
+    "recall"
+  ],
+  "capture_command": [
+    "ce-02-tampered-watermark",
+    "capture"
+  ],
+  "mcp_client": true
+}

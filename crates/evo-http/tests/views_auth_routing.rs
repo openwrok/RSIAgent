@@ -893,3 +893,94 @@ async fn wired_views_enforce_request_bounds_cursor_and_identity_guards_over_http
     assert_eq!(data_version(&mut watcher).await, version, "zero writes");
     assert_eq!(persistent_snapshot(&db_path).await, before, "zero writes");
 }
+
+#[tokio::test]
+async fn mt04_control_review_rejects_identity_headers_and_body_identity_with_zero_writes() {
+    let (_dir, db_path, store, state) = build_fixture().await;
+    let mut watcher = watch(&db_path).await;
+    let app = router(state);
+
+    let before = persistent_snapshot(&db_path).await;
+    let version = data_version(&mut watcher).await;
+
+    // 1. Identity headers on POST /v1/manage/control.review -> 403 identity_headers_forbidden.
+    for header in ["x-role", "x-namespace", "x-actor", "X-Actor"] {
+        let (status, answer) = send_raw(
+            &app,
+            "POST",
+            "/v1/manage/control.review",
+            Some(ADMIN_TOKEN),
+            &[(header, "forged")],
+            r#"{"kind":"candidate","id":"missing-cand"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{header}: {answer}");
+        assert_eq!(
+            answer,
+            json!({"error": {"code": "identity_headers_forbidden"}})
+        );
+    }
+    assert_eq!(
+        persistent_snapshot(&db_path).await,
+        before,
+        "header rejections on control.review must make zero writes"
+    );
+
+    // 2. Body identity fields on POST /v1/manage/control.review -> 403 body_identity_forbidden
+    // (never 400 invalid_review_payload; plan2:MT-04).
+    for key in ["actor", "role", "namespace"] {
+        let payload = json!({
+            "kind": "candidate",
+            "id": "missing-cand",
+            key: "spoofed-identity"
+        })
+        .to_string();
+        let (status, answer) = send_raw(
+            &app,
+            "POST",
+            "/v1/manage/control.review",
+            Some(ADMIN_TOKEN),
+            &[],
+            payload,
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "MT-04 control.review body key {key} must return 403, got {status}: {answer}"
+        );
+        assert_eq!(
+            answer,
+            json!({"error": {"code": "body_identity_forbidden"}})
+        );
+    }
+
+    // 3. Unauthorized callers are refused before payload parsing (Agent/Host/Evaluator -> 404
+    // review_unavailable; Observer -> 403 forbidden on all non-view routes).
+    for (token, expected_status, expected_code) in [
+        (AGENT_TOKEN, StatusCode::NOT_FOUND, "review_unavailable"),
+        (HOST_TOKEN, StatusCode::NOT_FOUND, "review_unavailable"),
+        (EVALUATOR_TOKEN, StatusCode::NOT_FOUND, "review_unavailable"),
+        (OBSERVER_A_TOKEN, StatusCode::FORBIDDEN, "forbidden"),
+    ] {
+        let (status, answer) = send_raw(
+            &app,
+            "POST",
+            "/v1/manage/control.review",
+            Some(token),
+            &[],
+            r#"{"actor":"spoofed"}"#,
+        )
+        .await;
+        assert_eq!(status, expected_status, "{answer}");
+        assert_eq!(answer, json!({"error": {"code": expected_code}}));
+    }
+
+    assert_eq!(data_version(&mut watcher).await, version, "zero writes");
+    assert_eq!(
+        persistent_snapshot(&db_path).await,
+        before,
+        "body identity rejections on control.review must make zero writes"
+    );
+    store.close().await;
+}

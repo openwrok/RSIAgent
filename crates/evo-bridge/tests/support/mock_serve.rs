@@ -969,14 +969,18 @@ async fn prepare(State(state): State<MockAppState>, headers: HeaderMap, body: By
         host_model: None,
         eval_arm_sha256: None,
     };
+    let mut limitations = vec![
+        "model_transport_disabled".into(),
+        "no_active_release_zero_skill_baseline".into(),
+        "tool_only_cannot_claim_attached_or_used".into(),
+    ];
+    if caller.host_class.is_some() {
+        limitations.push("uncertified_host".into());
+    }
     let prepared = Prepared {
         run: run.clone(),
         skills: Vec::new(),
-        limitations: vec![
-            "model_transport_disabled".into(),
-            "no_active_release_zero_skill_baseline".into(),
-            "tool_only_cannot_claim_attached_or_used".into(),
-        ],
+        limitations,
     };
     let run_val = serde_json::to_value(&run).unwrap();
     store.runs.insert(run_id, (caller.actor, run_val));

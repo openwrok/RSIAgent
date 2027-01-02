@@ -1,13 +1,13 @@
 //! Credentials and grader material in ingested text (plan2:AM-11, plan2:D-64).
 //! The rules are data in `governance/memory-tripwire.toml`. Nothing here keeps or
 //! prints the text a rule matched.
-use evo_core::{Error, Result};
+use crate::{Error, Result};
 use regex_automata::{meta, util::syntax};
 use std::collections::BTreeSet;
 use std::ops::Range;
 use std::sync::OnceLock;
 
-const RULES: &str = include_str!("../../../../governance/memory-tripwire.toml");
+const RULES: &str = include_str!("../../../governance/memory-tripwire.toml");
 /// Replacing can put new text next to a key name. A text still matching after
 /// this many passes is replaced whole.
 const PASSES: usize = 4;
@@ -63,14 +63,13 @@ struct Draft<'a> {
 }
 
 /// The `key = value` lines of one table, each with its line number.
-pub(super) type Table<'a> = Vec<(usize, &'a str, &'a str)>;
+#[doc(hidden)]
+pub type Table<'a> = Vec<(usize, &'a str, &'a str)>;
 
 /// Read tables that all open with `header`; comments and blank lines are the
 /// only other lines. The error is the number of the refused line.
-pub(super) fn read_tables<'a>(
-    text: &'a str,
-    header: &str,
-) -> std::result::Result<Vec<Table<'a>>, usize> {
+#[doc(hidden)]
+pub fn read_tables<'a>(text: &'a str, header: &str) -> std::result::Result<Vec<Table<'a>>, usize> {
     let mut tables: Vec<Table<'a>> = Vec::new();
     for (number, line) in text.lines().enumerate() {
         let (number, line) = (number + 1, line.trim());
@@ -89,7 +88,8 @@ pub(super) fn read_tables<'a>(
 }
 
 /// A single-quoted string, taken as it stands.
-pub(super) fn quoted(value: &str) -> Option<&str> {
+#[doc(hidden)]
+pub fn quoted(value: &str) -> Option<&str> {
     value
         .strip_prefix('\'')
         .and_then(|v| v.strip_suffix('\''))
@@ -97,7 +97,8 @@ pub(super) fn quoted(value: &str) -> Option<&str> {
 }
 
 /// The regex setup of every rule file: ASCII semantics over bytes.
-pub(super) fn regex_builder() -> meta::Builder {
+#[doc(hidden)]
+pub fn regex_builder() -> meta::Builder {
     let mut builder = meta::Regex::builder();
     builder
         .syntax(syntax::Config::new().unicode(false).utf8(false))
@@ -204,7 +205,8 @@ fn entropy(value: &[u8]) -> f64 {
 /// rules (plan2:AM-11, plan2:D-64). Rejects template/placeholder syntax, short
 /// pure-digit values (<= 8 digits), and values made solely of plain-case
 /// alphabetical words.
-pub(super) fn value_passes_strength_gate(raw: &str) -> bool {
+#[doc(hidden)]
+pub fn value_passes_strength_gate(raw: &str) -> bool {
     let v = raw.trim();
     if v.is_empty() {
         return false;
@@ -221,7 +223,8 @@ pub(super) fn value_passes_strength_gate(raw: &str) -> bool {
     true
 }
 
-pub(super) fn is_placeholder_value(v: &str) -> bool {
+#[doc(hidden)]
+pub fn is_placeholder_value(v: &str) -> bool {
     if v.starts_with('$')
         || v.contains("${")
         || v.contains("$(")
@@ -296,7 +299,8 @@ fn has_printf_placeholder(v: &str) -> bool {
 /// Whether `v` is made solely of plain-case alphabetical words (all lower, all
 /// upper, Title Case, or clean camelCase/PascalCase) separated by benign word
 /// delimiters, with no digits and no secret-like random symbols.
-pub(super) fn is_plain_alpha_words(v: &str) -> bool {
+#[doc(hidden)]
+pub fn is_plain_alpha_words(v: &str) -> bool {
     let v = v.trim();
     if v.is_empty() {
         return false;
@@ -382,7 +386,8 @@ fn is_plain_case_word(word: &str) -> bool {
         .all(|p| p.len() < 4 || !is_unpronounceable_alpha(p))
 }
 
-pub(super) fn is_unpronounceable_alpha(word: &str) -> bool {
+#[doc(hidden)]
+pub fn is_unpronounceable_alpha(word: &str) -> bool {
     let mut vowels = 0usize;
     let mut total = 0usize;
     let mut max_consonants = 0usize;
@@ -536,4 +541,11 @@ pub fn redact(kept: &str, raw: &[Hit], removed: &[Range<usize>]) -> Result<Strin
         Some(hit) => format!("[REDACTED:{}]", hit.rule_id),
         None => text,
     })
+}
+
+/// Detects standalone tripwire hits in `text` and redacts them using the
+/// compiled-in ruleset, equivalent to `redact(text, &detect(text)?, &[])`.
+pub fn redact_text(text: &str) -> Result<String> {
+    let raw = detect(text)?;
+    redact(text, &raw, &[])
 }
