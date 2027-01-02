@@ -34,7 +34,7 @@ use serde::{
 use serde_json::{Map, Number, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
-const CONTROL_KIND: &str = "registered_evaluation_control_v41";
+pub(crate) const CONTROL_KIND: &str = "registered_evaluation_control_v41";
 const HOLDOUT_KIND: &str = "protected_holdout_v41";
 const LEDGER_KIND: &str = "exposure_ledger_v1";
 const ALPHA_USE_KIND: &str = "alpha_claim_reservation_v1";
@@ -2463,165 +2463,6 @@ pub(crate) async fn live_task_candidate_in_session(
     Ok((candidate, control.billing_scope.clone()))
 }
 
-async fn collect_compiler_binding_run_sources_in_session(
-    session: &mut Session,
-    ctx: &Context,
-    candidate_id: &str,
-    bundle_digest: &str,
-    sources: &mut BTreeSet<String>,
-) -> Result<()> {
-    let binding_id = format!(
-        "compiler-binding-{}",
-        fingerprint(&(candidate_id, bundle_digest))?
-    );
-    let Some(raw) = session
-        .get::<evo_core::contract::StrictJsonValue>(ctx, "artifact", &binding_id)
-        .await?
-    else {
-        return Ok(());
-    };
-    let schema = raw
-        .0
-        .get("schema_version")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    if schema != crate::release_store::STORED_BINDING_SCHEMA_V2
-        && schema != "rsia.persisted_compiler_binding.v1"
-    {
-        return Ok(());
-    }
-    if let Some(nodes) = raw
-        .0
-        .get("binding")
-        .and_then(|b| b.get("closure"))
-        .and_then(|c| c.get("nodes"))
-        .and_then(Value::as_array)
-    {
-        for node in nodes {
-            if node.get("kind").and_then(Value::as_str) == Some("run")
-                && let Some(id) = node.get("id").and_then(Value::as_str)
-            {
-                identifier(id)?;
-                sources.insert(id.to_owned());
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Computes the complete sorted, deduplicated run-source closure for a formal
-/// execution ticket and its live candidate (`plan2:D-124`). Unions direct
-/// candidate sources, ticket dependency bindings, persisted compiler bindings,
-/// and bounded outgoing dependency edges across ancestor releases and runs
-/// without truncating at `release` or `run`.
-pub(crate) async fn collect_formal_ticket_source_ids_in_session(
-    session: &mut Session,
-    ctx: &Context,
-    ticket: &ReadEvaluationTicket,
-    candidate: &ReadCandidate,
-) -> Result<Vec<String>> {
-    let mut sources = BTreeSet::<String>::new();
-    for src in &candidate.sources {
-        if src.kind == "run" {
-            identifier(&src.id)?;
-            sources.insert(src.id.clone());
-        }
-    }
-    if let Some(binding) = &ticket.candidate_dependency_binding {
-        for src in &binding.sources {
-            if src.kind == "run" {
-                identifier(&src.id)?;
-                sources.insert(src.id.clone());
-            }
-        }
-        for node in &binding.nodes {
-            if node.kind == "run" {
-                identifier(&node.id)?;
-                sources.insert(node.id.clone());
-            }
-        }
-    }
-    collect_compiler_binding_run_sources_in_session(
-        session,
-        ctx,
-        &candidate.id,
-        &candidate.bundle_digest,
-        &mut sources,
-    )
-    .await?;
-
-    let mut visited = BTreeSet::<(String, String)>::new();
-    let mut queue = Vec::<(String, String)>::new();
-    queue.push(("artifact".into(), candidate.id.clone()));
-    if !candidate.parent_digest.is_empty() && identifier(&candidate.parent_digest).is_ok() {
-        queue.push(("formal_parent".into(), candidate.parent_digest.clone()));
-    }
-    for run_id in sources.iter().cloned() {
-        queue.push(("run".into(), run_id));
-    }
-    while let Some((node_kind, node_id)) = queue.pop() {
-        if !visited.insert((node_kind.clone(), node_id.clone())) {
-            continue;
-        }
-        if visited.len() > MAX_UPSTREAM_CLOSURE_NODES {
-            return Err(Error::Conflict(format!(
-                "formal source closure exceeds {MAX_UPSTREAM_CLOSURE_NODES} nodes"
-            )));
-        }
-        if node_kind == "release"
-            && let Some(release) = session
-                .get::<crate::release_store::PersistentRelease>(ctx, "release", &node_id)
-                .await?
-        {
-            if let Some(ancestor) = crate::release_store::get_unredacted_read_candidate(
-                session,
-                ctx,
-                &release.candidate_id,
-            )
-            .await?
-            {
-                for src in &ancestor.sources {
-                    if src.kind == "run" {
-                        identifier(&src.id)?;
-                        sources.insert(src.id.clone());
-                        queue.push(("run".into(), src.id.clone()));
-                    }
-                }
-                collect_compiler_binding_run_sources_in_session(
-                    session,
-                    ctx,
-                    &ancestor.id,
-                    &ancestor.bundle_digest,
-                    &mut sources,
-                )
-                .await?;
-            }
-            if !visited.contains(&("artifact".into(), release.candidate_id.clone())) {
-                queue.push(("artifact".into(), release.candidate_id));
-            }
-            if !release.parent_digest.is_empty()
-                && identifier(&release.parent_digest).is_ok()
-                && !visited.contains(&("formal_parent".into(), release.parent_digest.clone()))
-            {
-                queue.push(("formal_parent".into(), release.parent_digest));
-            }
-        }
-        let edges = session
-            .outgoing_edges_bounded(ctx, &node_kind, &node_id, MAX_UPSTREAM_CLOSURE_NODES)
-            .await?;
-        for (dst_kind, dst_id) in edges {
-            if dst_kind == "run" {
-                identifier(&dst_id)?;
-                sources.insert(dst_id.clone());
-            }
-            if !visited.contains(&(dst_kind.clone(), dst_id.clone())) {
-                queue.push((dst_kind, dst_id));
-            }
-        }
-    }
-    Ok(sources.into_iter().collect())
-}
-
 /// Checks inside the active `Session` whether any source in this ticket's or
 /// budget call's dependency closure has been revoked (`plan2:D-124`). Never
 /// uses namespace watermark movement alone, so revoking an unrelated source
@@ -3472,17 +3313,8 @@ impl IndependentEvaluationControl {
         if ticket.executor_actor != ctx.actor() || is_stopping(ticket.lifecycle) {
             return Err(Error::Forbidden);
         }
-        validate_status_closure(session, ctx, &ticket, None).await?;
         ticket.require_current_new_use()?;
-        // Dispatch spends holdout exposure, as ticket issue does.
-        if let Some(binding) = &ticket.candidate_dependency_binding {
-            crate::formal_authority::require_current_provider_sources(session, ctx, &binding.nodes)
-                .await?;
-        }
         let view = broker_view(&ticket, &request.target_id, request.side)?;
-        let (candidate, _) = live_task_candidate_in_session(ctx, session, &view).await?;
-        let formal_sources =
-            collect_formal_ticket_source_ids_in_session(session, ctx, &ticket, &candidate).await?;
         if request.fence.billing_scope != control.billing_scope
             || request.fence.actual_input_digest != view.request_digest
         {
@@ -3503,6 +3335,27 @@ impl IndependentEvaluationControl {
                 "budget call is not a reserved member of this ticket".into(),
             ));
         }
+        // Compute iterative source set L before closure/candidate validation so
+        // corrupt or unreadable lineage surfaces `source_lineage_unreadable`
+        // consistently with PrepareExecution (plan2:D-113, plan2:D-124).
+        let formal_sources = crate::boxed(|| {
+            crate::formal_authority::compute_candidate_source_set_l(
+                session,
+                ctx,
+                &ticket.candidate_digest,
+                Some(&ticket.candidate_bundle_digest),
+                Some(&ticket.baseline_digest),
+            )
+        })
+        .await
+        .map_err(crate::formal_authority::map_source_lineage_error_to_engine_error)?;
+        validate_status_closure(session, ctx, &ticket, None).await?;
+        // Dispatch spends holdout exposure, as ticket issue does.
+        if let Some(binding) = &ticket.candidate_dependency_binding {
+            crate::formal_authority::require_current_provider_sources(session, ctx, &binding.nodes)
+                .await?;
+        }
+        let (_candidate, _) = live_task_candidate_in_session(ctx, session, &view).await?;
         session
             .ensure_budget_call_sources_before_dispatch(
                 ctx,
@@ -8632,7 +8485,7 @@ fn validate_execution_pair(
     Ok(())
 }
 
-fn is_stopping(state: TicketLifecycle) -> bool {
+pub(crate) fn is_stopping(state: TicketLifecycle) -> bool {
     matches!(
         state,
         TicketLifecycle::StopRequested

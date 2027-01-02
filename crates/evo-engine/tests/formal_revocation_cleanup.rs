@@ -21,6 +21,7 @@
 #[path = "support/trusted_compiler_inputs.rs"]
 mod trusted_compiler_inputs;
 
+use evo_core::contract::{CompileParts, HostCapabilities, Profile, SkillSnapshot};
 use evo_core::evaluation::{
     ControlCondition, ExperimentPlan, FixedOptimizerArm, FixedOptimizerSpec,
     FixedRegressionThreshold, FormalExperimentPlanV41, FormalStatisticalUnit, Money,
@@ -35,7 +36,9 @@ use evo_core::optimization::{OptimizationTrace, TraceOutcome};
 use evo_core::sequential::{
     AlphaAllocation, EarlyStopPlan, FormalClaimKind, ResearchFamilyAlphaPlan,
 };
-use evo_core::{Context, Error, Role, canonical_fingerprint, fingerprint, hash, identifier};
+use evo_core::{
+    Context, Error, Role, Strategy, canonical_fingerprint, fingerprint, hash, identifier,
+};
 use evo_engine::compiler::verify_current_bundle_in_session;
 use evo_engine::evidence::{StoredRunRecord, StoredTraceAuthority, store_trace_authority};
 use evo_engine::lifecycle::LifecycleCoordinator;
@@ -198,6 +201,50 @@ async fn assert_zero_sentinels(path: &Path, needles: &[&str]) {
     }
 }
 
+async fn dump_all_tables(path: &Path) -> BTreeMap<String, Vec<Vec<String>>> {
+    let mut conn = open_ro(path).await;
+    let tables: Vec<String> = sqlx::query_scalar(
+        "SELECT name FROM sqlite_master
+         WHERE type='table' AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\'
+         ORDER BY name",
+    )
+    .fetch_all(&mut conn)
+    .await
+    .unwrap();
+    let mut dump = BTreeMap::new();
+    for table in tables {
+        let cols: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT name FROM pragma_table_info('{table}') ORDER BY cid"
+        )))
+        .fetch_all(&mut conn)
+        .await
+        .unwrap();
+        let expr = cols
+            .iter()
+            .map(|c| format!("quote(\"{c}\")"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!("SELECT {expr} FROM \"{table}\"");
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .fetch_all(&mut conn)
+            .await
+            .unwrap();
+        let mut table_rows = Vec::with_capacity(rows.len());
+        for row in rows {
+            let mut vals = Vec::with_capacity(cols.len());
+            for idx in 0..cols.len() {
+                let cell: String = row.try_get(idx).unwrap();
+                vals.push(cell);
+            }
+            table_rows.push(vals);
+        }
+        table_rows.sort();
+        dump.insert(table, table_rows);
+    }
+    conn.close().await.unwrap();
+    dump
+}
+
 async fn drive_cleanup(
     store: &Store,
     admin: &Context,
@@ -338,6 +385,76 @@ impl FormalHarness {
             &d("environment"),
             skill_text,
         );
+        trusted_compiler_inputs::install_bundle_current_sources(&self.store, &resolved)
+            .await
+            .unwrap();
+        let src = trace_authority(source_run_id, &format!("source body for {source_run_id}"));
+        store_trace_authority(&self.store, &self.host, &src)
+            .await
+            .unwrap();
+        ReleaseStore::stage_current_bundle(
+            &self.proposer,
+            &self.store,
+            CurrentStageBundleRequest {
+                candidate_id: candidate_id.into(),
+                bundle: resolved,
+                environment_digest: d("environment"),
+                proposer_actor: self.proposer.actor().into(),
+                sources: vec![TypedSourceRef {
+                    kind: "run".into(),
+                    id: src.record.id,
+                    content_digest: src.trace.source_digest,
+                }],
+                revoke_watermark: self.watermark,
+            },
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn stage_candidate_with_baseline_dep(
+        &self,
+        candidate_id: &str,
+        baseline_dep_run_id: &str,
+        source_run_id: &str,
+        skill_text: &str,
+    ) -> CurrentReleaseCandidateRecord {
+        let dep_src = trace_authority(
+            baseline_dep_run_id,
+            &format!("baseline dep source body for {baseline_dep_run_id}"),
+        );
+        store_trace_authority(&self.store, &self.host, &dep_src)
+            .await
+            .unwrap();
+        let mut baseline_skill = SkillSnapshot::empty();
+        baseline_skill.dependencies = vec![baseline_dep_run_id.into()];
+        let mut desired_skill = baseline_skill.clone();
+        desired_skill.content = skill_text.into();
+        let profile = Profile {
+            id: format!("profile-with-dep-{baseline_dep_run_id}"),
+            evolution_enabled: true,
+            parent_digest: d("unused-parent"),
+            baseline_digest: d("unused-baseline"),
+        };
+        let resolved = trusted_compiler_inputs::bundle_content_current(
+            CompileParts {
+                profile: &profile,
+                parent: &desired_skill,
+                baseline: &baseline_skill,
+                parent_strategy: &Strategy::default(),
+                baseline_strategy: &Strategy::default(),
+                skill_patch: &Default::default(),
+                improver_patch: &Default::default(),
+                caps: &HostCapabilities {
+                    available: Default::default(),
+                    granted: Default::default(),
+                },
+                revoked: &Default::default(),
+            },
+            "n",
+            &d("environment"),
+        )
+        .unwrap();
         trusted_compiler_inputs::install_bundle_current_sources(&self.store, &resolved)
             .await
             .unwrap();
@@ -1501,6 +1618,21 @@ async fn all_three_execution_output_paths_clean_candidate_and_baseline_and_resum
     assert_ne!(pre_bundle_err, "Internal");
     let mut now = 701;
     let mut paused_mid_scan = false;
+    let mut observed_drain_late_queued = false;
+    let mut observed_mid_scan_inv_artifact_queued = false;
+    let drain_ticket_sid = sid("evaluation_ticket_v2", &t_drain);
+    let drain_late_sids = [
+        sid("execution_receipt_v2", "late-drain-cand"),
+        sid("execution_receipt_v2", "late-drain-base"),
+    ];
+    let inv_artifact_sids: BTreeSet<String> = (0..4)
+        .flat_map(|i| {
+            [
+                sid("execution_receipt_v2", &format!("rcpt-inv-{i}")),
+                sid("evaluation_execution_output_v1", &format!("out-inv-{i}")),
+            ]
+        })
+        .collect();
     for _ in 0..400 {
         now += 1;
         let step = LifecycleStore::cleanup_step(&h.admin, &h.store, &job.job_id, 1, now)
@@ -1511,6 +1643,35 @@ async fn all_three_execution_output_paths_clean_candidate_and_baseline_and_resum
             break;
         }
         let mut conn = open_ro(&h.path).await;
+        if !observed_drain_late_queued {
+            let drain_expanded: Option<i64> = sqlx::query_scalar(
+                "SELECT expanded FROM revoke_cleanup_frontier
+                 WHERE namespace='n' AND job_id=? AND node_kind='artifact' AND node_id=?",
+            )
+            .bind(&job.job_id)
+            .bind(&drain_ticket_sid)
+            .fetch_optional(&mut conn)
+            .await
+            .unwrap();
+            if drain_expanded == Some(1) {
+                let queued_drain: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM revoke_cleanup_frontier
+                     WHERE namespace='n' AND job_id=? AND node_kind='artifact'
+                       AND node_id IN (?, ?)",
+                )
+                .bind(&job.job_id)
+                .bind(&drain_late_sids[0])
+                .bind(&drain_late_sids[1])
+                .fetch_one(&mut conn)
+                .await
+                .unwrap();
+                assert_eq!(
+                    queued_drain, 2,
+                    "expanding EarlyStopped ticket must immediately queue both late receipts before fixpoint"
+                );
+                observed_drain_late_queued = true;
+            }
+        }
         let mid: Option<(String, Option<String>)> = sqlx::query_as(
             "SELECT node_id, cursor_src_id FROM revoke_cleanup_frontier
              WHERE namespace='n' AND job_id=? AND node_kind='__ticket_receipt_scan'
@@ -1521,15 +1682,40 @@ async fn all_three_execution_output_paths_clean_candidate_and_baseline_and_resum
         .fetch_optional(&mut conn)
         .await
         .unwrap();
-        conn.close().await.unwrap();
-        if mid.is_some() {
+        if let Some((scan_tid, _)) = &mid
+            && scan_tid == &t_inv
+        {
             paused_mid_scan = true;
-            break;
+            // Direct pre-fixpoint check: while `__ticket_receipt_scan` for `t_inv` is still
+            // `expanded=0` (so `queue_late_formal_ticket_outputs` cannot fire yet), the
+            // paginated scanner itself must have queued at least one `t_inv` receipt/output!
+            let frontier_ids: Vec<String> = sqlx::query_scalar(
+                "SELECT node_id FROM revoke_cleanup_frontier
+                 WHERE namespace='n' AND job_id=? AND node_kind='artifact'",
+            )
+            .bind(&job.job_id)
+            .fetch_all(&mut conn)
+            .await
+            .unwrap();
+            if frontier_ids.iter().any(|id| inv_artifact_sids.contains(id)) {
+                observed_mid_scan_inv_artifact_queued = true;
+                conn.close().await.unwrap();
+                break;
+            }
         }
+        conn.close().await.unwrap();
     }
+    assert!(
+        observed_drain_late_queued,
+        "must directly observe EarlyStopped late receipts queued before fixpoint"
+    );
     assert!(
         paused_mid_scan,
         "must observe a persisted mid-pagination __ticket_receipt_scan cursor at edge_page_limit=1"
+    );
+    assert!(
+        observed_mid_scan_inv_artifact_queued,
+        "paginated __ticket_receipt_scan must directly queue t_inv receipts/outputs while still expanded=0"
     );
 
     // Simulate process kill / restart by closing and dropping Store, then reopening.
@@ -1827,11 +2013,142 @@ async fn post_stop_execution_receipt_writes_redacted_placeholder_directly_with_z
     .await
     .unwrap();
 
+    // 4b) Unrevoked EarlyStopped ticket in the SAME namespace: verifies that
+    //     a healthy EarlyStopped ticket still appends late receipts to
+    //     `late_execution_receipt_ids` (so removing `&& source_revoked` fails RED!).
+    let s_live_early = r#"{"answer":"ok","tag":"SENTINEL_UNREVOKED_EARLY_KEEP_OK"}"#;
+    let t_live_early = h.issue_ticket("ps-live-early", &cand_live, true).await;
+    let (lea0_c, _, _) = h
+        .execute_and_close_slot(
+            &t_live_early,
+            "a0",
+            ExecutionSide::Candidate,
+            r#"{"answer":"wrong"}"#,
+        )
+        .await;
+    let (lea0_b, _, _) = h
+        .execute_and_close_slot(
+            &t_live_early,
+            "a0",
+            ExecutionSide::Baseline,
+            r#"{"answer":"ok"}"#,
+        )
+        .await;
+    let (le_call, le_req, mut le_fence, le_disp) = h
+        .reserve_and_start_slot(&t_live_early, "r0", ExecutionSide::Candidate, &[])
+        .await
+        .unwrap();
+    IndependentEvaluationControl::record_grader_receipt(
+        &h.evaluator,
+        &h.store,
+        GraderReceiptRequest {
+            receipt_id: "grade-ps-live-early".into(),
+            ticket_id: t_live_early.clone(),
+            target_id: "a0".into(),
+            candidate_execution_receipt_id: lea0_c,
+            baseline_execution_receipt_id: lea0_b,
+            issued_at_unix_seconds: 229,
+        },
+    )
+    .await
+    .unwrap();
+    le_fence.now = 232;
+    h.store
+        .finalize_budget_call(
+            &h.worker,
+            &le_fence,
+            &UsageCharge {
+                amount_micros: 9,
+                currency: "USD".into(),
+                pricing_version: "pricing-v1".into(),
+                provider_request_id: "prov-live-early".into(),
+                usage_record_id: "usage-live-early".into(),
+                output_digest: Some(hash(s_live_early.as_bytes())),
+            },
+        )
+        .await
+        .unwrap();
+    h.store
+        .close_budget_call_execution(
+            &h.worker,
+            "billing-rev",
+            &le_call,
+            &le_disp,
+            "live_early_closed",
+            233,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        IndependentEvaluationControl::settle_after_stop(&h.evaluator, &h.store, &t_live_early, 234)
+            .await
+            .unwrap()
+            .ticket
+            .lifecycle,
+        TicketLifecycle::EarlyStopped
+    );
+    // Healthy unrevoked EarlyStopped ticket must append its late receipt to
+    // `late_execution_receipt_ids` and NOT enter the revoked-early audit-only arm
+    // (removing `&& source_revoked` fails RED here!).
+    IndependentEvaluationControl::record_execution_receipt(
+        &h.worker,
+        &h.store,
+        ExecutionReceiptRequest {
+            receipt_id: "rcpt-ps-live-early".into(),
+            ticket_id: t_live_early.clone(),
+            target_id: "r0".into(),
+            side: ExecutionSide::Candidate,
+            request_digest: le_req,
+            output_artifact_id: "out-ps-live-early".into(),
+            output_utf8: s_live_early.into(),
+            budget_call_id: le_call,
+            latency_micros: 116,
+            issued_at_unix_seconds: 234,
+        },
+    )
+    .await
+    .unwrap();
+    {
+        let mut conn = open_ro(&h.path).await;
+        let live_ticket_body: String = sqlx::query_scalar(
+            "SELECT body FROM objects WHERE namespace='n' AND kind='artifact' AND id=?",
+        )
+        .bind(sid("evaluation_ticket_v2", &t_live_early))
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        let live_ticket_val: Value = serde_json::from_str(&live_ticket_body).unwrap();
+        let late_ids: Vec<&str> = live_ticket_val["payload"]["late_execution_receipt_ids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(
+            late_ids.contains(&"rcpt-ps-live-early"),
+            "unrevoked EarlyStopped ticket must append late receipt to late_execution_receipt_ids, got {late_ids:?}"
+        );
+        let live_early_audit: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM audit
+             WHERE namespace='n'
+               AND payload LIKE '%\"late_execution_receipt_after_formal\"%'
+               AND payload LIKE '%\"rcpt-ps-live-early\"%'",
+        )
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        conn.close().await.unwrap();
+        assert_eq!(
+            live_early_audit, 0,
+            "unrevoked EarlyStopped ticket must not take the revoked-early audit-only path"
+        );
+    }
+
     let (inv_c_call, inv_c_req, _, inv_c_disp) = h
         .reserve_and_start_slot(&t_inv, "r0", ExecutionSide::Candidate, &[])
         .await
         .unwrap();
-    IndependentEvaluationControl::invalidate(&h.evaluator, &h.store, &t_inv, "stop_inv", 230)
+    IndependentEvaluationControl::invalidate(&h.evaluator, &h.store, &t_inv, "stop_inv", 235)
         .await
         .unwrap();
     h.store
@@ -1841,7 +2158,7 @@ async fn post_stop_execution_receipt_writes_redacted_placeholder_directly_with_z
             &inv_c_call,
             &inv_c_disp,
             "inv_c_closed",
-            231,
+            236,
         )
         .await
         .unwrap();
@@ -1927,6 +2244,38 @@ async fn post_stop_execution_receipt_writes_redacted_placeholder_directly_with_z
     let done = drive_cleanup(&h.store, &h.admin, &job.job_id, 16, 320).await;
     assert_eq!(done.state, CleanupState::Complete, "{done:?}");
 
+    // Snapshot raw ticket & formal report bytes of `t_early` BEFORE the late
+    // receipt arrives on the EarlyStopped + source_revoked ticket.
+    let t_early_ticket_sid = sid("evaluation_ticket_v2", &t_early);
+    let (t_early_ticket_before, t_early_report_sid, t_early_report_before) = {
+        let mut conn = open_ro(&h.path).await;
+        let ticket_body: String = sqlx::query_scalar(
+            "SELECT body FROM objects WHERE namespace='n' AND kind='artifact' AND id=?",
+        )
+        .bind(&t_early_ticket_sid)
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        let report_rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT id, body FROM objects
+             WHERE namespace='n' AND kind='artifact'
+               AND body LIKE '%\"record_kind\":\"formal_evaluation_v2\"%'
+               AND body LIKE ?",
+        )
+        .bind(format!("%\"ticket_id\":\"{t_early}\"%"))
+        .fetch_all(&mut conn)
+        .await
+        .unwrap();
+        assert_eq!(
+            report_rows.len(),
+            1,
+            "expected exactly one formal_evaluation_v2 report for {t_early}"
+        );
+        conn.close().await.unwrap();
+        let (rep_sid, rep_body) = report_rows.into_iter().next().unwrap();
+        (ticket_body, rep_sid, rep_body)
+    };
+
     // Post-cleanup late receipts on EarlyStopped and Invalid(Baseline).
     let s_early_post = r#"{"answer":"ok","tag":"SENTINEL_POSTSTOP_EARLY_POST"}"#;
     let early_post_req = ExecutionReceiptRequest {
@@ -1949,6 +2298,87 @@ async fn post_stop_execution_receipt_writes_redacted_placeholder_directly_with_z
     .await
     .unwrap();
     assert_eq!(early_post_rcpt.output_digest, hash(s_early_post.as_bytes()));
+
+    // Verify all 5 invariants for EarlyStopped && source_revoked late receipt:
+    // (1) receipt stored, (2) billing settled, (3) late_execution_receipt_after_formal
+    // audit row written, (4) output stored as content-free rsia.redacted.v1,
+    // (5) persisted ticket and report bytes remain byte-for-byte unchanged!
+    {
+        let settled_call = h
+            .store
+            .budget_call(&h.admin, "billing-rev", &er_c_call)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(settled_call.state, BudgetCallState::Finalized);
+        assert_eq!(settled_call.actual_cost_micros, Some(12));
+        assert!(settled_call.execution_closed);
+
+        let mut conn = open_ro(&h.path).await;
+        let stored_rcpt_body: String = sqlx::query_scalar(
+            "SELECT body FROM objects WHERE namespace='n' AND kind='artifact' AND id=?",
+        )
+        .bind(sid("execution_receipt_v2", "rcpt-ps-early-post"))
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        let stored_rcpt_val: Value = serde_json::from_str(&stored_rcpt_body).unwrap();
+        assert_eq!(stored_rcpt_val["record_kind"], "execution_receipt_v2");
+        assert_eq!(
+            stored_rcpt_val["payload"]["receipt_id"],
+            "rcpt-ps-early-post"
+        );
+
+        let stored_out_body: String = sqlx::query_scalar(
+            "SELECT body FROM objects WHERE namespace='n' AND kind='artifact' AND id=?",
+        )
+        .bind(sid("evaluation_execution_output_v1", "out-ps-early-post"))
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        let stored_out_val: Value = serde_json::from_str(&stored_out_body).unwrap();
+        assert_eq!(stored_out_val["schema_version"], "rsia.redacted.v1");
+        assert!(!stored_out_body.contains("SENTINEL_POSTSTOP_EARLY_POST"));
+
+        let audit_hits: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM audit
+             WHERE namespace='n'
+               AND payload LIKE '%\"late_execution_receipt_after_formal\"%'
+               AND payload LIKE '%\"rcpt-ps-early-post\"%'",
+        )
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        assert_eq!(
+            audit_hits, 1,
+            "EarlyStopped && source_revoked late receipt must emit late_execution_receipt_after_formal audit row"
+        );
+
+        let t_early_ticket_after: String = sqlx::query_scalar(
+            "SELECT body FROM objects WHERE namespace='n' AND kind='artifact' AND id=?",
+        )
+        .bind(&t_early_ticket_sid)
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        assert_eq!(
+            t_early_ticket_after, t_early_ticket_before,
+            "EarlyStopped && source_revoked ticket bytes must remain byte-for-byte unchanged"
+        );
+
+        let t_early_report_after: String = sqlx::query_scalar(
+            "SELECT body FROM objects WHERE namespace='n' AND kind='artifact' AND id=?",
+        )
+        .bind(&t_early_report_sid)
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        assert_eq!(
+            t_early_report_after, t_early_report_before,
+            "EarlyStopped && source_revoked formal report bytes must remain byte-for-byte unchanged"
+        );
+        conn.close().await.unwrap();
+    }
 
     let s_inv_post = r#"{"answer":"ok","tag":"SENTINEL_POSTSTOP_INV_POST"}"#;
     let inv_post_req = ExecutionReceiptRequest {
@@ -2054,40 +2484,48 @@ async fn post_stop_execution_receipt_writes_redacted_placeholder_directly_with_z
             }
         }
     }
-    // Verify unrevoked ticket's output stayed unredacted.
+    // Verify unrevoked tickets' outputs stayed unredacted.
     assert!(
         !find_needle_across_all_tables(&h.path, "SENTINEL_UNREVOKED_KEEP_OK")
             .await
             .is_empty(),
         "unrevoked ticket in same namespace must retain unredacted output"
     );
+    assert!(
+        !find_needle_across_all_tables(&h.path, "SENTINEL_UNREVOKED_EARLY_KEEP_OK")
+            .await
+            .is_empty(),
+        "unrevoked EarlyStopped ticket in same namespace must retain unredacted output"
+    );
 }
 
 // ---------------------------------------------------------------------------
 // Test 4: Formal-side complete source registration on start_execution
-//         (completes `&[]` custom-host reservation; refuses incomplete ref)
+//         using compiler-binding closure source (`src-ancestor` outside
+//         `candidate.sources`), completes `&[]` reservation, refuses incomplete
+//         ref, and refuses unreadable lineage with `source_lineage_unreadable`
+//         and zero writes.
 // ---------------------------------------------------------------------------
 #[tokio::test]
 async fn custom_host_start_execution_completes_or_refuses_incomplete_source_closure() {
     let mut h = FormalHarness::new("source-reg").await;
 
-    // Seed ancestor source `src-ancestor` and link candidate -> intermediate -> src-ancestor
-    // so `src-ancestor` is in the formal closure but NOT in `candidate.sources` (`src-direct`).
-    let anc = trace_authority("src-ancestor", "ancestor source body");
-    store_trace_authority(&h.store, &h.host, &anc)
-        .await
-        .unwrap();
+    // Stage candidate whose baseline skill depends on `src-ancestor` (so
+    // `src-ancestor` is in `compiler-binding` closure `L` while `cand.sources`
+    // holds only `src-direct`).
     let cand_id = d("cand-multi-src");
     let cand = h
-        .stage_candidate(&cand_id, "src-direct", "multi-source skill")
+        .stage_candidate_with_baseline_dep(
+            &cand_id,
+            "src-ancestor",
+            "src-direct",
+            "multi-source skill",
+        )
         .await;
-    {
-        let mut s = h.store.session().await.unwrap();
-        s.put_edge(&h.host, "artifact", &cand.id, "run", "src-ancestor")
-            .await
-            .unwrap();
-        s.commit().await.unwrap();
-    }
+    let binding_id = format!(
+        "compiler-binding-{}",
+        fingerprint(&(&cand.id, &cand.bundle_digest)).unwrap()
+    );
 
     let ticket_id = h.issue_ticket("multi-src", &cand, false).await;
 
@@ -2157,6 +2595,117 @@ async fn custom_host_start_execution_completes_or_refuses_incomplete_source_clos
     assert_eq!(calls.len(), 2);
     let incomplete_call = calls.iter().find(|c| c.call_id != call_a).unwrap();
     assert_eq!(incomplete_call.state, BudgetCallState::Reserved);
+
+    // Case C (Item 1b): Corrupt `compiler-binding` before `start_execution`
+    // on a reserved slot -> MUST fail with `source_lineage_unreadable` and ZERO
+    // SQLite writes (never silently skipping unreadable lineage)!
+    {
+        let view_r1 = IndependentEvaluationControl::broker_task(
+            &h.worker,
+            &h.store,
+            &ticket_id,
+            "r1",
+            ExecutionSide::Candidate,
+        )
+        .await
+        .unwrap();
+        let r1_call_id = "call-unreadable-anc-r1".to_owned();
+        let r1_lease = "lease-unreadable-anc-r1".to_owned();
+        let ticket_storage_id = sid("evaluation_ticket_v2", &ticket_id);
+        {
+            let mut s = h.store.session().await.unwrap();
+            let stored = s
+                .object_row(&h.worker, "artifact", &ticket_storage_id)
+                .await
+                .unwrap()
+                .unwrap();
+            let ticket_body: Value = serde_json::from_str(&stored.body).unwrap();
+            let witness = StagePlanAttribution::E05Ticket(E05TicketWitness {
+                ticket_kind: "evaluation_ticket_v2".into(),
+                ticket_id: ticket_id.clone(),
+                ticket_storage_id,
+                ticket_digest: canonical_fingerprint(&ticket_body).unwrap(),
+            });
+            s.reserve_budget_call_with_stage_plan_typed(
+                &h.worker,
+                &BudgetCallReservation {
+                    billing_scope: "billing-rev".into(),
+                    call_id: r1_call_id.clone(),
+                    dispatch_group_id: ticket_id.clone(),
+                    stage: BudgetStage::TaskExecution,
+                    actual_input_digest: view_r1.request_digest.clone(),
+                    request_artifact: None,
+                    max_cost_micros: 100,
+                    lease_token: r1_lease.clone(),
+                    lease_until: 10_000,
+                    now: 95,
+                },
+                &[],
+                &witness,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            s.commit().await.unwrap();
+        }
+        let orig_binding_body: String = {
+            let mut conn = open_rw(&h.path).await;
+            let orig: String = sqlx::query_scalar(
+                "SELECT body FROM objects WHERE namespace='n' AND kind='artifact' AND id=?",
+            )
+            .bind(&binding_id)
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+            sqlx::query(
+                "UPDATE objects SET body=? WHERE namespace='n' AND kind='artifact' AND id=?",
+            )
+            .bind(r#"{"schema_version":"rsia.persisted_compiler_binding.v2","corrupt":true}"#)
+            .bind(&binding_id)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+            conn.close().await.unwrap();
+            orig
+        };
+        let db_before = dump_all_tables(&h.path).await;
+        let unreadable_err = IndependentEvaluationControl::start_execution(
+            &h.worker,
+            &h.store,
+            StartExecutionRequest {
+                ticket_id: ticket_id.clone(),
+                target_id: "r1".into(),
+                side: ExecutionSide::Candidate,
+                fence: BudgetCallFence {
+                    billing_scope: "billing-rev".into(),
+                    call_id: r1_call_id.clone(),
+                    actual_input_digest: view_r1.request_digest.clone(),
+                    lease_token: r1_lease,
+                    lease_epoch: 1,
+                    now: 96,
+                },
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&unreadable_err, Error::Conflict(msg) if msg == "source_lineage_unreadable"),
+            "expected Conflict(\"source_lineage_unreadable\"), got {unreadable_err:?}"
+        );
+        assert_eq!(
+            dump_all_tables(&h.path).await,
+            db_before,
+            "start_execution must leave SQLite completely unchanged on unreadable lineage"
+        );
+        let mut conn = open_rw(&h.path).await;
+        sqlx::query("UPDATE objects SET body=? WHERE namespace='n' AND kind='artifact' AND id=?")
+            .bind(&orig_binding_body)
+            .bind(&binding_id)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        conn.close().await.unwrap();
+    }
 
     // Revoking `src-ancestor` alone now finds and cleans Case A's settled call!
     let mut fence_a = {
@@ -2240,12 +2789,90 @@ async fn custom_host_start_execution_completes_or_refuses_incomplete_source_clos
 }
 
 // ---------------------------------------------------------------------------
+// Test 4b: Source `run` carrying an outgoing `run -> service_run` edge:
+//          source set `L` excludes `service_run` (runs are leaves in `L`),
+//          while revoking `service_run` still refuses dispatch via liveness.
+// ---------------------------------------------------------------------------
+#[tokio::test]
+async fn source_run_to_service_run_edge_excluded_from_source_set_but_blocks_dispatch_on_revoke() {
+    let mut h = FormalHarness::new("run-leaf-svc").await;
+    let svc = trace_authority("svc-run-upstream", "service run upstream body");
+    store_trace_authority(&h.store, &h.host, &svc)
+        .await
+        .unwrap();
+    let cand_id = d("cand-leaf-run");
+    let cand = h
+        .stage_candidate(&cand_id, "src-leaf", "leaf run skill")
+        .await;
+    {
+        let mut s = h.store.session().await.unwrap();
+        s.put_edge(&h.host, "run", "src-leaf", "run", "svc-run-upstream")
+            .await
+            .unwrap();
+        s.commit().await.unwrap();
+    }
+    let ticket_id = h.issue_ticket("leaf-run", &cand, false).await;
+
+    let (call_id, _, _, disp_id) = h
+        .reserve_and_start_slot(&ticket_id, "r0", ExecutionSide::Candidate, &[])
+        .await
+        .unwrap();
+    h.store
+        .close_budget_call_execution(&h.worker, "billing-rev", &call_id, &disp_id, "closed", 50)
+        .await
+        .unwrap();
+    let ref_id = format!(
+        "budget-ref-{}",
+        &fingerprint(&("rsia.budget_call_ref.v1", "n", "billing-rev", &call_id)).unwrap()[..32]
+    );
+    {
+        let mut s = h.store.session().await.unwrap();
+        let body: Value = s.need(&h.admin, "artifact", &ref_id).await.unwrap();
+        let registered: Vec<String> = body["source_ids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(
+            registered,
+            vec!["src-leaf"],
+            "source set L must treat runs as leaves and exclude outgoing service_run targets"
+        );
+        s.commit().await.unwrap();
+    }
+
+    // Revoking `svc-run-upstream` must still block dispatch via liveness check.
+    LifecycleStore::begin_revoke(
+        &h.admin,
+        &h.store,
+        TypedObjectRef {
+            kind: "run".into(),
+            id: "svc-run-upstream".into(),
+        },
+        "revoke_service_run",
+        60,
+    )
+    .await
+    .unwrap();
+    let err = h
+        .reserve_and_start_slot(&ticket_id, "r1", ExecutionSide::Candidate, &[])
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::Forbidden),
+        "dispatch must still be refused by liveness after revoking upstream service_run, got {err:?}"
+    );
+    h.store.close().await;
+}
+
+// ---------------------------------------------------------------------------
 // Test 5: Item 9(d) indirect rsia.budget_call_ref.v1 traversal & fail-closed
-//         + CLEANUP_RULES_VERSION == 3
+//         + CLEANUP_RULES_VERSION == 3u64
 // ---------------------------------------------------------------------------
 #[tokio::test]
 async fn item_9d_indirect_budget_call_ref_redacts_call_and_unverifiable_fails_closed() {
-    assert_eq!(CLEANUP_RULES_VERSION, 3);
+    assert_eq!(CLEANUP_RULES_VERSION, 3_u64);
     let h = FormalHarness::new("item-9d").await;
 
     // Seed two runs: S-other (remains live) and S-revoked (will be revoked).
@@ -2622,6 +3249,248 @@ async fn item_9d_indirect_budget_call_ref_redacts_call_and_unverifiable_fails_cl
 }
 
 // ---------------------------------------------------------------------------
+// Test 5b: Oversized (> 256 KiB) rsia.budget_call_ref.v1 with unredacted
+//          request body fails closed across direct revocation, indirect
+//          revocation, and unrelated-source budget scan (removing the 256 KiB
+//          cap from either reader site turns RED).
+// ---------------------------------------------------------------------------
+#[tokio::test]
+async fn oversized_budget_call_ref_with_unredacted_request_fails_closed_for_direct_indirect_and_scan()
+ {
+    async fn setup_oversized_ref(
+        name: &str,
+        run_ids: &[&str],
+        call_id: &str,
+        source_ids: &[String],
+        sentinel: &str,
+    ) -> (FormalHarness, String) {
+        let h = FormalHarness::new(name).await;
+        for id in run_ids {
+            let mut s = h.store.session().await.unwrap();
+            s.put(
+                &h.host,
+                "run",
+                id,
+                h.host.actor(),
+                &json!({"id":id,"schema_version":"rsia.optimization.source.v1","body":format!("body-{id}")}),
+            )
+            .await
+            .unwrap();
+            s.commit().await.unwrap();
+        }
+        h.store
+            .authorize_root_budget(
+                &h.admin,
+                &RootBudgetAuthorization {
+                    root_budget_id: format!("root-{name}"),
+                    billing_scope: "billing-over".into(),
+                    allowed_namespaces: vec!["n".into()],
+                    currency: "USD".into(),
+                    pricing_version: "pricing-v1".into(),
+                    payment_subject: "fixture-only".into(),
+                    authorization_receipt_digest: d(&format!("auth-{name}")),
+                    per_call_cap_micros: 100,
+                    total_limit_micros: 50_000,
+                    created_at: 1,
+                },
+            )
+            .await
+            .unwrap();
+        h.store
+            .reserve_budget_call_with_sources(
+                &h.host,
+                &BudgetCallReservation {
+                    billing_scope: "billing-over".into(),
+                    call_id: call_id.into(),
+                    dispatch_group_id: format!("grp-{name}"),
+                    stage: BudgetStage::TaskExecution,
+                    actual_input_digest: d(&format!("in-{name}")),
+                    request_artifact: Some(
+                        BudgetArtifact::from_serializable(
+                            "rsia.formal_task_request.v1",
+                            &json!({"prompt": sentinel}),
+                        )
+                        .unwrap(),
+                    ),
+                    max_cost_micros: 50,
+                    lease_token: format!("lease-{name}"),
+                    lease_until: 10_000,
+                    now: 10,
+                },
+                source_ids,
+            )
+            .await
+            .unwrap();
+        let ref_id = format!(
+            "budget-ref-{}",
+            &fingerprint(&("rsia.budget_call_ref.v1", "n", "billing-over", call_id)).unwrap()[..32]
+        );
+        // Pad the valid JSON body beyond 256 KiB with trailing spaces so that
+        // removing the 256 KiB cap makes it parse as a valid BudgetCallRef.
+        let mut conn = open_rw(&h.path).await;
+        let orig: String = sqlx::query_scalar(
+            "SELECT body FROM objects WHERE namespace='n' AND kind='artifact' AND id=?",
+        )
+        .bind(&ref_id)
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        let padded = format!("{orig}{}", " ".repeat(256 * 1024 + 4096));
+        assert!(padded.len() > 256 * 1024);
+        sqlx::query("UPDATE objects SET body=? WHERE namespace='n' AND kind='artifact' AND id=?")
+            .bind(&padded)
+            .bind(&ref_id)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        conn.close().await.unwrap();
+        (h, ref_id)
+    }
+
+    // (i) Direct source revocation: ref has edge directly to S-over-direct and
+    //     names S-over-direct; request_artifact is unredacted -> must fail closed
+    //     at the frontier node (`blocked_unknown_scope:budget_call_ref_binding`).
+    {
+        let (h, ref_id) = setup_oversized_ref(
+            "over-direct",
+            &["S-over-direct"],
+            "call-over-direct",
+            &["S-over-direct".into()],
+            "SENTINEL_OVER_DIRECT_REQ",
+        )
+        .await;
+        let job = LifecycleStore::begin_revoke(
+            &h.admin,
+            &h.store,
+            TypedObjectRef {
+                kind: "run".into(),
+                id: "S-over-direct".into(),
+            },
+            "oversized_direct",
+            50,
+        )
+        .await
+        .unwrap();
+        let status = drive_cleanup(&h.store, &h.admin, &job.job_id, 16, 51).await;
+        assert_eq!(status.state, CleanupState::Failed, "{status:?}");
+        assert!(
+            matches!(
+                status.last_error.as_deref(),
+                Some("blocked_unknown_scope:budget_call_ref_binding")
+                    | Some("unreadable_budget_call_ref:rsia.formal_task_request.v1")
+            ),
+            "unexpected direct oversized error: {status:?}"
+        );
+        let mut conn = open_ro(&h.path).await;
+        let binding_fail_events: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM revoke_cleanup_events
+             WHERE namespace='n' AND job_id=? AND node_id=?
+               AND details LIKE '%blocked_unknown_scope:budget_call_ref_binding%'",
+        )
+        .bind(&job.job_id)
+        .bind(&ref_id)
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        conn.close().await.unwrap();
+        assert!(
+            binding_fail_events >= 1,
+            "direct oversized budget_call_ref must record blocked_unknown_scope:budget_call_ref_binding at frontier node"
+        );
+        h.store.close().await;
+    }
+
+    // (ii) Indirect source revocation: ref names ["S-live-other"] (padded > 256 KiB),
+    //      request_artifact is unredacted, and ref -> mid-over -> S-over-indirect.
+    //      Must fail closed with `blocked_unknown_scope:budget_call_ref_binding`
+    //      (removing the 256 KiB cap from `verified_call_for_budget_ref_in_tx`
+    //      would let it decode as Verified and falsely complete!).
+    {
+        let (h, ref_id) = setup_oversized_ref(
+            "over-indirect",
+            &["S-live-other", "S-over-indirect"],
+            "call-over-indirect",
+            &["S-live-other".into()],
+            "SENTINEL_OVER_INDIRECT_REQ",
+        )
+        .await;
+        {
+            let mut s = h.store.session().await.unwrap();
+            s.put(
+                &h.host,
+                "artifact",
+                "mid-over",
+                h.host.actor(),
+                &json!({"id":"mid-over","schema_version":"rsia.optimization.stage_fact.v1","kind":"terminal_rejected","state":"failed","payload":"mid"}),
+            )
+            .await
+            .unwrap();
+            s.put_edge(&h.host, "artifact", "mid-over", "run", "S-over-indirect")
+                .await
+                .unwrap();
+            s.put_edge(&h.host, "artifact", &ref_id, "artifact", "mid-over")
+                .await
+                .unwrap();
+            s.commit().await.unwrap();
+        }
+        let job = LifecycleStore::begin_revoke(
+            &h.admin,
+            &h.store,
+            TypedObjectRef {
+                kind: "run".into(),
+                id: "S-over-indirect".into(),
+            },
+            "oversized_indirect",
+            60,
+        )
+        .await
+        .unwrap();
+        let status = drive_cleanup(&h.store, &h.admin, &job.job_id, 16, 61).await;
+        assert_eq!(status.state, CleanupState::Failed, "{status:?}");
+        assert_eq!(
+            status.last_error.as_deref(),
+            Some("blocked_unknown_scope:budget_call_ref_binding")
+        );
+        h.store.close().await;
+    }
+
+    // (iii) Unrelated-source neighbor call in the same namespace (never in the
+    //       dependency graph of S-over-scan; visited ONLY by `__budget_scan` /
+    //       `registered_call_source_ids`): padded > 256 KiB ref with unredacted
+    //       request -> must fail closed (`unreadable_budget_call_ref:...`), so
+    //       removing the 256 KiB cap from `registered_call_source_ids` turns RED!
+    {
+        let (h, _ref_id) = setup_oversized_ref(
+            "over-scan",
+            &["S-live-other", "S-over-scan"],
+            "call-over-neighbor",
+            &["S-live-other".into()],
+            "SENTINEL_OVER_NEIGHBOR_REQ",
+        )
+        .await;
+        let job = LifecycleStore::begin_revoke(
+            &h.admin,
+            &h.store,
+            TypedObjectRef {
+                kind: "run".into(),
+                id: "S-over-scan".into(),
+            },
+            "oversized_scan_neighbor",
+            70,
+        )
+        .await
+        .unwrap();
+        let status = drive_cleanup(&h.store, &h.admin, &job.job_id, 16, 71).await;
+        assert_eq!(status.state, CleanupState::Failed, "{status:?}");
+        assert_eq!(
+            status.last_error.as_deref(),
+            Some("unreadable_budget_call_ref:rsia.formal_task_request.v1")
+        );
+        h.store.close().await;
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Tests 6, 7, 8: 3 Dedicated Zero-Free-Text Field-Assertion Tests
 //                + Extra-Field & Unknown-Auxiliary-Version Fail-Closed Proof
 // ---------------------------------------------------------------------------
@@ -2870,7 +3739,7 @@ async fn issued_formal_authority_v3_field_assertion_proves_zero_free_text_and_re
             .state,
         CleanupState::Failed
     );
-    let mut bad_version = val;
+    let mut bad_version = val.clone();
     bad_version["schema_version"] = json!("rsia.issued_formal_authority.v99");
     assert_eq!(
         run_tampered_preserved_cleanup("artifact", &id, &bad_version)
@@ -2878,6 +3747,83 @@ async fn issued_formal_authority_v3_field_assertion_proves_zero_free_text_and_re
             .state,
         CleanupState::Failed
     );
+
+    // Every value-level check in `valid_issued_formal_authority_v3` must fail
+    // closed even when the JSON still strictly deserializes to all expected keys.
+    let mut value_tamper_cases: Vec<(&str, Value)> = Vec::new();
+    {
+        let mut v = val.clone();
+        v["report_id"] = json!("other-report-id");
+        value_tamper_cases.push(("report_id_mismatch", v));
+    }
+    {
+        let mut v = val.clone();
+        v["issued_by"] = json!("invalid actor with spaces");
+        value_tamper_cases.push(("issued_by_not_identifier", v));
+    }
+    {
+        let mut v = val.clone();
+        v["raw_report_digest"] = json!("not-a-64-char-hex-digest");
+        value_tamper_cases.push(("raw_report_digest_not_hex", v));
+    }
+    {
+        let mut v = val.clone();
+        v["compiler_binding"]["schema_version"] = json!("rsia.formal_compiler_input_binding.v99");
+        value_tamper_cases.push(("compiler_binding_schema_version", v));
+    }
+    {
+        let mut v = val.clone();
+        v["compiler_binding"]["profile_digest"] = json!("ZZZZ");
+        value_tamper_cases.push(("compiler_binding_profile_digest", v));
+    }
+    {
+        let mut v = val.clone();
+        v["compiler_binding"]["application_order"] = json!(["bad order!"]);
+        value_tamper_cases.push(("compiler_binding_application_order", v));
+    }
+    {
+        let mut v = val.clone();
+        v["compiler_binding"]["live_profile_pointer_digest"] = json!("bad-hex");
+        value_tamper_cases.push(("compiler_binding_live_profile_pointer_digest", v));
+    }
+    {
+        let mut v = val.clone();
+        v["compiler_binding"]["watermark"] = json!([-1, d("wm-neg")]);
+        value_tamper_cases.push(("compiler_binding_negative_watermark", v));
+    }
+    {
+        let mut v = val.clone();
+        v["provider_captures"] = json!([{
+            "kind": "artifact",
+            "id": "cap-bad",
+            "schema_version": "rsia.actual_formal_provider_capture.v1",
+            "content_digest": "not-hex"
+        }]);
+        value_tamper_cases.push(("provider_captures_bad_digest", v));
+    }
+    {
+        let mut v = val.clone();
+        v["closure_roots"] = json!([["bad kind!", "root-1"]]);
+        value_tamper_cases.push(("closure_roots_bad_identifier", v));
+    }
+    {
+        let mut v = val.clone();
+        v["closure"]["digest"] = json!("not-hex");
+        value_tamper_cases.push(("closure_bad_digest", v));
+    }
+    {
+        let mut v = val.clone();
+        v["watermark"] = json!([1, "not-hex"]);
+        value_tamper_cases.push(("watermark_bad_digest", v));
+    }
+    for (label, tampered) in value_tamper_cases {
+        let st = run_tampered_preserved_cleanup("artifact", &id, &tampered).await;
+        assert_eq!(
+            st.state,
+            CleanupState::Failed,
+            "tampered issued_formal_authority.v3 case {label} must fail closed: {st:?}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -2926,4 +3872,179 @@ async fn formal_parent_selection_v1_field_assertion_proves_zero_free_text_and_re
     bad["comment"] = json!("free text comment");
     let bad_status = run_tampered_preserved_cleanup("formal_parent", &id, &bad).await;
     assert_eq!(bad_status.state, CleanupState::Failed, "{bad_status:?}");
+}
+
+// ---------------------------------------------------------------------------
+// Test 9: Fixpoint late-receipt recheck (`queue_late_formal_ticket_outputs`):
+//         a late unredacted execution output written AFTER `__ticket_receipt_scan`
+//         already finished (`expanded=1`) while the job is still `Running` must
+//         be discovered and redacted before the job completes.
+// ---------------------------------------------------------------------------
+#[tokio::test]
+async fn late_receipt_written_after_ticket_receipt_scan_expanded_is_cleaned_by_fixpoint_recheck() {
+    let h = FormalHarness::new("late-recheck").await;
+    let cand_id = d("cand-late-recheck");
+    let cand = h
+        .stage_candidate(&cand_id, "src-late-recheck", "late recheck skill")
+        .await;
+    let t_late = h.issue_ticket("late-recheck", &cand, false).await;
+    IndependentEvaluationControl::invalidate(&h.evaluator, &h.store, &t_late, "env_drift", 100)
+        .await
+        .unwrap();
+
+    // Seed several extra dependent artifacts on `src-late-recheck` so that
+    // stepping with `limit=1` reaches `__ticket_receipt_scan.expanded = 1`
+    // while the job still has pending nodes (`state == Running`).
+    {
+        let mut s = h.store.session().await.unwrap();
+        for idx in 0..8 {
+            let aid = format!("zzz-pad-late-recheck-{idx}");
+            s.put(
+                &h.host,
+                "artifact",
+                &aid,
+                h.host.actor(),
+                &json!({"id":aid,"schema_version":"rsia.optimization.stage_fact.v1","kind":"terminal_rejected","state":"failed","payload":"pad"}),
+            )
+            .await
+            .unwrap();
+            s.put_edge(&h.host, "artifact", &aid, "run", "src-late-recheck")
+                .await
+                .unwrap();
+        }
+        s.commit().await.unwrap();
+    }
+
+    let job = LifecycleStore::begin_revoke(
+        &h.admin,
+        &h.store,
+        TypedObjectRef {
+            kind: "run".into(),
+            id: "src-late-recheck".into(),
+        },
+        "late_recheck_test",
+        200,
+    )
+    .await
+    .unwrap();
+
+    let mut now = 201;
+    let mut scan_expanded_while_running = false;
+    for _ in 0..400 {
+        now += 1;
+        let step = LifecycleStore::cleanup_step(&h.admin, &h.store, &job.job_id, 1, now)
+            .await
+            .unwrap();
+        assert_ne!(step.state, CleanupState::Failed, "{step:?}");
+        if step.state == CleanupState::Complete {
+            break;
+        }
+        let mut conn = open_ro(&h.path).await;
+        let expanded: Option<i64> = sqlx::query_scalar(
+            "SELECT expanded FROM revoke_cleanup_frontier
+             WHERE namespace='n' AND job_id=? AND node_kind='__ticket_receipt_scan' AND node_id=?",
+        )
+        .bind(&job.job_id)
+        .bind(&t_late)
+        .fetch_optional(&mut conn)
+        .await
+        .unwrap();
+        conn.close().await.unwrap();
+        if expanded == Some(1) {
+            scan_expanded_while_running = true;
+            break;
+        }
+    }
+    assert!(
+        scan_expanded_while_running,
+        "expected __ticket_receipt_scan to reach expanded=1 while cleanup job is still running"
+    );
+
+    // Inject a late unredacted execution output envelope + execution receipt
+    // envelope for `t_late` with ZERO edges and ZERO audit rows (modeling a
+    // concurrent writer committing right after `__ticket_receipt_scan` ended).
+    let out_sid = sid("evaluation_execution_output_v1", "out-post-scan-late");
+    let rcpt_sid = sid("execution_receipt_v2", "rcpt-post-scan-late");
+    let out_text = r#"{"answer":"ok","tag":"SENTINEL_POST_SCAN_LATE_OUTPUT"}"#;
+    let out_digest = hash(out_text.as_bytes());
+    let out_envelope = json!({
+        "schema_version": "rsia.typed_artifact_envelope.v1",
+        "id": out_sid,
+        "record_kind": "evaluation_execution_output_v1",
+        "payload": {
+            "schema_version": "rsia.execution_output.v1",
+            "id": "out-post-scan-late",
+            "ticket_id": t_late,
+            "target_id": "r0",
+            "side": "candidate",
+            "output_utf8": out_text,
+            "output_digest": out_digest
+        }
+    });
+    let rcpt_envelope = json!({
+        "schema_version": "rsia.typed_artifact_envelope.v1",
+        "id": rcpt_sid,
+        "record_kind": "execution_receipt_v2",
+        "payload": {
+            "schema_version": "rsia.execution_receipt.v2",
+            "receipt_id": "rcpt-post-scan-late",
+            "ticket_id": t_late,
+            "target_id": "r0",
+            "side": "candidate",
+            "request_digest": d("late-req"),
+            "bundle_digest": cand.bundle_digest,
+            "environment_digest": cand.environment_digest,
+            "output_digest": out_digest,
+            "output_artifact_id": "out-post-scan-late",
+            "budget_call_id": "call-post-scan-late",
+            "executor_actor": h.worker.actor(),
+            "latency_micros": 77,
+            "issued_at_unix_seconds": now
+        }
+    });
+    {
+        let mut s = h.store.session().await.unwrap();
+        s.put(
+            &h.worker,
+            "artifact",
+            &out_sid,
+            h.worker.actor(),
+            &out_envelope,
+        )
+        .await
+        .unwrap();
+        s.put(
+            &h.worker,
+            "artifact",
+            &rcpt_sid,
+            h.worker.actor(),
+            &rcpt_envelope,
+        )
+        .await
+        .unwrap();
+        s.commit().await.unwrap();
+    }
+    assert!(
+        !find_needle_across_all_tables(&h.path, "SENTINEL_POST_SCAN_LATE_OUTPUT")
+            .await
+            .is_empty()
+    );
+
+    let done = drive_cleanup(&h.store, &h.admin, &job.job_id, 1, now + 5).await;
+    assert_eq!(done.state, CleanupState::Complete, "{done:?}");
+    assert_zero_sentinels(&h.path, &["SENTINEL_POST_SCAN_LATE_OUTPUT"]).await;
+    {
+        let mut conn = open_ro(&h.path).await;
+        let body: String = sqlx::query_scalar(
+            "SELECT body FROM objects WHERE namespace='n' AND kind='artifact' AND id=?",
+        )
+        .bind(&out_sid)
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        conn.close().await.unwrap();
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["schema_version"], "rsia.redacted.v1");
+    }
+    h.store.close().await;
 }

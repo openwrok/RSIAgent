@@ -559,6 +559,58 @@ impl<T: ModelTransport> PersistentModelBroker<T> {
             &hash(request.task.request_digest.as_bytes())[..32]
         );
         let mut s = self.store.session().await?;
+        request.validate()?;
+        let ticket: crate::streaming_evaluator::ReadEvaluationTicket =
+            crate::streaming_evaluator::need_record(
+                &mut s,
+                &ctx,
+                crate::streaming_evaluator::TICKET_KIND,
+                &request.task.ticket_id,
+            )
+            .await?;
+        let control: crate::streaming_evaluator::ReadRegisteredEvaluationControl =
+            crate::streaming_evaluator::need_record(
+                &mut s,
+                &ctx,
+                crate::streaming_evaluator::CONTROL_KIND,
+                &ticket.registration_id,
+            )
+            .await?;
+        if ticket.executor_actor != ctx.actor()
+            || crate::streaming_evaluator::is_stopping(ticket.lifecycle)
+            || control.billing_scope != self.config.billing_scope
+        {
+            return Err(Error::Forbidden);
+        }
+        // Already-dispatched calls retain their original accounting/no-resend
+        // path and reuse their already-registered source set without recomputing
+        // `L`. New or still-undispatched reservations compute iterative `L`
+        // before task verification so missing/corrupt ancestor lineage returns
+        // `source_lineage_unreadable` with zero writes (plan2:D-113, plan2:D-124).
+        let existing_call = s
+            .budget_call(&ctx, &control.billing_scope, &call_id)
+            .await?;
+        let formal_sources = if existing_call
+            .as_ref()
+            .is_some_and(|call| call.state != BudgetCallState::Reserved)
+            && let Some(registered) = s
+                .registered_budget_call_sources(&ctx, &control.billing_scope, &call_id)
+                .await?
+        {
+            registered
+        } else {
+            crate::boxed(|| {
+                crate::formal_authority::compute_candidate_source_set_l(
+                    &mut s,
+                    &ctx,
+                    &ticket.candidate_digest,
+                    Some(&ticket.candidate_bundle_digest),
+                    Some(&ticket.baseline_digest),
+                )
+            })
+            .await
+            .map_err(crate::formal_authority::map_source_lineage_error_to_engine_error)?
+        };
         let (candidate, billing) =
             crate::formal_authority::verify_formal_task_in_session(&ctx, &mut s, &request).await?;
         capability
@@ -567,10 +619,8 @@ impl<T: ModelTransport> PersistentModelBroker<T> {
         if billing != self.config.billing_scope {
             return Err(Error::Forbidden);
         }
-        // Already-dispatched calls retain their original accounting/no-resend
-        // path. Only a new or still-undispatched reservation needs this gate.
-        if s.budget_call(&ctx, &billing, &call_id)
-            .await?
+        if existing_call
+            .as_ref()
             .is_none_or(|call| call.state == BudgetCallState::Reserved)
         {
             capability.require_new_dispatch_sampling()?;
@@ -612,19 +662,6 @@ impl<T: ModelTransport> PersistentModelBroker<T> {
             )
             .await?,
         });
-        let ticket: crate::streaming_evaluator::ReadEvaluationTicket =
-            crate::streaming_evaluator::need_record(
-                &mut s,
-                &ctx,
-                crate::streaming_evaluator::TICKET_KIND,
-                &request.task.ticket_id,
-            )
-            .await?;
-        let formal_sources =
-            crate::streaming_evaluator::collect_formal_ticket_source_ids_in_session(
-                &mut s, &ctx, &ticket, &candidate,
-            )
-            .await?;
         let call = s
             .reserve_budget_call_with_stage_plan_typed(
                 &ctx,
