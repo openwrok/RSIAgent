@@ -15767,28 +15767,50 @@ print(json.dumps(result,sort_keys=True))
         let store = Store::open(&path).await.unwrap();
         let recovery_namespaces = BTreeSet::from(["configured-ns".to_owned()]);
 
-        // 1. Real SQLite query error on object_namespaces_by_kind("job").
+        // Persist one valid non-terminal job in a healthy unconfigured namespace.
+        let good_ctx = Context::new("unconf-good", "admin", Role::Admin).unwrap();
+        let mut good_job = ag129_unit_job(ManagementJobState::Queued);
+        good_job.id = stable_id("management-job", &good_ctx, "meta.start", "good-key");
+        good_job.request_key = "good-key".into();
+        good_job.private_input_ref =
+            stable_id("management-input", &good_ctx, "meta.start", "good-key");
+        let mut setup = store.session().await.unwrap();
+        setup
+            .put(&good_ctx, "job", &good_job.id, good_ctx.actor(), &good_job)
+            .await
+            .unwrap();
+        setup.commit().await.unwrap();
+
+        // 1. Per-namespace scan read error on "unconf-bad" (invalid UTF-8 bytes
+        //    in `owner` cause `scan_unconfigured_job_rows_by_namespace` to fail
+        //    row decoding while `object_namespaces_by_kind("job")` still succeeds
+        //    and sibling namespace "unconf-good" is still counted).
         let pool = evo_storage::sqlx::SqlitePool::connect(&format!("sqlite://{}", path.display()))
             .await
             .unwrap();
-        evo_storage::sqlx::query("DROP TABLE objects")
-            .execute(&pool)
-            .await
-            .unwrap();
+        evo_storage::sqlx::query(
+            "INSERT INTO objects (namespace, kind, id, owner, body)
+             VALUES ('unconf-bad', 'job', 'job-bad-owner', X'ff', ?)",
+        )
+        .bind(r#"{"id":"job-bad-owner","state":"queued"}"#)
+        .execute(&pool)
+        .await
+        .unwrap();
         pool.close().await;
 
-        let dropped_report =
-            collect_unconfigured_namespace_job_report(&store, &recovery_namespaces)
-                .await
-                .expect("read error must emit unconfigured-namespace report");
+        let per_ns_report = collect_unconfigured_namespace_job_report(&store, &recovery_namespaces)
+            .await
+            .expect("per-namespace read error must emit unconfigured-namespace report");
         assert_eq!(
-            dropped_report["event"],
+            per_ns_report["event"],
             "management_recovery_unconfigured_namespace_jobs"
         );
-        assert_eq!(dropped_report["total_non_terminal"], 0);
-        assert_eq!(dropped_report["truncated"], false);
-        assert_eq!(dropped_report["read_errors"], 1);
-        assert_eq!(dropped_report["decode_errors"], 0);
+        assert_eq!(per_ns_report["total_non_terminal"], 1);
+        assert_eq!(per_ns_report["namespaces"]["unconf-good"]["queued"], 1);
+        assert!(per_ns_report["namespaces"].get("unconf-bad").is_none());
+        assert_eq!(per_ns_report["truncated"], false);
+        assert_eq!(per_ns_report["read_errors"], 1);
+        assert_eq!(per_ns_report["decode_errors"], 0);
 
         // 2. Session-open error after store close also reports read_errors == 1.
         store.close().await;
@@ -15799,6 +15821,70 @@ print(json.dumps(result,sort_keys=True))
         assert_eq!(closed_report["truncated"], false);
         assert_eq!(closed_report["read_errors"], 1);
         assert_eq!(closed_report["decode_errors"], 0);
+    }
+
+    #[tokio::test]
+    async fn unconfigured_namespace_report_counts_duplicate_state_key_decode_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("unconf-dup-state-report.sqlite3");
+        let store = Store::open(&path).await.unwrap();
+        let recovery_namespaces = BTreeSet::from(["configured-ns".to_owned()]);
+
+        let dup_ctx = Context::new("unconf-dup", "admin", Role::Admin).unwrap();
+        let mut dup_job = ag129_unit_job(ManagementJobState::Running);
+        dup_job.id = stable_id("management-job", &dup_ctx, "meta.start", "dup-key");
+        dup_job.request_key = "dup-key".into();
+        dup_job.private_input_ref =
+            stable_id("management-input", &dup_ctx, "meta.start", "dup-key");
+        let dup_raw = serde_json::to_string(&dup_job).unwrap().replacen(
+            r#""state":"running""#,
+            r#""state":"succeeded","state":"running""#,
+            1,
+        );
+        assert!(dup_raw.contains(r#""state":"succeeded","state":"running""#));
+
+        let mut clean_job = ag129_unit_job(ManagementJobState::Succeeded);
+        clean_job.id = stable_id("management-job", &dup_ctx, "meta.start", "clean-key");
+        clean_job.request_key = "clean-key".into();
+        clean_job.private_input_ref =
+            stable_id("management-input", &dup_ctx, "meta.start", "clean-key");
+        let clean_raw = serde_json::to_string(&clean_job).unwrap();
+
+        let pool = evo_storage::sqlx::SqlitePool::connect(&format!("sqlite://{}", path.display()))
+            .await
+            .unwrap();
+        evo_storage::sqlx::query(
+            "INSERT INTO objects (namespace, kind, id, owner, body)
+             VALUES ('unconf-dup', 'job', ?, 'admin', ?)",
+        )
+        .bind(&dup_job.id)
+        .bind(&dup_raw)
+        .execute(&pool)
+        .await
+        .unwrap();
+        evo_storage::sqlx::query(
+            "INSERT INTO objects (namespace, kind, id, owner, body)
+             VALUES ('unconf-dup', 'job', ?, 'admin', ?)",
+        )
+        .bind(&clean_job.id)
+        .bind(&clean_raw)
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+
+        let report = collect_unconfigured_namespace_job_report(&store, &recovery_namespaces)
+            .await
+            .expect("duplicate state key row must emit decode_errors in report");
+        assert_eq!(
+            report["event"],
+            "management_recovery_unconfigured_namespace_jobs"
+        );
+        assert_eq!(report["total_non_terminal"], 0);
+        assert_eq!(report["truncated"], false);
+        assert_eq!(report["read_errors"], 0);
+        assert_eq!(report["decode_errors"], 1);
+        store.close().await;
     }
 
     #[tokio::test]
