@@ -27,7 +27,12 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 RUNNER_DIR = ROOT / "eval" / "runner"
+SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
 HOST_CONFIG_PATHS_FILE = ROOT / "governance" / "host-config-paths.txt"
+
+from test_validate_budget_authorization import BudgetGitHub
 
 
 def _load_mod(name: str, path: Path) -> Any:
@@ -369,6 +374,12 @@ class RunnerResumePerArmAuthAndProdEntryTests(unittest.TestCase):
         base = Path(tmp.name).resolve()
         os.chmod(base, 0o700)
         return base
+
+    def _patch_budget_github(self, repo_getter: Any) -> tuple[Any, Any]:
+        """Patch validate_budget_authorization's owner_approval._run_gh with offline BudgetGitHub."""
+        vba = self.runner.main_dispatch_verify_mod._load_budget_validator_module()
+        gh = BudgetGitHub(repo_getter)
+        return mock.patch.object(vba.owner_approval, "_run_gh", gh), gh
 
     def _patch_fixed_roots(
         self,
@@ -2956,8 +2967,10 @@ raise SystemExit(int(st["rc"]))
 
         import contextlib, io
 
+        gh_patch, _gh = self._patch_budget_github(lambda: auth_repo)
         with (
             patch_stack,
+            gh_patch,
             mock.patch.object(self.run_eval, "run_production_evaluation", side_effect=_dispatch_one_call_via_real_ledger),
         ):
             # Explicit --init-ledger before first non-loopback run, then commit ledger-init.json on origin/main.
@@ -3150,8 +3163,9 @@ raise SystemExit(int(st["rc"]))
         patch_stack, roots = self._patch_fixed_roots(root, create_persistent_roots=True)
         fixed_ledger_root = roots["fixed_ledger_root"]
         fixed_init_root = roots["fixed_init_root"]
+        gh_patch, _gh = self._patch_budget_github(lambda: auth_repo)
 
-        with patch_stack:
+        with patch_stack, gh_patch:
             # (a) Non-loopback, empty dirs, no marker, without --init-ledger -> refused fail-closed!
             cfg_a_path = _write_cfg("a", reg_id="g0-table-1")
             with (
@@ -4143,8 +4157,9 @@ raise SystemExit(int(st["rc"]))
         patch_stack, roots = self._patch_fixed_roots(root, create_persistent_roots=True)
         fixed_ledger_root = roots["fixed_ledger_root"]
         fixed_init_root = roots["fixed_init_root"]
+        gh_patch, _gh = self._patch_budget_github(lambda: auth_repo)
 
-        with patch_stack:
+        with patch_stack, gh_patch:
             # 1) --init-ledger generates 64-hex ledger_instance_id into BOTH WAL header and ledger-init.json.
             cfg1 = self._base_cli_run_config(
                 work_dir=root / "work-l2-1",
@@ -4602,8 +4617,10 @@ raise SystemExit(int(st["rc"]))
         patch_stack, roots = self._patch_fixed_roots(root, create_persistent_roots=True)
         fixed_ledger_root = roots["fixed_ledger_root"]
         fixed_init_root = roots["fixed_init_root"]
+        active_repo: list[Path] = [auth_repo]
+        gh_patch, github = self._patch_budget_github(lambda: active_repo[0])
 
-        with patch_stack:
+        with patch_stack, gh_patch:
             # 1) run_eval.py already_initialized path: local ledger + local marker intact,
             #    but origin/main ledger-init.json has a DIFFERENT ledger_instance_id -> MUST REFUSE!
             cfg_alr, _ = _write_auth_and_cfg("alr", reg_id="g0-alr-1", attempt=11)
@@ -4676,8 +4693,9 @@ raise SystemExit(int(st["rc"]))
             self.assertFalse((res_dir / "inflight.jsonl").exists())
             self.assertFalse(os.path.lexists(res_marker))
 
-            # 4) Stale refs/remotes/origin/main at --init-ledger (both seq=1 and seq=2):
-            #    Advance bare origin from a separate clone without running git fetch in auth_repo!
+            # 4) GitHub main freshness checks at --init-ledger via BudgetGitHub (zero network):
+            #    4a) Stale local origin/main (even when local bare origin agrees with refs/remotes/origin/main!) ->
+            #        BOTH seq=1 and seq=2 MUST REFUSE with main_ref_stale!
             cfg_stale1, _ = _write_auth_and_cfg("stale1", reg_id="g0-stale-1", attempt=13, commit_on_main=False)
             cfg_stale2, _ = _write_auth_and_cfg(
                 "stale2",
@@ -4687,31 +4705,38 @@ raise SystemExit(int(st["rc"]))
                 priors=[{"authorization_seq": 1, "registration_id": "g0-unfetched-p1"}],
                 commit_on_main=False,
             )
-            pusher = root / "remote-pusher"
-            _git(root, "clone", "-q", str(bare_origin), str(pusher))
-            (pusher / "remote-advance.txt").write_text("ahead\n", encoding="utf-8")
-            _git(pusher, "add", "remote-advance.txt")
-            _git(pusher, "commit", "-m", "advance origin main")
-            _git(pusher, "push", "-q", "origin", "main")
-
+            # Local bare origin and local refs/remotes/origin/main agree on the stale SHA, while GitHub is ahead.
+            self.assertEqual(
+                _git(auth_repo, "rev-parse", "refs/remotes/origin/main"),
+                _git(bare_origin, "rev-parse", "refs/heads/main"),
+            )
+            github.head = "f" * 40
             with self.assertRaisesRegex(
-                self.runner.PreDispatchCheckError, "refs/remotes/origin/main is stale.*git fetch origin main"
+                self.runner.PreDispatchCheckError, "main_ref_stale.*fetch main"
             ):
                 self.run_eval.main(["--config", str(cfg_stale1), "--init-ledger"])
             self.assertFalse((fixed_ledger_root / "reports" / "gate0" / "g0-stale-1").exists())
 
             with self.assertRaisesRegex(
-                self.runner.PreDispatchCheckError, "refs/remotes/origin/main is stale.*git fetch origin main"
+                self.runner.PreDispatchCheckError, "main_ref_stale.*fetch main"
             ):
                 self.run_eval.main(["--config", str(cfg_stale2), "--init-ledger"])
             self.assertFalse((fixed_ledger_root / "reports" / "gate0" / "g0-stale-2").exists())
 
-            # Fetching origin resolves staleness and lets --init-ledger succeed.
-            _git(auth_repo, "fetch", "-q", "origin")
+            #    4b) Unreadable GitHub main head -> MUST REFUSE with main_head_unavailable!
+            github.head = subprocess.CompletedProcess(["gh"], 1, b"", b"network down")
+            with self.assertRaisesRegex(
+                self.runner.PreDispatchCheckError, "main_head_unavailable"
+            ):
+                self.run_eval.main(["--config", str(cfg_stale1), "--init-ledger"])
+            self.assertFalse((fixed_ledger_root / "reports" / "gate0" / "g0-stale-1").exists())
+
+            #    4c) Matching GitHub main head -> --init-ledger SUCCEEDS!
+            github.head = None
             with contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(self.run_eval.main(["--config", str(cfg_stale1), "--init-ledger"]), 0)
 
-            # 5) Real shallow clone at --init-ledger MUST refuse until unshallowed!
+            # 5) Real shallow clone at --init-ledger MUST still refuse until unshallowed!
             shallow_repo = root / "shallow-auth-repo"
             _git(root, "clone", "--depth=1", "-q", f"file://{bare_origin}", str(shallow_repo))
             cfg_sh, _ = _write_auth_and_cfg(
@@ -4721,6 +4746,8 @@ raise SystemExit(int(st["rc"]))
                 commit_on_main=False,
                 use_repo_root=shallow_repo,
             )
+            active_repo[0] = shallow_repo
+            github.head = None
             with self.assertRaisesRegex(
                 self.runner.PreDispatchCheckError, "shallow clone.*git fetch --unshallow"
             ):

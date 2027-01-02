@@ -181,31 +181,6 @@ class DispatchVerificationTarget:
             raise ValueError("allow_current_seq_rows must be a bool")
 
 
-_FORBIDDEN_REMOTE_GIT_CONFIG_KEYS = frozenset(
-    {
-        "core.hookspath",
-        "core.fsmonitor",
-        "core.sshcommand",
-        "core.attributesfile",
-        "core.askpass",
-        "http.sslverify",
-        "http.proxy",
-        "http.extraheader",
-        "http.cookiefile",
-        "remote.origin.uploadpack",
-        "remote.origin.receivepack",
-        "remote.origin.proxy",
-    }
-)
-_FORBIDDEN_REMOTE_GIT_CONFIG_PREFIXES = (
-    "filter.",
-    "replace.",
-    "protocol.",
-    "url.",
-    "uploadpack.",
-)
-
-
 def _safe_git_env() -> dict[str, str]:
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     env.update(
@@ -219,10 +194,62 @@ def _safe_git_env() -> dict[str, str]:
     return env
 
 
-def _safe_git_ls_remote_env() -> dict[str, str]:
-    env = _safe_git_env()
-    env["GIT_ALLOW_PROTOCOL"] = "https:ssh:file"
-    return env
+def _load_budget_validator_module() -> Any:
+    """Load scripts/validate_budget_authorization.py, reusing any already-loaded module instance."""
+    validator_path = (
+        Path(__file__).resolve().parents[2] / "scripts" / "validate_budget_authorization.py"
+    ).resolve()
+    if not validator_path.is_file():
+        raise MainDispatchUnreadableError(
+            f"budget authorization validator missing: {validator_path}"
+        )
+    for mod in list(sys.modules.values()):
+        mod_file = getattr(mod, "__file__", None)
+        if mod_file is not None:
+            try:
+                if Path(mod_file).resolve() == validator_path:
+                    return mod
+            except OSError:
+                continue
+    scripts_dir = validator_path.parent
+    oa_path = (scripts_dir / "owner_approval.py").resolve()
+    oa_mod = None
+    for mod in list(sys.modules.values()):
+        mod_file = getattr(mod, "__file__", None)
+        if mod_file is not None:
+            try:
+                if Path(mod_file).resolve() == oa_path:
+                    oa_mod = mod
+                    break
+            except OSError:
+                continue
+    if oa_mod is None:
+        if not oa_path.is_file():
+            raise MainDispatchUnreadableError(f"owner approval module missing: {oa_path}")
+        oa_spec = importlib.util.spec_from_file_location("owner_approval", oa_path)
+        assert oa_spec is not None and oa_spec.loader is not None
+        oa_mod = importlib.util.module_from_spec(oa_spec)
+        prev, sys.dont_write_bytecode = sys.dont_write_bytecode, True
+        try:
+            sys.modules["owner_approval"] = oa_mod
+            oa_spec.loader.exec_module(oa_mod)
+        finally:
+            sys.dont_write_bytecode = prev
+    else:
+        sys.modules.setdefault("owner_approval", oa_mod)
+
+    vba_spec = importlib.util.spec_from_file_location(
+        "validate_budget_authorization", validator_path
+    )
+    assert vba_spec is not None and vba_spec.loader is not None
+    vba_mod = importlib.util.module_from_spec(vba_spec)
+    prev, sys.dont_write_bytecode = sys.dont_write_bytecode, True
+    try:
+        sys.modules["validate_budget_authorization"] = vba_mod
+        vba_spec.loader.exec_module(vba_mod)
+    finally:
+        sys.dont_write_bytecode = prev
+    return vba_mod
 
 
 def _verify_repo_not_shallow(repo_root: Path) -> None:
@@ -268,166 +295,30 @@ def _verify_repo_not_shallow(repo_root: Path) -> None:
         )
 
 
-def _validate_origin_url(origin_url: str, *, repo_root: Path) -> None:
-    if (
-        not origin_url
-        or "\x00" in origin_url
-        or "\n" in origin_url
-        or "\r" in origin_url
-        or origin_url.startswith("-")
-        or "::" in origin_url
-    ):
-        raise MainDispatchUnreadableError(
-            f"unsafe or unsupported remote 'origin' URL {origin_url!r}; "
-            "configure origin cleanly and run 'git fetch origin main' first"
-        )
-    lower = origin_url.lower()
-    if lower.startswith(("https://", "ssh://", "file://")):
+def _verify_origin_main_fresh(main_commit: str) -> None:
+    """Verify local refs/remotes/origin/main matches live GitHub main head via budget validator."""
+    vba = _load_budget_validator_module()
+    err = vba._main_head_error({main_commit}, MAIN_REF)
+    if err is None:
         return
-    if "://" in origin_url:
-        raise MainDispatchUnreadableError(
-            f"unsupported protocol in remote 'origin' URL {origin_url!r}; "
-            "only https://, ssh://, file://, SCP-style SSH, or local paths are permitted"
-        )
-    if ":" in origin_url:
-        host_part, _, path_part = origin_url.partition(":")
-        if (
-            host_part
-            and path_part
-            and "/" not in host_part
-            and not any(ch.isspace() for ch in origin_url)
-        ):
-            return
-        raise MainDispatchUnreadableError(
-            f"unsafe or unsupported remote 'origin' URL {origin_url!r}; "
-            "configure origin cleanly and run 'git fetch origin main' first"
-        )
-    cand = Path(origin_url)
-    if not cand.is_absolute():
-        cand = repo_root / cand
-    if not cand.exists():
-        raise MainDispatchUnreadableError(
-            f"local remote 'origin' path does not exist: {origin_url!r}; "
-            "configure origin and run 'git fetch origin main' first"
-        )
-
-
-def _verify_origin_git_config_safe(repo_root: Path) -> str:
-    """Reject dangerous local git config overrides and return the sole remote.origin.url."""
-    cfg_res = _run_git_readonly(
-        repo_root, ("config", "--show-scope", "--list", "--null"), text=False
-    )
-    if cfg_res.returncode != 0:
-        raise MainDispatchUnreadableError(
-            f"cannot inspect local git configuration at {repo_root}"
-        )
-    tokens = cfg_res.stdout.split(b"\x00")
-    if tokens and tokens[-1] == b"":
-        tokens = tokens[:-1]
-    if len(tokens) % 2 != 0:
-        raise MainDispatchUnreadableError(
-            f"malformed git config output at {repo_root}"
-        )
-    origin_urls: list[str] = []
-    for idx in range(0, len(tokens), 2):
-        raw_scope = tokens[idx]
-        entry = tokens[idx + 1]
-        nl = entry.find(b"\n")
-        raw_key = entry if nl < 0 else entry[:nl]
-        raw_val = b"" if nl < 0 else entry[nl + 1 :]
-        try:
-            scope = raw_scope.decode("utf-8")
-            key = raw_key.decode("utf-8")
-            val = raw_val.decode("utf-8")
-        except UnicodeDecodeError as exc:
-            raise MainDispatchUnreadableError(
-                f"non-UTF-8 entry in local git configuration at {repo_root}: {exc}"
-            ) from exc
-        if scope == "command":
-            continue
-        key_l = key.lower()
-        if key_l in _FORBIDDEN_REMOTE_GIT_CONFIG_KEYS or any(
-            key_l.startswith(pfx) for pfx in _FORBIDDEN_REMOTE_GIT_CONFIG_PREFIXES
-        ):
-            raise MainDispatchUnreadableError(
-                f"repository contains forbidden local git config override {key!r}"
-            )
-        if key_l == "remote.origin.url":
-            origin_urls.append(val)
-    if len(origin_urls) != 1 or not origin_urls[0]:
-        raise MainDispatchUnreadableError(
-            f"remote 'origin' URL is missing or ambiguous ({len(origin_urls)} entries); "
-            "configure origin and run 'git fetch origin main' first"
-        )
-    origin_url = origin_urls[0]
-    _validate_origin_url(origin_url, repo_root=repo_root)
-    return origin_url
-
-
-def _verify_origin_main_fresh(repo_root: Path, main_commit: str) -> None:
-    """Verify local refs/remotes/origin/main matches remote origin's live refs/heads/main."""
-    _verify_origin_git_config_safe(repo_root)
-    cmd = [
-        "git",
-        "-C",
-        str(repo_root),
-        "-c",
-        "core.hooksPath=" + os.devnull,
-        "-c",
-        "core.fsmonitor=false",
-        "ls-remote",
-        "--refs",
-        "origin",
-        "refs/heads/main",
-    ]
-    try:
-        res = subprocess.run(
-            cmd,
-            env=_safe_git_ls_remote_env(),
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=float(_GIT_COMMAND_TIMEOUT_SECS),
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise MainDispatchUnreadableError(
-            f"cannot verify {MAIN_REF} freshness against remote 'origin': {exc}; "
-            "run 'git fetch origin main' first"
-        ) from exc
-    if res.returncode != 0:
-        detail = (res.stderr or "").strip() or f"exit {res.returncode}"
-        raise MainDispatchUnreadableError(
-            f"cannot verify {MAIN_REF} freshness against remote 'origin' ({detail}); "
-            "run 'git fetch origin main' first"
-        )
-    lines = [ln for ln in res.stdout.splitlines() if ln.strip()]
-    if len(lines) != 1:
-        raise MainDispatchUnreadableError(
-            f"remote 'origin' did not return a unique refs/heads/main commit (got {len(lines)} lines); "
-            "run 'git fetch origin main' first"
-        )
-    parts = lines[0].split("\t")
-    if len(parts) != 2 or not _is_hex_sha1(parts[0]) or parts[1] != "refs/heads/main":
-        raise MainDispatchUnreadableError(
-            f"unexpected git ls-remote output for origin refs/heads/main: {lines[0]!r}; "
-            "run 'git fetch origin main' first"
-        )
-    remote_sha = parts[0]
-    if remote_sha != main_commit:
+    code = err.get("code")
+    msg = err.get("message") or str(err)
+    if code == "main_ref_stale":
         raise MainDispatchMismatchError(
-            f"{MAIN_REF} is stale (local {main_commit}, remote origin refs/heads/main is {remote_sha}); "
-            "run 'git fetch origin main' first"
+            f"{code}: {msg} (run 'git fetch origin main' first)"
         )
+    raise MainDispatchUnreadableError(
+        f"{code}: {msg} (run 'git fetch origin main' first)"
+    )
 
 
 def verify_repo_not_shallow_and_origin_main_fresh(repo_root: Path) -> str:
-    """Verify repo integrity, non-shallow history, and live origin/main freshness."""
+    """Verify repo integrity, non-shallow history, and live GitHub main freshness."""
     repo_p = Path(repo_root)
     _verify_git_repo_integrity(repo_p)
     _verify_repo_not_shallow(repo_p)
     main_commit = _resolve_main_commit(repo_p)
-    _verify_origin_main_fresh(repo_p, main_commit)
+    _verify_origin_main_fresh(main_commit)
     return main_commit
 
 
@@ -1670,7 +1561,7 @@ def verify_main_authorization_series_for_init(
     object_dirs = _verify_git_repo_integrity(repo_p)
     _verify_repo_not_shallow(repo_p)
     main_commit = _resolve_main_commit(repo_p)
-    _verify_origin_main_fresh(repo_p, main_commit)
+    _verify_origin_main_fresh(main_commit)
     tree_cache: dict[str, dict[str, tuple[str, str]]] = {}
     root_tree_oid = _extract_verified_root_tree(repo_p, object_dirs, main_commit, tree_cache)
     auth_docs = _read_and_parse_main_authorizations(
