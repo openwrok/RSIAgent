@@ -1344,70 +1344,10 @@ impl ManagementDispatcher {
     }
 
     async fn report_unconfigured_namespace_non_terminal_jobs(&self) {
-        let Ok(mut session) = self.store.session().await else {
-            return;
-        };
-        let Ok(namespaces) = session.object_namespaces_by_kind("job").await else {
-            return;
-        };
-        let mut by_namespace: BTreeMap<String, BTreeMap<&'static str, usize>> = BTreeMap::new();
-        let mut total_non_terminal = 0_usize;
-        for namespace in namespaces {
-            if self.recovery_namespaces.contains(&namespace) {
-                continue;
-            }
-            let mut cursor = None;
-            let mut seen = 0_usize;
-            let mut counts: BTreeMap<&'static str, usize> = BTreeMap::new();
-            loop {
-                let Ok(rows) = session
-                    .object_rows_page_by_namespace(&namespace, "job", cursor)
-                    .await
-                else {
-                    break;
-                };
-                if rows.is_empty() {
-                    break;
-                }
-                seen += rows.len();
-                for row in &rows {
-                    let Ok(Some(record)) =
-                        evo_storage::decode_management_job_for_recovery(&row.id, &row.body)
-                    else {
-                        continue;
-                    };
-                    let state = record.identity().state;
-                    if is_terminal(state) {
-                        continue;
-                    }
-                    let state_label = match state {
-                        ManagementJobState::Queued => "queued",
-                        ManagementJobState::Running => "running",
-                        ManagementJobState::Draining => "draining",
-                        _ => continue,
-                    };
-                    *counts.entry(state_label).or_insert(0) += 1;
-                    total_non_terminal += 1;
-                }
-                if seen >= 10000 {
-                    break;
-                }
-                cursor = rows.last().map(|row| row.rowid);
-            }
-            if !counts.is_empty() {
-                by_namespace.insert(namespace, counts);
-            }
-        }
-        let _ = session.commit().await;
-        if total_non_terminal > 0 {
-            eprintln!(
-                "{}",
-                serde_json::json!({
-                    "event": "management_recovery_unconfigured_namespace_jobs",
-                    "total_non_terminal": total_non_terminal,
-                    "namespaces": by_namespace,
-                })
-            );
+        if let Some(report) =
+            collect_unconfigured_namespace_job_report(&self.store, &self.recovery_namespaces).await
+        {
+            eprintln!("{report}");
         }
     }
 
@@ -15801,6 +15741,160 @@ print(json.dumps(result,sort_keys=True))
         );
 
         store.close().await;
+    }
+
+    #[tokio::test]
+    async fn unconfigured_namespace_report_counts_database_read_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("unconf-read-err.sqlite3");
+        let store = Store::open(&path).await.unwrap();
+        let recovery_namespaces = BTreeSet::from(["configured-ns".to_owned()]);
+
+        // 1. Real SQLite query error on object_namespaces_by_kind("job").
+        let pool = evo_storage::sqlx::SqlitePool::connect(&format!("sqlite://{}", path.display()))
+            .await
+            .unwrap();
+        evo_storage::sqlx::query("DROP TABLE objects")
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+
+        let dropped_report =
+            collect_unconfigured_namespace_job_report(&store, &recovery_namespaces)
+                .await
+                .expect("read error must emit unconfigured-namespace report");
+        assert_eq!(
+            dropped_report["event"],
+            "management_recovery_unconfigured_namespace_jobs"
+        );
+        assert_eq!(dropped_report["total_non_terminal"], 0);
+        assert_eq!(dropped_report["truncated"], false);
+        assert_eq!(dropped_report["read_errors"], 1);
+        assert_eq!(dropped_report["decode_errors"], 0);
+
+        // 2. Session-open error after store close also reports read_errors == 1.
+        store.close().await;
+        let closed_report = collect_unconfigured_namespace_job_report(&store, &recovery_namespaces)
+            .await
+            .expect("session open error must emit unconfigured-namespace report");
+        assert_eq!(closed_report["total_non_terminal"], 0);
+        assert_eq!(closed_report["truncated"], false);
+        assert_eq!(closed_report["read_errors"], 1);
+        assert_eq!(closed_report["decode_errors"], 0);
+    }
+}
+
+const UNCONFIGURED_NAMESPACE_SCAN_LIMIT: usize = 10_000;
+
+async fn collect_unconfigured_namespace_job_report(
+    store: &Store,
+    recovery_namespaces: &BTreeSet<String>,
+) -> Option<Value> {
+    let mut by_namespace: BTreeMap<String, BTreeMap<&'static str, usize>> = BTreeMap::new();
+    let mut total_non_terminal = 0_usize;
+    let mut truncated = false;
+    let mut read_errors = 0_usize;
+    let mut decode_errors = 0_usize;
+
+    match store.session().await {
+        Err(_) => {
+            read_errors += 1;
+        }
+        Ok(mut session) => {
+            match session.object_namespaces_by_kind("job").await {
+                Err(_) => {
+                    read_errors += 1;
+                }
+                Ok(namespaces) => {
+                    for namespace in namespaces {
+                        if recovery_namespaces.contains(&namespace) {
+                            continue;
+                        }
+                        let mut cursor: Option<(i64, i64)> = None;
+                        let mut seen = 0_usize;
+                        let mut ns_truncated = false;
+                        let mut counts: BTreeMap<&'static str, usize> = BTreeMap::new();
+                        loop {
+                            let rows = match session
+                                .unconfigured_job_rows_page_by_namespace(&namespace, cursor)
+                                .await
+                            {
+                                Ok(rows) => rows,
+                                Err(_) => {
+                                    read_errors += 1;
+                                    break;
+                                }
+                            };
+                            if rows.is_empty() {
+                                break;
+                            }
+                            for (_, row) in &rows {
+                                if seen >= UNCONFIGURED_NAMESPACE_SCAN_LIMIT {
+                                    ns_truncated = true;
+                                    truncated = true;
+                                    break;
+                                }
+                                seen += 1;
+                                match evo_storage::decode_management_job_for_recovery(
+                                    &row.id, &row.body,
+                                ) {
+                                    Err(_) => {
+                                        decode_errors += 1;
+                                        continue;
+                                    }
+                                    Ok(None) => continue,
+                                    Ok(Some(record)) => {
+                                        let identity = record.identity();
+                                        if reconstruct_persisted_job_context(
+                                            &namespace, row, &identity, &row.id,
+                                        )
+                                        .is_err()
+                                        {
+                                            decode_errors += 1;
+                                            continue;
+                                        }
+                                        let state = identity.state;
+                                        if is_terminal(state) {
+                                            continue;
+                                        }
+                                        let state_label = match state {
+                                            ManagementJobState::Queued => "queued",
+                                            ManagementJobState::Running => "running",
+                                            ManagementJobState::Draining => "draining",
+                                            _ => continue,
+                                        };
+                                        *counts.entry(state_label).or_insert(0) += 1;
+                                        total_non_terminal += 1;
+                                    }
+                                }
+                            }
+                            if ns_truncated {
+                                break;
+                            }
+                            cursor = rows.last().map(|(priority, row)| (*priority, row.rowid));
+                        }
+                        if !counts.is_empty() {
+                            by_namespace.insert(namespace, counts);
+                        }
+                    }
+                }
+            }
+            let _ = session.commit().await;
+        }
+    }
+
+    if total_non_terminal > 0 || truncated || read_errors > 0 || decode_errors > 0 {
+        Some(serde_json::json!({
+            "event": "management_recovery_unconfigured_namespace_jobs",
+            "total_non_terminal": total_non_terminal,
+            "namespaces": by_namespace,
+            "truncated": truncated,
+            "read_errors": read_errors,
+            "decode_errors": decode_errors,
+        }))
+    } else {
+        None
     }
 }
 

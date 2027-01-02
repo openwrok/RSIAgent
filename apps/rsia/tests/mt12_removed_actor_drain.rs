@@ -2726,26 +2726,31 @@ async fn seed_formal_step_world_for_cancel(
     let cluster_id = catalog_profile
         .registered_cluster_id_against(&materials, case.task_id())
         .expect("cluster");
-    let control = ConfigProjectionControlV1::registered(
-        "mt12-readd-ctl",
-        ns,
-        "mt12-readd-scope",
-        "mt12-readd-root-budget",
-        formal_executor,
-        formal_grader,
-        formal_worker,
-        "mt12-readd-manifest",
-        vec![ConfigProjectionTaskV1::registered(cluster_id, selector).expect("task")],
-        env_digest.clone(),
-        hash(b"rules"),
-        hash(b"tools"),
-        vec![],
-        1,
-    )
-    .expect("control");
-    register_config_projection_control(&admin, store, control)
-        .await
-        .expect("register control");
+    for control_id in ["mt12-readd-ctl", "mt12-readd-holder-ctl"] {
+        let control = ConfigProjectionControlV1::registered(
+            control_id,
+            ns,
+            "mt12-readd-scope",
+            "mt12-readd-root-budget",
+            formal_executor,
+            formal_grader,
+            formal_worker,
+            "mt12-readd-manifest",
+            vec![
+                ConfigProjectionTaskV1::registered(cluster_id.clone(), selector.clone())
+                    .expect("task"),
+            ],
+            env_digest.clone(),
+            hash(b"rules"),
+            hash(b"tools"),
+            vec![],
+            1,
+        )
+        .expect("control");
+        register_config_projection_control(&admin, store, control)
+            .await
+            .expect("register control");
+    }
 
     let compiler = CompilerInputRequest {
         profile,
@@ -2784,8 +2789,50 @@ async fn seed_formal_step_world_for_cancel(
     (base_req, pricing_version)
 }
 
+async fn wait_job_state_readonly(
+    db_path: &Path,
+    namespace: &str,
+    job_id: &str,
+    expected_state: ManagementJobState,
+    require_optimization_call: bool,
+    require_pending_terminal: bool,
+    timeout: Duration,
+) -> ManagementJobV2 {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if let Some((_, job)) = read_job_row_readonly(db_path, namespace, job_id).await
+            && job.state == expected_state
+            && (!require_optimization_call
+                || job
+                    .optimization
+                    .as_ref()
+                    .is_some_and(|opt| !opt.calls.is_empty()))
+            && (!require_pending_terminal || job.pending_terminal_state.is_some())
+        {
+            return job;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let last = read_job_row_readonly(db_path, namespace, job_id).await;
+    panic!(
+        "job {job_id} in {namespace} did not reach state {expected_state:?} (require_pending_terminal={require_pending_terminal}) within {timeout:?}; last={last:?}"
+    );
+}
+
+/// Verifies that a removed admin token can be re-added under the exact same
+/// `(namespace, actor, role)` with a fresh token to inspect and cancel both a
+/// running and a queued `optimization.step` job without any further model
+/// dispatches, together with an uncanceled positive control proving batch #2
+/// is otherwise dispatched.
+///
+/// Precondition: `ConfigProjection` `optimization.step` runs inside
+/// `OwnedConfigWorkspace`, which requires a non-root effective UID (`euid != 0`;
+/// running as root refuses execution with `optimization_backend_unconfigured`)
+/// and a `0700` data directory (`0600` files).
 #[tokio::test]
 async fn mt12_removed_token_readded_same_actor_role_cancels_with_zero_new_dispatches() {
+    use std::os::unix::fs::MetadataExt;
+
     let client = reqwest::Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(10))
@@ -2793,6 +2840,103 @@ async fn mt12_removed_token_readded_same_actor_role_cancels_with_zero_new_dispat
         .expect("reqwest client");
 
     let scratch = Scratch::new("readd-cancel");
+    let effective_uid = fs::metadata(&scratch.0).expect("scratch metadata").uid();
+    assert_ne!(
+        effective_uid, 0,
+        "optimization.step with ConfigProjection requires a non-root UID (uid 0 yields optimization_backend_unconfigured) and a 0700 data directory; run this test as a non-root user"
+    );
+
+    // -------------------------------------------------------------------------
+    // Positive control: in the exact same seeded optimization.step world without
+    // cancellation, releasing reflection batch #1 deterministically triggers
+    // reflection batch #2 (call #2 arrives at GatedLoopbackReflection).
+    // -------------------------------------------------------------------------
+    {
+        let ctrl_data_dir = scratch.0.join("ctrl-data");
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&ctrl_data_dir)
+            .expect("create ctrl data dir");
+        let ctrl_db = ctrl_data_dir.join("rsia.sqlite3");
+        let ctrl_ns = "mt12-readd-ctrl-ns";
+        let ctrl_agent = "MT12-CTRL-AGENT-TOKEN-----0001";
+        let ctrl_admin = "MT12-CTRL-ADMIN-TOKEN-----0002";
+
+        let ctrl_server = GatedLoopbackReflection::spawn("mt12-readd-ctrl-refl", []);
+        let (ctrl_base_req, _) = {
+            let store = Store::open(&ctrl_db).await.expect("open ctrl store");
+            let seeded = seed_formal_step_world_for_cancel(&store, ctrl_ns, &ctrl_server).await;
+            store.close().await;
+            seeded
+        };
+        harden_data_dir(&ctrl_data_dir);
+
+        let ctrl_log = scratch.0.join("ctrl-serve.stderr");
+        let ctrl_out = scratch.0.join("ctrl-serve.stdout");
+        let mut ctrl_cmd = base_rsia_command(&scratch.0);
+        ctrl_cmd
+            .args([
+                "serve",
+                "--bind",
+                "127.0.0.1:0",
+                "--namespace",
+                ctrl_ns,
+                "--data",
+            ])
+            .arg(&ctrl_db)
+            .env("RSIA_HTTP_TOKEN", ctrl_agent)
+            .env("RSIA_ADMIN_TOKEN", ctrl_admin)
+            .stdout(File::create(&ctrl_out).expect("ctrl stdout"))
+            .stderr(File::create(&ctrl_log).expect("ctrl stderr"));
+        let mut ctrl_serve = ServerChild(ctrl_cmd.spawn().expect("spawn ctrl serve"));
+        let ctrl_base = wait_for_listening_addr(&mut ctrl_serve, &ctrl_log).await;
+
+        let mut req = ctrl_base_req;
+        req["request_key"] = json!("readd-positive-control-step");
+        let resp = client
+            .post(format!("{ctrl_base}/v1/manage/optimization.step"))
+            .bearer_auth(ctrl_admin)
+            .json(&req)
+            .send()
+            .await
+            .expect("submit positive control step");
+        assert_eq!(resp.status().as_u16(), 200);
+        let ctrl_job_id = resp.json::<Value>().await.expect("ctrl job json")["id"]
+            .as_str()
+            .expect("ctrl job id")
+            .to_owned();
+
+        // Batch #1 arrives and blocks on the loopback gate; releasing call #1
+        // without cancellation must dispatch batch #2 (call #2).
+        ctrl_server
+            .wait_for_arrived(1, Duration::from_secs(15))
+            .await;
+        ctrl_server.release_up_to(1);
+        ctrl_server
+            .wait_for_arrived(2, Duration::from_secs(15))
+            .await;
+        ctrl_server.release_up_to(16);
+
+        let (_, ctrl_done) =
+            wait_job_terminal_readonly(&ctrl_db, ctrl_ns, &ctrl_job_id, Duration::from_secs(30))
+                .await;
+        assert_eq!(
+            ctrl_done.state,
+            ManagementJobState::Succeeded,
+            "uncanceled positive control must succeed (check non-root UID & 0700 data dir): {ctrl_done:?}"
+        );
+        assert!(
+            ctrl_server.count() >= 2,
+            "uncanceled optimization.step must dispatch batch #2; count={}",
+            ctrl_server.count()
+        );
+        ctrl_serve.kill_and_wait();
+    }
+
+    // -------------------------------------------------------------------------
+    // Main scenario: deterministic gate via GatedLoopbackReflection + SQLite
+    // Draining concurrency slot invariant (zero timing/size assumptions).
+    // -------------------------------------------------------------------------
     let data_dir = scratch.0.join("data");
     fs::DirBuilder::new()
         .mode(0o700)
@@ -2805,8 +2949,6 @@ async fn mt12_removed_token_readded_same_actor_role_cancels_with_zero_new_dispat
     let tok_admin_old = "MT12-READD-ADMIN-OLD-TOK--0002";
     let tok_admin_new = "MT12-READD-ADMIN-NEW-TOK--0003";
 
-    // Every loopback response returns valid suggestion JSON so an uncanceled
-    // optimization.step immediately dispatches reflection batch #2 after batch #1.
     let server = GatedLoopbackReflection::spawn("mt12-readd-refl", []);
 
     let (base_req, pricing_version) = {
@@ -2815,36 +2957,41 @@ async fn mt12_removed_token_readded_same_actor_role_cancels_with_zero_new_dispat
         store.close().await;
         seeded
     };
-    let blob_digest = ensure_blocker_blob(&db_path, ns);
     harden_data_dir(&data_dir);
 
-    let step_req = |key: &str| {
+    let step_req = |key: &str, control_id: &str| {
         let mut body = base_req.clone();
         body["request_key"] = json!(key);
+        body["development_control_id"] = json!(control_id);
         body
     };
-    let import_req = |key: &str, count: u32| {
-        let sources: Vec<Value> = (0..count)
-            .map(|i| {
-                json!({
-                    "source_id": format!("{key}-src-{i:04}"),
-                    "blob_digest": blob_digest,
-                    "reader": "rsia_trace_v1",
-                })
-            })
-            .collect();
-        json!({
-            "schema_version": "rsia.management.import_register.v1",
-            "request_key": key,
-            "sources": sources,
-        })
+
+    let submit_step = |base_url: &str, token: &str, key: &str, control_id: &str| {
+        let client = client.clone();
+        let url = format!("{base_url}/v1/manage/optimization.step");
+        let body = step_req(key, control_id);
+        let token = token.to_owned();
+        async move {
+            let resp = client
+                .post(url)
+                .bearer_auth(&token)
+                .json(&body)
+                .send()
+                .await
+                .expect("submit optimization.step");
+            assert_eq!(resp.status().as_u16(), 200);
+            let json: Value = resp.json().await.expect("step json");
+            assert_eq!(json["state"], "queued");
+            json["id"].as_str().expect("job id").to_owned()
+        }
     };
 
     // -------------------------------------------------------------------------
-    // serve #1: original admin token occupies the sole 1/1 slot with a
-    // zero-budget import.register blocker (blk1), queues a second zero-budget
-    // import.register blocker (blk2) plus target_running and target_queued,
-    // then crashes without opening any budget call.
+    // serve #1: original admin submits slot_holder and waits deterministically
+    // for call #1 to arrive and block on GatedLoopbackReflection (holding the
+    // sole 1/1 ConcurrentManagementDispatch slot). While slot_holder is parked
+    // at call #1, admin submits target_a and target_b; both are guaranteed to
+    // remain Queued (generation == 0) across serve #1 kill.
     // -------------------------------------------------------------------------
     let log1 = scratch.0.join("serve1.stderr");
     let out1 = scratch.0.join("serve1.stdout");
@@ -2865,105 +3012,92 @@ async fn mt12_removed_token_readded_same_actor_role_cancels_with_zero_new_dispat
     let mut serve1 = ServerChild(cmd1.spawn().expect("spawn serve1"));
     let base1 = wait_for_listening_addr(&mut serve1, &log1).await;
 
-    let mut captured_blk1 = false;
-    for attempt in 0..3_u32 {
-        let blk1_resp = client
-            .post(format!("{base1}/v1/manage/import.register"))
-            .bearer_auth(tok_admin_old)
-            .json(&import_req(&format!("readd-import-blk-1-{attempt}"), 200))
-            .send()
-            .await
-            .expect("submit blk1");
-        assert_eq!(blk1_resp.status().as_u16(), 200);
-        let blk1_body: Value = blk1_resp.json().await.expect("blk1 json");
-        let blk1_id = blk1_body["id"].as_str().expect("blk1 id").to_owned();
+    let slot_holder_id = submit_step(
+        &base1,
+        tok_admin_old,
+        "readd-slot-holder",
+        "mt12-readd-holder-ctl",
+    )
+    .await;
+    server.wait_for_arrived(1, Duration::from_secs(15)).await;
 
-        let claim_deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < claim_deadline {
-            match read_job_row_readonly(&db_path, ns, &blk1_id).await {
-                Some((_, job)) if job.state == ManagementJobState::Running => {
-                    captured_blk1 = true;
-                    break;
-                }
-                Some((_, job)) if job.state == ManagementJobState::Queued => {
-                    tokio::time::sleep(Duration::from_millis(2)).await;
-                }
-                None => tokio::time::sleep(Duration::from_millis(2)).await,
-                Some(_) => break,
-            }
-        }
-        if captured_blk1 {
-            break;
-        }
-    }
-    assert!(
-        captured_blk1,
-        "failed to capture running import.register blocker slot on serve #1"
+    let target_a_id = submit_step(&base1, tok_admin_old, "readd-tgt-a", "mt12-readd-ctl").await;
+    let target_b_id = submit_step(&base1, tok_admin_old, "readd-tgt-b", "mt12-readd-ctl").await;
+
+    // Cancel slot_holder while parked at call #1, then release call #1 while
+    // serve #1 is still alive (without reconciling call #1 yet). slot_holder
+    // writes its closing step_completed fact and parks in Draining with its
+    // unreconciled call #1, keeping the 1/1 ConcurrentManagementDispatch slot
+    // locked across serve #2 while ensuring ConcurrentOptimizationJob closes
+    // cleanly as soon as call #1 is reconciled on serve #3.
+    let holder_cancel = client
+        .post(format!("{base1}/v1/manage/jobs/{slot_holder_id}/cancel"))
+        .bearer_auth(tok_admin_old)
+        .json(&json!({}))
+        .send()
+        .await
+        .expect("cancel slot_holder on serve1");
+    assert_eq!(holder_cancel.status().as_u16(), 200);
+    let _ = wait_job_state_readonly(
+        &db_path,
+        ns,
+        &slot_holder_id,
+        ManagementJobState::Draining,
+        true,
+        false,
+        Duration::from_secs(15),
+    )
+    .await;
+    server.release_up_to(1);
+    let draining_holder = wait_job_state_readonly(
+        &db_path,
+        ns,
+        &slot_holder_id,
+        ManagementJobState::Draining,
+        true,
+        true,
+        Duration::from_secs(15),
+    )
+    .await;
+    let holder_open_call_id = draining_holder
+        .optimization
+        .as_ref()
+        .expect("holder optimization progress")
+        .calls[0]
+        .call_id
+        .clone();
+    assert_eq!(
+        server.count(),
+        1,
+        "canceled slot_holder must not dispatch batch #2"
     );
-
-    let mut blk2_ids = Vec::new();
-    for key in ["readd-import-blk-2a", "readd-import-blk-2b"] {
-        let resp = client
-            .post(format!("{base1}/v1/manage/import.register"))
-            .bearer_auth(tok_admin_old)
-            .json(&import_req(key, 200))
-            .send()
-            .await
-            .expect("submit blk2");
-        assert_eq!(resp.status().as_u16(), 200);
-        let body: Value = resp.json().await.expect("blk2 json");
-        assert_eq!(body["state"], "queued");
-        blk2_ids.push(body["id"].as_str().expect("blk2 id").to_owned());
-    }
-
-    let submit_step = |base_url: &str, token: &str, key: &str| {
-        let client = client.clone();
-        let url = format!("{base_url}/v1/manage/optimization.step");
-        let body = step_req(key);
-        let token = token.to_owned();
-        async move {
-            let resp = client
-                .post(url)
-                .bearer_auth(&token)
-                .json(&body)
-                .send()
-                .await
-                .expect("submit optimization.step");
-            assert_eq!(resp.status().as_u16(), 200);
-            let json: Value = resp.json().await.expect("step json");
-            assert_eq!(json["state"], "queued");
-            json["id"].as_str().expect("job id").to_owned()
-        }
-    };
-
-    let target_running_id = submit_step(&base1, tok_admin_old, "readd-tgt-running").await;
-    let target_queued_id = submit_step(&base1, tok_admin_old, "readd-tgt-queued").await;
 
     serve1.kill_and_wait();
     drop(serve1);
 
-    for (label, id) in [
-        ("blk2a", &blk2_ids[0]),
-        ("blk2b", &blk2_ids[1]),
-        ("target_running", &target_running_id),
-        ("target_queued", &target_queued_id),
-    ] {
+    let (_, persisted_holder) = read_job_row_readonly(&db_path, ns, &slot_holder_id)
+        .await
+        .expect("persisted slot_holder");
+    assert_eq!(persisted_holder.state, ManagementJobState::Draining);
+    assert!(persisted_holder.pending_terminal_state.is_some());
+    for (label, id) in [("target_a", &target_a_id), ("target_b", &target_b_id)] {
         let (_, persisted) = read_job_row_readonly(&db_path, ns, id)
             .await
             .unwrap_or_else(|| panic!("missing persisted {label} job {id}"));
         assert_eq!(
             persisted.state,
             ManagementJobState::Queued,
-            "{label} must stay Queued across serve #1 kill"
+            "{label} must stay Queued while slot_holder is gated at call #1 and Draining"
         );
         assert_eq!(persisted.generation, 0);
     }
 
     // -------------------------------------------------------------------------
-    // serve #2: remove RSIA_ADMIN_TOKEN (only Agent remains). Startup logs the
-    // unconfigured actor's non-terminal jobs; old token gets 401; blk2 holds
-    // the 1/1 slot with zero budget calls while both optimization targets stay
-    // Queued.
+    // serve #2: remove RSIA_ADMIN_TOKEN (only Agent remains). Startup logs all
+    // three unconfigured-actor jobs; slot_holder stays Draining (unreconciled
+    // call #1), keeping the sole 1/1 ConcurrentManagementDispatch slot locked
+    // in SQLite so neither target_a nor target_b can be claimed regardless of
+    // host speed; old token gets 401.
     // -------------------------------------------------------------------------
     let log2 = scratch.0.join("serve2.stderr");
     let out2 = scratch.0.join("serve2.stdout");
@@ -2984,36 +3118,24 @@ async fn mt12_removed_token_readded_same_actor_role_cancels_with_zero_new_dispat
     let base2 = wait_for_listening_addr(&mut serve2, &log2).await;
 
     let logged_events = stderr_json_events(&log2, "management_recovery_unconfigured_actor_job");
-    let logged_running_entry = logged_events
-        .iter()
-        .find(|entry| entry["job_id"] == target_running_id)
-        .expect("target_running_id must appear in serve2 stderr JSON log");
-    assert_eq!(logged_running_entry["namespace"], ns);
-    assert_eq!(logged_running_entry["owner_actor"], "service-admin");
-    assert_eq!(logged_running_entry["owner_role"], "admin");
-    assert_eq!(logged_running_entry["operation"], "optimization.step");
-    assert_eq!(logged_running_entry["state"], "queued");
-    let logged_running_id = logged_running_entry["job_id"]
-        .as_str()
-        .expect("job_id str")
-        .to_owned();
-
-    let logged_queued_entry = logged_events
-        .iter()
-        .find(|entry| entry["job_id"] == target_queued_id)
-        .expect("target_queued_id must appear in serve2 stderr JSON log");
-    assert_eq!(logged_queued_entry["namespace"], ns);
-    assert_eq!(logged_queued_entry["owner_actor"], "service-admin");
-    assert_eq!(logged_queued_entry["owner_role"], "admin");
-    assert_eq!(logged_queued_entry["operation"], "optimization.step");
-    assert_eq!(logged_queued_entry["state"], "queued");
-    let logged_queued_id = logged_queued_entry["job_id"]
-        .as_str()
-        .expect("job_id str")
-        .to_owned();
+    for (job_id, expected_state) in [
+        (&slot_holder_id, "draining"),
+        (&target_a_id, "queued"),
+        (&target_b_id, "queued"),
+    ] {
+        let entry = logged_events
+            .iter()
+            .find(|entry| entry["job_id"] == job_id.as_str())
+            .unwrap_or_else(|| panic!("missing {job_id} in serve2 stderr log: {logged_events:?}"));
+        assert_eq!(entry["namespace"], ns);
+        assert_eq!(entry["owner_actor"], "service-admin");
+        assert_eq!(entry["owner_role"], "admin");
+        assert_eq!(entry["operation"], "optimization.step");
+        assert_eq!(entry["state"], expected_state);
+    }
 
     let old_status_401 = client
-        .get(format!("{base2}/v1/manage/jobs/{logged_running_id}"))
+        .get(format!("{base2}/v1/manage/jobs/{target_a_id}"))
         .bearer_auth(tok_admin_old)
         .send()
         .await
@@ -3025,31 +3147,95 @@ async fn mt12_removed_token_readded_same_actor_role_cancels_with_zero_new_dispat
 
     assert_eq!(
         server.count(),
-        0,
-        "blk2 must hold serve #2 without dispatching any optimization call"
+        1,
+        "Draining slot_holder must keep serve #2 at zero new model dispatches"
     );
-    for (label, id) in [
-        ("target_running", &logged_running_id),
-        ("target_queued", &logged_queued_id),
-    ] {
+    for (label, id) in [("target_a", &target_a_id), ("target_b", &target_b_id)] {
         let (_, persisted) = read_job_row_readonly(&db_path, ns, id)
             .await
             .unwrap_or_else(|| panic!("missing persisted {label} job {id} after serve #2"));
         assert_eq!(
             persisted.state,
             ManagementJobState::Queued,
-            "{label} must remain Queued after serve #2"
+            "{label} must remain Queued while slot_holder is Draining"
         );
         assert_eq!(persisted.generation, 0);
     }
 
     // -------------------------------------------------------------------------
-    // serve #3: re-add the same (namespace, service-admin, Admin) identity with
-    // a freshly rotated token (tok_admin_new). blk2 reconciles immediately with
-    // zero budget calls; target_running claims the 1/1 slot and pauses at call
-    // #1 (reflection batch #1) while target_queued stays Queued. Query returns
-    // 200 and cancel succeeds for both; releasing batch #1 ends both jobs in
-    // Cancelled with zero new dispatches (batch #2 and target_queued never fire).
+    // serve #3a: re-add (namespace, service-admin, Admin) with fresh token
+    // tok_admin_new and reconcile slot_holder's open budget call, then restart
+    // into serve #3 so startup recovery immediately closes slot_holder
+    // (Draining -> Blocked) without waiting on the 20s reconciliation timer.
+    // -------------------------------------------------------------------------
+    let log3a = scratch.0.join("serve3a.stderr");
+    let out3a = scratch.0.join("serve3a.stdout");
+    let mut cmd3a = base_rsia_command(&scratch.0);
+    cmd3a
+        .args([
+            "serve",
+            "--bind",
+            "127.0.0.1:0",
+            "--namespace",
+            ns,
+            "--data",
+        ])
+        .arg(&db_path)
+        .env("RSIA_HTTP_TOKEN", tok_agent)
+        .env("RSIA_ADMIN_TOKEN", tok_admin_new)
+        .stdout(File::create(&out3a).expect("stdout3a"))
+        .stderr(File::create(&log3a).expect("stderr3a"));
+    let mut serve3a = ServerChild(cmd3a.spawn().expect("spawn serve3a"));
+    let base3a = wait_for_listening_addr(&mut serve3a, &log3a).await;
+
+    assert!(
+        stderr_json_events(&log3a, "management_recovery_unconfigured_actor_job").is_empty(),
+        "restored identity must not emit unconfigured_actor_job events"
+    );
+
+    let holder_rec_resp = client
+        .post(format!("{base3a}/v1/manage/budget.call.reconcile"))
+        .bearer_auth(tok_admin_new)
+        .json(&json!({
+            "schema_version": "rsia.management.budget_call_reconcile.v1",
+            "request_key": "mt12-readd-reconcile-holder-1",
+            "billing_scope": "mt12-readd-scope",
+            "call_id": holder_open_call_id,
+            "provider_request_id": "mt12-readd-holder-prov-1",
+            "usage_record_id": "mt12-readd-holder-usage-1",
+            "output_digest": Value::Null,
+            "amount_micros": 0,
+            "currency": "USD",
+            "pricing_version": pricing_version,
+        }))
+        .send()
+        .await
+        .expect("reconcile holder open call");
+    assert_eq!(holder_rec_resp.status().as_u16(), 200);
+    let holder_rec_job_id = holder_rec_resp
+        .json::<Value>()
+        .await
+        .expect("holder rec json")["id"]
+        .as_str()
+        .expect("holder rec id")
+        .to_owned();
+    let (_, holder_rec_done) =
+        wait_job_terminal_readonly(&db_path, ns, &holder_rec_job_id, Duration::from_secs(10)).await;
+    assert_eq!(
+        holder_rec_done.state,
+        ManagementJobState::Succeeded,
+        "{holder_rec_done:?}"
+    );
+    serve3a.kill_and_wait();
+    drop(serve3a);
+
+    // -------------------------------------------------------------------------
+    // serve #3: slot_holder closes immediately to Blocked, releasing the 1/1
+    // slot. Exactly one of {target_a, target_b} claims the slot and blocks at
+    // call #2 (reflection batch #1) while the other remains Queued. Query and
+    // cancel both with tok_admin_new; releasing call #2 ends both in terminal
+    // states with zero additional dispatches (batch #2 and queued target never
+    // fire).
     // -------------------------------------------------------------------------
     let log3 = scratch.0.join("serve3.stderr");
     let out3 = scratch.0.join("serve3.stdout");
@@ -3070,14 +3256,56 @@ async fn mt12_removed_token_readded_same_actor_role_cancels_with_zero_new_dispat
     let mut serve3 = ServerChild(cmd3.spawn().expect("spawn serve3"));
     let base3 = wait_for_listening_addr(&mut serve3, &log3).await;
 
-    // Identity is back in config -> zero unconfigured_actor_job log lines.
     assert!(
         stderr_json_events(&log3, "management_recovery_unconfigured_actor_job").is_empty(),
-        "restored identity must not emit unconfigured_actor_job events"
+        "restored identity must not emit unconfigured_actor_job events on serve3"
     );
 
-    // Wait for target_running to claim the 1/1 slot and pause at batch #1 (call #1).
-    server.wait_for_arrived(1, Duration::from_secs(15)).await;
+    let (_, holder_terminal) =
+        wait_job_terminal_readonly(&db_path, ns, &slot_holder_id, Duration::from_secs(15)).await;
+    assert_eq!(
+        holder_terminal.state,
+        ManagementJobState::Blocked,
+        "{holder_terminal:?}"
+    );
+
+    // Wait deterministically for one target to claim the freed slot and block
+    // at reflection batch #1 (call #2 on the shared loopback server).
+    server.wait_for_arrived(2, Duration::from_secs(15)).await;
+
+    // Inspect both targets via the restored admin token and identify whichever
+    // one claimed the slot (Running) and whichever stayed Queued.
+    let mut logged_running_id = None;
+    let mut logged_queued_id = None;
+    for candidate_id in [&target_a_id, &target_b_id] {
+        let status = client
+            .get(format!("{base3}/v1/manage/jobs/{candidate_id}"))
+            .bearer_auth(tok_admin_new)
+            .send()
+            .await
+            .expect("new token status target");
+        assert_eq!(status.status().as_u16(), 200);
+        let view: Value = status.json().await.expect("target view json");
+        assert_eq!(view["owner_actor"], "service-admin");
+        assert_eq!(view["owner_role"], "admin");
+        match view["state"].as_str() {
+            Some("running") => {
+                assert!(
+                    logged_running_id.replace(candidate_id.clone()).is_none(),
+                    "at most one optimization.step may be running at call #2"
+                );
+            }
+            Some("queued") => {
+                assert!(
+                    logged_queued_id.replace(candidate_id.clone()).is_none(),
+                    "at most one target may remain queued at call #2"
+                );
+            }
+            other => panic!("unexpected state for {candidate_id} at call #2: {other:?} ({view})"),
+        }
+    }
+    let logged_running_id = logged_running_id.expect("one target must be Running at call #2");
+    let logged_queued_id = logged_queued_id.expect("one target must stay Queued at call #2");
 
     // Old token remains rejected (401).
     let old_401 = client
@@ -3088,19 +3316,7 @@ async fn mt12_removed_token_readded_same_actor_role_cancels_with_zero_new_dispat
         .expect("old token on serve3");
     assert_eq!(old_401.status().as_u16(), 401);
 
-    // New token queries Queued job -> 200, cancels -> 200.
-    let q_status = client
-        .get(format!("{base3}/v1/manage/jobs/{logged_queued_id}"))
-        .bearer_auth(tok_admin_new)
-        .send()
-        .await
-        .expect("new token status queued");
-    assert_eq!(q_status.status().as_u16(), 200);
-    let q_view: Value = q_status.json().await.expect("queued view json");
-    assert_eq!(q_view["state"], "queued");
-    assert_eq!(q_view["owner_actor"], "service-admin");
-    assert_eq!(q_view["owner_role"], "admin");
-
+    // Cancel the Queued target first and wait deterministically for Cancelled.
     let q_cancel = client
         .post(format!("{base3}/v1/manage/jobs/{logged_queued_id}/cancel"))
         .bearer_auth(tok_admin_new)
@@ -3111,20 +3327,19 @@ async fn mt12_removed_token_readded_same_actor_role_cancels_with_zero_new_dispat
     assert_eq!(q_cancel.status().as_u16(), 200);
     let q_cancel_view: Value = q_cancel.json().await.expect("cancel queued json");
     assert_eq!(q_cancel_view["cancel_requested"], true);
+    let (_, q_terminal) =
+        wait_job_terminal_readonly(&db_path, ns, &logged_queued_id, Duration::from_secs(15)).await;
+    assert_eq!(
+        q_terminal.state,
+        ManagementJobState::Cancelled,
+        "{q_terminal:?}"
+    );
+    assert!(q_terminal.cancel_requested);
 
-    // New token queries Running job -> 200, cancels -> 200.
-    let r_status = client
-        .get(format!("{base3}/v1/manage/jobs/{logged_running_id}"))
-        .bearer_auth(tok_admin_new)
-        .send()
-        .await
-        .expect("new token status running");
-    assert_eq!(r_status.status().as_u16(), 200);
-    let r_view: Value = r_status.json().await.expect("running view json");
-    assert_eq!(r_view["state"], "running");
-    assert_eq!(r_view["owner_actor"], "service-admin");
-    assert_eq!(r_view["owner_role"], "admin");
-
+    // Cancel the Running target (parked at call #2), wait deterministically for
+    // Draining with its open budget call recorded, reconcile that call, then
+    // release call #2 so the live worker settles to Blocked without issuing
+    // reflection batch #2.
     let r_cancel = client
         .post(format!("{base3}/v1/manage/jobs/{logged_running_id}/cancel"))
         .bearer_auth(tok_admin_new)
@@ -3137,16 +3352,18 @@ async fn mt12_removed_token_readded_same_actor_role_cancels_with_zero_new_dispat
     assert_eq!(r_cancel_view["cancel_requested"], true);
 
     let dispatches_at_cancel = server.count();
-    assert_eq!(dispatches_at_cancel, 1);
+    assert_eq!(dispatches_at_cancel, 2);
 
-    // Cancelling an in-flight optimization.step transitions its already-dispatched
-    // budget call to Uncertain. Reconcile that open call via the restored admin
-    // token before releasing call #1 so the worker settles immediately to its
-    // terminal state without dispatching reflection batch #2, while target_queued
-    // settles directly to Cancelled with zero dispatches.
-    let (_, draining_job) = read_job_row_readonly(&db_path, ns, &logged_running_id)
-        .await
-        .expect("draining running job");
+    let draining_job = wait_job_state_readonly(
+        &db_path,
+        ns,
+        &logged_running_id,
+        ManagementJobState::Draining,
+        true,
+        false,
+        Duration::from_secs(15),
+    )
+    .await;
     let uncertain_call_id = draining_job
         .optimization
         .as_ref()
@@ -3159,11 +3376,11 @@ async fn mt12_removed_token_readded_same_actor_role_cancels_with_zero_new_dispat
         .bearer_auth(tok_admin_new)
         .json(&json!({
             "schema_version": "rsia.management.budget_call_reconcile.v1",
-            "request_key": "mt12-readd-reconcile-call-1",
+            "request_key": "mt12-readd-reconcile-call-2",
             "billing_scope": "mt12-readd-scope",
             "call_id": uncertain_call_id,
-            "provider_request_id": "mt12-readd-reconciled-prov-1",
-            "usage_record_id": "mt12-readd-reconciled-usage-1",
+            "provider_request_id": "mt12-readd-reconciled-prov-2",
+            "usage_record_id": "mt12-readd-reconciled-usage-2",
             "output_digest": Value::Null,
             "amount_micros": 0,
             "currency": "USD",
@@ -3185,7 +3402,7 @@ async fn mt12_removed_token_readded_same_actor_role_cancels_with_zero_new_dispat
         "{rec_done:?}"
     );
 
-    server.release_up_to(1);
+    server.release_up_to(2);
     let (_, r_terminal) =
         wait_job_terminal_readonly(&db_path, ns, &logged_running_id, Duration::from_secs(30)).await;
     assert_eq!(
@@ -3194,20 +3411,6 @@ async fn mt12_removed_token_readded_same_actor_role_cancels_with_zero_new_dispat
         "{r_terminal:?}"
     );
     assert!(r_terminal.cancel_requested);
-    let (_, q_terminal) =
-        wait_job_terminal_readonly(&db_path, ns, &logged_queued_id, Duration::from_secs(15)).await;
-    assert_eq!(
-        q_terminal.state,
-        ManagementJobState::Cancelled,
-        "{q_terminal:?}"
-    );
-    assert!(q_terminal.cancel_requested);
-    tokio::time::sleep(Duration::from_millis(250)).await;
-    assert_eq!(
-        server.count(),
-        dispatches_at_cancel,
-        "no new model dispatches may occur after cancel"
-    );
 
     for (job_id, expected_state) in [
         (&logged_running_id, "blocked"),
@@ -3224,6 +3427,12 @@ async fn mt12_removed_token_readded_same_actor_role_cancels_with_zero_new_dispat
         assert_eq!(final_json["state"], expected_state, "{final_json}");
         assert_eq!(final_json["cancel_requested"], true, "{final_json}");
     }
+
+    assert_eq!(
+        server.count(),
+        dispatches_at_cancel,
+        "no new model dispatches may occur after cancel"
+    );
 
     serve3.kill_and_wait();
 }
@@ -3656,6 +3865,9 @@ async fn mt12_unconfigured_namespaces_reported_in_single_stderr_json_line_withou
                 orphan_q_ns: { "queued": 2 }
             })
         );
+        assert_eq!(summary_events[0]["truncated"], false);
+        assert_eq!(summary_events[0]["read_errors"], 0);
+        assert_eq!(summary_events[0]["decode_errors"], 0);
 
         let (_, cfg_done) =
             wait_job_terminal_readonly(&db_path, cfg_ns, &cfg_job_id, Duration::from_secs(15))
@@ -3830,6 +4042,322 @@ async fn mt12_unconfigured_namespaces_reported_in_single_stderr_json_line_withou
                 }
             })
         );
+        assert_eq!(summary_events[0]["truncated"], false);
+        assert_eq!(summary_events[0]["read_errors"], 0);
+        assert_eq!(summary_events[0]["decode_errors"], 1);
+        serve.kill_and_wait();
+    }
+
+    // Helper for fast transactional seeding of unconfigured-namespace job rows.
+    async fn insert_bulk_unconfigured_jobs(
+        db_path: &Path,
+        ns: &str,
+        owner: &str,
+        specs: &[(String, &str, u64)],
+    ) {
+        let now_secs = evo_core::now().expect("now");
+        let payload_digest = hash(b"bulk-unconf-payload");
+        let mut conn = SqliteConnection::connect_with(
+            &SqliteConnectOptions::new()
+                .filename(db_path)
+                .read_only(false),
+        )
+        .await
+        .expect("connect rw");
+        let mut tx = conn.begin().await.expect("begin tx");
+        for (req_key, state, generation) in specs {
+            let job_id = format!(
+                "management-job-{}",
+                &hash(format!("{ns}\0{req_key}").as_bytes())[..24]
+            );
+            let input_id = format!(
+                "management-input-{}",
+                &hash(format!("{ns}\0{req_key}").as_bytes())[..24]
+            );
+            let lease_token = if *state == "running" {
+                Value::String(hash(format!("lease-{req_key}").as_bytes()))
+            } else {
+                Value::Null
+            };
+            let body = json!({
+                "id": job_id,
+                "schema_version": "rsia.management_job.v2",
+                "operation": "backup.create",
+                "request_key": req_key,
+                "payload_digest": payload_digest,
+                "owner_actor": owner,
+                "owner_role": "admin",
+                "state": state,
+                "step": if *state == "succeeded" { "succeeded" } else { "claimed" },
+                "private_input_ref": input_id,
+                "result": Value::Null,
+                "error_code": Value::Null,
+                "cancel_requested": false,
+                "lease_token": lease_token,
+                "lease_until": now_secs + 60,
+                "generation": generation,
+                "diagnostics": [],
+                "created_at": now_secs,
+            })
+            .to_string();
+            sqlx::query("INSERT INTO objects(namespace,kind,id,owner,body) VALUES(?,?,?,?,?)")
+                .bind(ns)
+                .bind("job")
+                .bind(&job_id)
+                .bind(owner)
+                .bind(body)
+                .execute(&mut *tx)
+                .await
+                .expect("insert bulk job");
+        }
+        tx.commit().await.expect("commit bulk tx");
+        conn.close().await.expect("close rw");
+    }
+
+    // -------------------------------------------------------------------------
+    // Case 3: Multi-page pagination (> 64 rows; 150 non-terminal jobs spanning
+    // 3 pages of 64) must count every page without stopping at page 1.
+    // -------------------------------------------------------------------------
+    {
+        let scratch = Scratch::new("unconf-ns-paginated");
+        let data_dir = scratch.0.join("data");
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&data_dir)
+            .expect("create data dir");
+        let db_path = data_dir.join("rsia.sqlite3");
+
+        let cfg_ns = "ns-cfg-page";
+        let orphan_page_ns = "ns-orphan-page";
+        {
+            let store = Store::open(&db_path).await.expect("open store");
+            let mut session = store.session().await.expect("wm session");
+            for ns_name in [cfg_ns, orphan_page_ns] {
+                let ctx = Context::new(ns_name, "wm-admin", Role::Admin).expect("wm ctx");
+                session
+                    .bump_watermark(&ctx, &hash(ns_name.as_bytes()))
+                    .await
+                    .expect("bump wm");
+            }
+            session.commit().await.expect("commit wm");
+            store.close().await;
+        }
+        let mut specs = Vec::with_capacity(150);
+        for i in 0..70 {
+            specs.push((format!("page-q-{i:04}"), "queued", 0));
+        }
+        for i in 0..50 {
+            specs.push((format!("page-r-{i:04}"), "running", 1));
+        }
+        for i in 0..30 {
+            specs.push((format!("page-d-{i:04}"), "draining", 1));
+        }
+        insert_bulk_unconfigured_jobs(&db_path, orphan_page_ns, "page-admin", &specs).await;
+        harden_data_dir(&data_dir);
+
+        let log = scratch.0.join("serve.stderr");
+        let out = scratch.0.join("serve.stdout");
+        let mut cmd = base_rsia_command(&scratch.0);
+        cmd.args([
+            "serve",
+            "--bind",
+            "127.0.0.1:0",
+            "--namespace",
+            cfg_ns,
+            "--data",
+        ])
+        .arg(&db_path)
+        .env("RSIA_HTTP_TOKEN", "MT12-UNCONF-PAGE-AGENT-001")
+        .stdout(File::create(&out).expect("stdout"))
+        .stderr(File::create(&log).expect("stderr"));
+        let mut serve = ServerChild(cmd.spawn().expect("spawn serve"));
+        let _base = wait_for_listening_addr(&mut serve, &log).await;
+
+        let summary_events =
+            stderr_json_events(&log, "management_recovery_unconfigured_namespace_jobs");
+        assert_eq!(summary_events.len(), 1, "{summary_events:?}");
+        assert_eq!(summary_events[0]["total_non_terminal"], 150);
+        assert_eq!(
+            summary_events[0]["namespaces"],
+            json!({
+                orphan_page_ns: {
+                    "draining": 30,
+                    "queued": 70,
+                    "running": 50,
+                }
+            })
+        );
+        assert_eq!(summary_events[0]["truncated"], false);
+        assert_eq!(summary_events[0]["read_errors"], 0);
+        assert_eq!(summary_events[0]["decode_errors"], 0);
+        serve.kill_and_wait();
+    }
+
+    // -------------------------------------------------------------------------
+    // Case 4: Truncation (> 10,000 rows) + non-terminal priority: 10,060 older
+    // terminal rows precede 5 newest non-terminal rows. The scan prioritizes
+    // non-terminal rows first so all 5 newest non-terminal jobs are reported
+    // AND sets truncated: true on the single JSON summary line.
+    // -------------------------------------------------------------------------
+    {
+        let scratch = Scratch::new("unconf-ns-truncated");
+        let data_dir = scratch.0.join("data");
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&data_dir)
+            .expect("create data dir");
+        let db_path = data_dir.join("rsia.sqlite3");
+
+        let cfg_ns = "ns-cfg-trunc";
+        let orphan_trunc_ns = "ns-orphan-trunc";
+        {
+            let store = Store::open(&db_path).await.expect("open store");
+            let mut session = store.session().await.expect("wm session");
+            for ns_name in [cfg_ns, orphan_trunc_ns] {
+                let ctx = Context::new(ns_name, "wm-admin", Role::Admin).expect("wm ctx");
+                session
+                    .bump_watermark(&ctx, &hash(ns_name.as_bytes()))
+                    .await
+                    .expect("bump wm");
+            }
+            session.commit().await.expect("commit wm");
+            store.close().await;
+        }
+        let mut specs = Vec::with_capacity(10_065);
+        for i in 0..10_060 {
+            specs.push((format!("old-term-{i:05}"), "succeeded", 1));
+        }
+        for i in 0..3 {
+            specs.push((format!("new-queued-{i:02}"), "queued", 0));
+        }
+        for i in 0..2 {
+            specs.push((format!("new-running-{i:02}"), "running", 1));
+        }
+        insert_bulk_unconfigured_jobs(&db_path, orphan_trunc_ns, "trunc-admin", &specs).await;
+        harden_data_dir(&data_dir);
+
+        let log = scratch.0.join("serve.stderr");
+        let out = scratch.0.join("serve.stdout");
+        let mut cmd = base_rsia_command(&scratch.0);
+        cmd.args([
+            "serve",
+            "--bind",
+            "127.0.0.1:0",
+            "--namespace",
+            cfg_ns,
+            "--data",
+        ])
+        .arg(&db_path)
+        .env("RSIA_HTTP_TOKEN", "MT12-UNCONF-TRUNC-AGENT-01")
+        .stdout(File::create(&out).expect("stdout"))
+        .stderr(File::create(&log).expect("stderr"));
+        let mut serve = ServerChild(cmd.spawn().expect("spawn serve"));
+        let _base = wait_for_listening_addr(&mut serve, &log).await;
+
+        let summary_events =
+            stderr_json_events(&log, "management_recovery_unconfigured_namespace_jobs");
+        assert_eq!(summary_events.len(), 1, "{summary_events:?}");
+        assert_eq!(summary_events[0]["total_non_terminal"], 5);
+        assert_eq!(
+            summary_events[0]["namespaces"],
+            json!({
+                orphan_trunc_ns: {
+                    "queued": 3,
+                    "running": 2,
+                }
+            })
+        );
+        assert_eq!(summary_events[0]["truncated"], true);
+        assert_eq!(summary_events[0]["read_errors"], 0);
+        assert_eq!(summary_events[0]["decode_errors"], 0);
+        serve.kill_and_wait();
+    }
+
+    // -------------------------------------------------------------------------
+    // Case 5: Corrupt-only unconfigured namespace (0 valid non-terminal jobs,
+    // 2 corrupt management-job rows) still emits the single summary JSON line
+    // reporting decode_errors == 2 instead of silently swallowing the failures.
+    // -------------------------------------------------------------------------
+    {
+        let scratch = Scratch::new("unconf-ns-corrupt-only");
+        let data_dir = scratch.0.join("data");
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&data_dir)
+            .expect("create data dir");
+        let db_path = data_dir.join("rsia.sqlite3");
+
+        let cfg_ns = "ns-cfg-corrupt";
+        let orphan_corrupt_ns = "ns-orphan-corrupt-only";
+        {
+            let store = Store::open(&db_path).await.expect("open store");
+            let mut session = store.session().await.expect("wm session");
+            for ns_name in [cfg_ns, orphan_corrupt_ns] {
+                let ctx = Context::new(ns_name, "wm-admin", Role::Admin).expect("wm ctx");
+                session
+                    .bump_watermark(&ctx, &hash(ns_name.as_bytes()))
+                    .await
+                    .expect("bump wm");
+            }
+            session.commit().await.expect("commit wm");
+            store.close().await;
+        }
+        {
+            let now_secs = evo_core::now().expect("now");
+            let mut conn = SqliteConnection::connect_with(
+                &SqliteConnectOptions::new()
+                    .filename(&db_path)
+                    .read_only(false),
+            )
+            .await
+            .expect("connect rw");
+            for idx in 1..=2 {
+                let body = json!({
+                    "schema_version": "rsia.management_job.v2",
+                    "created_at": now_secs,
+                    "corrupt": idx,
+                })
+                .to_string();
+                sqlx::query("INSERT INTO objects(namespace,kind,id,owner,body) VALUES(?,?,?,?,?)")
+                    .bind(orphan_corrupt_ns)
+                    .bind("job")
+                    .bind(format!("management-job-corruptonly000000000{idx}"))
+                    .bind("corrupt-owner")
+                    .bind(body)
+                    .execute(&mut conn)
+                    .await
+                    .expect("insert corrupt row");
+            }
+            conn.close().await.expect("close rw");
+        }
+        harden_data_dir(&data_dir);
+
+        let log = scratch.0.join("serve.stderr");
+        let out = scratch.0.join("serve.stdout");
+        let mut cmd = base_rsia_command(&scratch.0);
+        cmd.args([
+            "serve",
+            "--bind",
+            "127.0.0.1:0",
+            "--namespace",
+            cfg_ns,
+            "--data",
+        ])
+        .arg(&db_path)
+        .env("RSIA_HTTP_TOKEN", "MT12-UNCONF-CORRUPT-AGT-01")
+        .stdout(File::create(&out).expect("stdout"))
+        .stderr(File::create(&log).expect("stderr"));
+        let mut serve = ServerChild(cmd.spawn().expect("spawn serve"));
+        let _base = wait_for_listening_addr(&mut serve, &log).await;
+
+        let summary_events =
+            stderr_json_events(&log, "management_recovery_unconfigured_namespace_jobs");
+        assert_eq!(summary_events.len(), 1, "{summary_events:?}");
+        assert_eq!(summary_events[0]["total_non_terminal"], 0);
+        assert_eq!(summary_events[0]["namespaces"], json!({}));
+        assert_eq!(summary_events[0]["truncated"], false);
+        assert_eq!(summary_events[0]["read_errors"], 0);
+        assert_eq!(summary_events[0]["decode_errors"], 2);
         serve.kill_and_wait();
     }
 }
