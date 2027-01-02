@@ -1050,6 +1050,7 @@ fn supported_node_schema(kind: &str, id: &str, body: &Value) -> Result<String> {
                 | "rsia.trusted_resource_meter.v1"
                 | "rsia.release_candidate.v1"
                 | "rsia.release_candidate.v2"
+                | "rsia.release_candidate.v3"
                 | "rsia.host_surface_record.v1"
                 | "rsia.host_surface_record.v2"
                 | "rsia.delivery_surface.v1"
@@ -1203,6 +1204,13 @@ fn supported_node_schema(kind: &str, id: &str, body: &Value) -> Result<String> {
             {
                 return Err(Error::Conflict("typed candidate content mismatch".into()));
             }
+        }
+        // Registered for counting and cleanup only: nothing reads or writes this
+        // version yet, so it cannot be a dependency.
+        "rsia.release_candidate.v3" => {
+            return Err(Error::Conflict(
+                "unsupported dependency kind/schema/version; quarantine".into(),
+            ));
         }
         "rsia.release_candidate.v1" => {
             let c: crate::release_store::ReleaseCandidateRecord = decode(body.clone())?;
@@ -23925,6 +23933,12 @@ mod serving_witness_observation_tests {
         s.commit().await.unwrap();
         assert_eq!(store.verify_audit(&admin).await.unwrap(), 1);
         store.close().await;
+    }
+
+    #[test]
+    fn a_candidate_version_nothing_reads_is_not_a_dependency() {
+        let body = serde_json::json!({"id":"c","schema_version":"rsia.release_candidate.v3"});
+        assert!(supported_node_schema("artifact", "c", &body).is_err());
     }
 
     #[test]

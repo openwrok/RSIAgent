@@ -4456,7 +4456,11 @@ async fn cleanup_node_content(
             // A candidate cleared by an earlier build can still have its bundle.
             if matches!(
                 value["original_schema"].as_str(),
-                Some("rsia.release_candidate.v1" | "rsia.release_candidate.v2")
+                Some(
+                    "rsia.release_candidate.v1"
+                        | "rsia.release_candidate.v2"
+                        | "rsia.release_candidate.v3"
+                )
             ) {
                 crate::projection::mark_candidate_projection_revoked(tx, ctx.namespace(), &node.id)
                     .await?;
@@ -4530,7 +4534,7 @@ async fn cleanup_node_content(
     .await?;
     if matches!(
         schema,
-        "rsia.release_candidate.v1" | "rsia.release_candidate.v2"
+        "rsia.release_candidate.v1" | "rsia.release_candidate.v2" | "rsia.release_candidate.v3"
     ) {
         crate::projection::mark_candidate_projection_revoked(tx, ctx.namespace(), &node.id).await?;
         let digest = value["bundle_digest"].as_str();
@@ -4656,7 +4660,7 @@ fn redacts_content(node: &TypedObjectRef, value: &serde_json::Value) -> bool {
         ("artifact", "rsia.exploration_artifact_envelope.v1", "meta_trial_v1") => true,
         ("artifact", "rsia.repair_template.v1" | "rsia.exploration_reset_receipt.v1", _) => true,
         ("candidate" | "artifact", "rsia.release_candidate.v1", _) => true,
-        ("artifact", "rsia.release_candidate.v2", _) => true,
+        ("artifact", "rsia.release_candidate.v2" | "rsia.release_candidate.v3", _) => true,
         ("artifact", "rsia.run_application.v1", _)
         | ("artifact", "rsia.run_application.v2", _)
         | ("artifact", "rsia.run_application.v3", _)
@@ -4795,7 +4799,8 @@ async fn redact_candidate_bundle(
         "SELECT EXISTS(SELECT 1 FROM objects
          WHERE namespace=? AND kind IN ('artifact','candidate')
            AND json_extract(body,'$.schema_version') IN (
-             'rsia.release_candidate.v1','rsia.release_candidate.v2')
+             'rsia.release_candidate.v1','rsia.release_candidate.v2',
+             'rsia.release_candidate.v3')
            AND json_extract(body,'$.bundle_digest')=?)",
     )
     .bind(ctx.namespace())

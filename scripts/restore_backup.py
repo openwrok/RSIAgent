@@ -662,6 +662,8 @@ def verify_manifest(backup):
 # - `rsia.management_private_input.v2` is cleared by revocation cleanup.
 # - `rsia.finding_ack.v1` is non-ledger watcher acknowledgement state restored
 #   verbatim and garbage-collected at capacity.
+# - `rsia.release_candidate.v3` is not written by this build; the two earlier
+#   candidate versions are not compared either.
 # - `rsia.delivery_surface.v1` and `rsia.delivery_surface_selection.v1` hold
 #   neither source content nor consumed budget/alpha/holdout/dispatch accounting
 #   (`cleanup = keep_metadata`, `occurrence_time = none`). `rsia serve` writes
@@ -675,6 +677,7 @@ def verify_manifest(backup):
 NOT_PROTECTED_SCHEMAS = (
     "rsia.management_private_input.v2",
     "rsia.finding_ack.v1",
+    "rsia.release_candidate.v3",
     "rsia.delivery_surface.v1",
     "rsia.delivery_surface_selection.v1",
 )
