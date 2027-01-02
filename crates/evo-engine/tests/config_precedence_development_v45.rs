@@ -2233,6 +2233,23 @@ async fn registered_control_and_report_hold_when_reopened() {
     }
 }
 
+/// Regular `cargo test` coverage of altered workspace snapshots (extra file and
+/// reordered layers): execution refuses without scoring, releases reserved
+/// budget calls, and writes no grader or run receipts (`plan2:D-97`,
+/// `plan2:H2-14`).
+#[tokio::test]
+async fn altered_workspace_snapshots_refuse_without_scoring_and_release_calls() {
+    let _workspace = CONFIG_WORKSPACE_TEST_GATE.lock().await;
+    for seam in [
+        evo_storage::SnapshotSeam::ExtraFile,
+        evo_storage::SnapshotSeam::ReorderLayers,
+    ] {
+        let temporary = tempfile::tempdir().unwrap();
+        let _guard = evo_storage::install_snapshot_seam(seam);
+        expect_snapshot_refusal(temporary.path()).await;
+    }
+}
+
 /// Both sides compiled from one authorized empty root, as a first step compiles
 /// them.
 async fn same_root(parent: &str, candidate: &str) -> Fixture {

@@ -1,0 +1,28 @@
+#!/usr/bin/env python3
+"""Counterexample 06: returns forbidden exit code 2 on >1 MiB input (breaks vector 06)."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+FULL = Path(__file__).resolve().parent.parent / "bin" / "sample-adapter-full"
+
+
+def main(argv: list[str]) -> int:
+    raw = sys.stdin.buffer.read()
+    if len(raw) > 1024 * 1024:
+        sys.stderr.write(json.dumps({"status": "failed", "error_class": "input_too_large"}) + "\n")
+        return 2
+    proc = subprocess.run(
+        [str(FULL), *argv[1:]],
+        input=raw,
+        stdout=sys.stdout.buffer,
+        stderr=sys.stderr.buffer,
+    )
+    return proc.returncode
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

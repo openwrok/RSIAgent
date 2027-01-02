@@ -16247,6 +16247,440 @@ print(json.dumps(result,sort_keys=True))
         );
         store.close().await;
     }
+    #[tokio::test]
+    async fn serve_runtime_resolution_blocks_unconfigured_zero_host_and_absent_control() {
+        use crate::development::projection::{
+            ConfigProjectionControlV1, ConfigProjectionTaskV1, register_config_projection_control,
+        };
+        use crate::service_registration::{
+            ServiceRegisterRequest, parse_service_register_request, registration_record,
+            transport_code_digest,
+        };
+        use evo_core::evaluation::config_precedence_generator::{
+            build_descriptive_catalog, generate_case, parse_case_selector,
+        };
+        use evo_core::routing::{ServicePrice, price_set_version};
+        use evo_storage::budget::RootBudgetAuthorization;
+        use evo_storage::routing::parse_routing_bind_request;
+        use std::collections::BTreeMap;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("serve-res.sqlite3"))
+            .await
+            .unwrap();
+        let admin = Context::new("n", "admin", Role::Admin).unwrap();
+        let svc_id = "svc-reflection";
+        let ServiceRegisterRequest::Register(description) =
+            parse_service_register_request(&serde_json::json!({
+                "request_key": "reg-svc-reflection",
+                "service_id": svc_id,
+                "protocol": "chat_completions_nonstream_v1",
+                "endpoint": "http://127.0.0.1:1/v1/chat/completions",
+                "model": "fixture-reflection",
+                "credential_kind": "local_loopback",
+                "credential_environment_key": null,
+                "credential_principal": "fixture-account",
+                "max_output_tokens": 64,
+                "timeout_ms": 5_000,
+                "price": {
+                    "currency": "USD",
+                    "input_micros_per_mtok": 1_500_000,
+                    "output_micros_per_mtok": 2_000_000
+                },
+                "sampling_support": ["temperature_zero_v1"],
+                "declared_default_effort": null,
+            }))
+            .unwrap()
+        else {
+            panic!("registration expected");
+        };
+        let build = transport_code_digest();
+        let record = registration_record("n", &description, &build).unwrap();
+        let mut prices = BTreeMap::new();
+        prices.insert(
+            svc_id.to_owned(),
+            ServicePrice {
+                input_micros_per_mtok: 1_500_000,
+                output_micros_per_mtok: 2_000_000,
+            },
+        );
+        let stages: BTreeMap<&str, serde_json::Value> = [
+            "history_collection",
+            "reflection",
+            "merge",
+            "ranking",
+            "development_execution",
+            "development_scoring",
+            "practice",
+            "consolidation",
+            "guidance",
+            "curriculum",
+            "candidate_generation",
+        ]
+        .into_iter()
+        .map(|stage| {
+            let route = if stage == "reflection" {
+                serde_json::json!({ "mode": "service", "service_id": svc_id })
+            } else {
+                serde_json::json!({ "mode": "none" })
+            };
+            (stage, route)
+        })
+        .collect();
+        let policy_json = serde_json::json!({
+            "schema": "rsia.model_routing_policy.v1",
+            "namespace": "n",
+            "sampling_profile": "temperature_zero_v1",
+            "stages": stages,
+        });
+        let policy = evo_core::routing::RoutingPolicy::parse(&policy_json, "n").unwrap();
+        let bind_req = parse_routing_bind_request(&serde_json::json!({
+            "request_key": "bind-serve-res-0",
+            "expected_current_binding_seq": 0,
+            "policy": serde_json::to_value(&policy).unwrap(),
+        }))
+        .unwrap();
+        let pricing_version = price_set_version(&policy, &prices).unwrap();
+
+        let mut session = store.session().await.unwrap();
+        session
+            .insert_service_registration(
+                &admin,
+                svc_id,
+                &record.registration_json,
+                &record.registration_digest,
+                svc_id,
+                &hash(svc_id.as_bytes()),
+                1,
+            )
+            .await
+            .unwrap();
+        session
+            .bind_routing_policy(&admin, &bind_req, &build, 10)
+            .await
+            .unwrap();
+        let binding = session
+            .current_routing_binding(&admin)
+            .await
+            .unwrap()
+            .expect("routing binding");
+        assert_eq!(
+            session
+                .count_formal_host_registrations_instance()
+                .await
+                .unwrap(),
+            0
+        );
+        session.commit().await.unwrap();
+
+        store
+            .authorize_root_budget(
+                &admin,
+                &RootBudgetAuthorization {
+                    root_budget_id: "dev-root".into(),
+                    billing_scope: "dev-scope".into(),
+                    allowed_namespaces: vec!["n".into()],
+                    currency: "USD".into(),
+                    pricing_version,
+                    payment_subject: "dev-fixture".into(),
+                    authorization_receipt_digest: hash(b"dev-receipt"),
+                    per_call_cap_micros: 100_000,
+                    total_limit_micros: 2_000_000,
+                    created_at: 1,
+                },
+            )
+            .await
+            .unwrap();
+
+        let selector = serde_json::json!({
+            "template": "F",
+            "layer_count": 2,
+            "key_type": "B",
+            "placement": "E",
+            "seed": 1,
+        });
+        let (profile, materials) = build_descriptive_catalog().unwrap();
+        let case = generate_case(parse_case_selector(&selector).unwrap()).unwrap();
+        let cluster_id = profile
+            .registered_cluster_id_against(&materials, case.task_id())
+            .unwrap();
+        for (ctl_id, proposer) in [
+            ("dev-ctl", DEV_PROPOSER_ACTOR),
+            ("non-dev-ctl", "other-worker"),
+        ] {
+            let control = ConfigProjectionControlV1::registered(
+                ctl_id,
+                "n",
+                "dev-scope",
+                "dev-root",
+                DEV_EXECUTOR_ACTOR,
+                DEV_GRADER_ACTOR,
+                proposer,
+                format!("manifest-{ctl_id}"),
+                vec![
+                    ConfigProjectionTaskV1::registered(cluster_id.clone(), selector.clone())
+                        .unwrap(),
+                ],
+                hash(b"env"),
+                hash(b"rules"),
+                hash(b"tools"),
+                vec![],
+                1,
+            )
+            .unwrap();
+            register_config_projection_control(&admin, &store, control)
+                .await
+                .unwrap();
+        }
+
+        // 1. Zero formal hosts + dev_bootstrap_enabled = false -> Blocked/optimization_backend_unconfigured.
+        let blocked_zero = resolve_serve_optimization_runtime(
+            &admin,
+            &store,
+            &binding.policy_digest,
+            "dev-ctl",
+            ServeOptimizationConfig {
+                dev_bootstrap_enabled: false,
+                lease_seconds: 180,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            blocked_zero,
+            ServeRuntimeResolution::Blocked("optimization_backend_unconfigured")
+        ));
+
+        // 2. Zero formal hosts + dev_bootstrap_enabled = true + built-in dev actors -> Ready.
+        let ready_dev = resolve_serve_optimization_runtime(
+            &admin,
+            &store,
+            &binding.policy_digest,
+            "dev-ctl",
+            ServeOptimizationConfig {
+                dev_bootstrap_enabled: true,
+                lease_seconds: 180,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(ready_dev, ServeRuntimeResolution::Ready(_)));
+
+        // 3. Zero formal hosts + dev_bootstrap_enabled = true + non-dev proposer -> Blocked.
+        let blocked_non_dev = resolve_serve_optimization_runtime(
+            &admin,
+            &store,
+            &binding.policy_digest,
+            "non-dev-ctl",
+            ServeOptimizationConfig {
+                dev_bootstrap_enabled: true,
+                lease_seconds: 180,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            blocked_non_dev,
+            ServeRuntimeResolution::Blocked("optimization_backend_unconfigured")
+        ));
+
+        // 4. Absent development_control_id -> select_evaluator NotFound maps to
+        //    Blocked/optimization_backend_unconfigured (defense-in-depth unit proof).
+        let blocked_absent = resolve_serve_optimization_runtime(
+            &admin,
+            &store,
+            &binding.policy_digest,
+            "absent-control-id",
+            ServeOptimizationConfig {
+                dev_bootstrap_enabled: false,
+                lease_seconds: 180,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            blocked_absent,
+            ServeRuntimeResolution::Blocked("optimization_backend_unconfigured")
+        ));
+
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn verify_serve_actor_policy_enforces_formal_executor_and_grader_names() {
+        use crate::formal_authority::{
+            HOST_SCHEMA_V2, PRINCIPALS_SCHEMA, RegisteredFormalHostV2, RegisteredPrincipal,
+            RegisteredPrincipalSet, content_digest,
+        };
+        use evo_core::{fingerprint, hash};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("rsia.sqlite3")).await.unwrap();
+        let ns = "n";
+        let admin = Context::new(ns, "admin", Role::Admin).unwrap();
+        let worker_actor = "registered-formal-worker";
+        let mut host_json = serde_json::json!({
+            "id": "",
+            "schema_version": HOST_SCHEMA_V2,
+            "namespace": ns,
+            "host_id": "formal-fixture-host",
+            "host_version": "1.0.0",
+            "code_digest": "a".repeat(64),
+            "grader_code_digest": "b".repeat(64),
+            "host_uid": 20001,
+            "grader_uid": 20002,
+            "administrator_uid": 20003,
+            "host_workspace": "/tmp/formal-host-ws",
+            "grader_workspace": "/tmp/formal-grader-ws",
+            "grader_credential_environment_key": "RSIA_FIXTURE_GRADER_KEY",
+            "host_principal": hash(b"host-principal-id"),
+            "grader_principal": hash(b"grader-principal-id"),
+            "administrator_principal": hash(b"admin-principal-id"),
+            "worker_principal": hash(b"worker-principal-id"),
+            "credential_binding_digest": "0".repeat(64),
+            "isolated_workspace_digest": hash(b"/tmp/formal-host-ws"),
+            "grader_workspace_digest": hash(b"/tmp/formal-grader-ws"),
+            "snapshot": {
+                "schema_version": "rsia.system_snapshot.v3",
+                "profile_id": "default",
+                "host_id": "formal-fixture-host",
+                "host_version": "1.0.0",
+                "model_id": "disabled",
+                "mandatory_context_digest": "c".repeat(64),
+                "tools": [],
+                "tool_source": evo_core::model_protocol::registered_chat_wire_v1_tool_source(),
+            },
+            "capabilities": { "available": [], "granted": [] },
+            "host_surface_digest": "d".repeat(64),
+            "adapter_digest": "e".repeat(64),
+            "authorized_by": admin.actor(),
+        });
+        let mut host: RegisteredFormalHostV2 = serde_json::from_value(host_json.take()).unwrap();
+        let mut set = RegisteredPrincipalSet {
+            id: String::new(),
+            schema_version: PRINCIPALS_SCHEMA.into(),
+            namespace: ns.into(),
+            host_registration_id: String::new(),
+            version: 1,
+            host: RegisteredPrincipal {
+                uid: host.host_uid,
+                actor: "host-principal-actor".into(),
+                principal: host.host_principal.clone(),
+                credential_digest: hash(b"host-fixture-secret-32-bytes-min!!"),
+            },
+            grader: RegisteredPrincipal {
+                uid: host.grader_uid,
+                actor: "formal-grader-actor".into(),
+                principal: host.grader_principal.clone(),
+                credential_digest: hash(b"grader-fixture-secret-32-bytes-m!!"),
+            },
+            administrator: RegisteredPrincipal {
+                uid: host.administrator_uid,
+                actor: admin.actor().into(),
+                principal: host.administrator_principal.clone(),
+                credential_digest: hash(b"admin-fixture-secret-32-bytes-mi!!"),
+            },
+            worker: RegisteredPrincipal {
+                uid: 20004,
+                actor: worker_actor.into(),
+                principal: host.worker_principal.clone(),
+                credential_digest: hash(b"worker-fixture-secret-32-bytes-m!!"),
+            },
+        };
+        host.credential_binding_digest = set.credential_binding_digest_v2().unwrap();
+        host.id = host.recompute_id().unwrap();
+        set.host_registration_id = host.id.clone();
+        set.id = format!("formal-principals-{}", host.id);
+        set.validate_complete_host(&host).unwrap();
+        let obs = serde_json::json!({
+            "id": set.id,
+            "schema_version": "rsia.formal_principal_set_observation.v1",
+            "namespace": ns,
+            "host_digest": fingerprint(&host).unwrap(),
+            "principals": set,
+            "grader_pid": 42,
+            "grader_uid": host.grader_uid,
+            "grader_executable_digest": host.grader_code_digest,
+            "grader_workspace": host.grader_workspace,
+        });
+        let mut s = store.session().await.unwrap();
+        s.put(&admin, "artifact", &host.id, admin.actor(), &host)
+            .await
+            .unwrap();
+        let host_op = format!(
+            "formal.admin.content.v1.{}",
+            fingerprint(&(ns, "artifact", host.id.as_str())).unwrap()
+        );
+        let host_ent = fingerprint(&(
+            ns,
+            "artifact",
+            host.id.as_str(),
+            content_digest(&host).unwrap(),
+        ))
+        .unwrap();
+        s.audit(&admin, &host_op, &host_ent).await.unwrap();
+        s.put(&admin, "artifact", &set.id, admin.actor(), &obs)
+            .await
+            .unwrap();
+        let obs_fp = fingerprint(&(ns, "artifact", set.id.as_str())).unwrap();
+        let obs_op = format!("formal.admin.content.v1.{obs_fp}");
+        let obs_ent = fingerprint(&(
+            ns,
+            "artifact",
+            set.id.as_str(),
+            content_digest(&obs).unwrap(),
+        ))
+        .unwrap();
+        s.audit(&admin, &obs_op, &obs_ent).await.unwrap();
+        let grader = Context::new(ns, "formal-grader-actor", Role::Evaluator).unwrap();
+        s.audit(
+            &grader,
+            &format!("formal.evaluator.content.v1.{obs_fp}"),
+            &obs_ent,
+        )
+        .await
+        .unwrap();
+        let ok_policy = ServeActorPolicy {
+            dev_bootstrap_enabled: false,
+            proposer_actor: worker_actor.into(),
+            executor_actor: FORMAL_EXECUTOR_ACTOR.into(),
+            grader_actor: FORMAL_GRADER_ACTOR.into(),
+        };
+        assert!(
+            verify_serve_actor_policy_in_session(&mut s, &admin, &ok_policy)
+                .await
+                .unwrap()
+        );
+        for bad_policy in [
+            ServeActorPolicy {
+                executor_actor: DEV_EXECUTOR_ACTOR.into(),
+                ..ok_policy.clone()
+            },
+            ServeActorPolicy {
+                grader_actor: DEV_GRADER_ACTOR.into(),
+                ..ok_policy.clone()
+            },
+            ServeActorPolicy {
+                executor_actor: FORMAL_GRADER_ACTOR.into(),
+                grader_actor: FORMAL_GRADER_ACTOR.into(),
+                ..ok_policy.clone()
+            },
+            ServeActorPolicy {
+                executor_actor: FORMAL_EXECUTOR_ACTOR.into(),
+                grader_actor: FORMAL_EXECUTOR_ACTOR.into(),
+                ..ok_policy
+            },
+        ] {
+            assert!(
+                !verify_serve_actor_policy_in_session(&mut s, &admin, &bad_policy)
+                    .await
+                    .unwrap(),
+                "formal executor/grader name mismatch must be rejected: {bad_policy:?}"
+            );
+        }
+        s.commit().await.unwrap();
+        store.close().await;
+    }
 }
 
 #[cfg(test)]

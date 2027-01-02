@@ -25,7 +25,6 @@ pub enum CaptureError {
     StateDirInvalid,
     LockContended,
     IoError,
-    TripwireUnavailable,
     EmptyBuffer,
 }
 
@@ -40,7 +39,6 @@ impl CaptureError {
             Self::StateDirInvalid => "state_dir_invalid",
             Self::LockContended => "lock_contended",
             Self::IoError => "capture_io_error",
-            Self::TripwireUnavailable => "tripwire_rules_unavailable",
             Self::EmptyBuffer => "empty_buffer",
         }
     }
@@ -56,7 +54,6 @@ impl CaptureError {
             | Self::StateDirInvalid
             | Self::LockContended
             | Self::IoError
-            | Self::TripwireUnavailable
             | Self::EmptyBuffer => 0,
         }
     }
@@ -360,6 +357,647 @@ fn extract_text_or_compact(v: &Value) -> String {
             }
         }
         _ => serde_json::to_string(v).unwrap_or_default(),
+    }
+}
+
+fn parse_json_object_checked(raw: &[u8]) -> Result<serde_json::Map<String, Value>, CaptureError> {
+    if raw.len() > MAX_HOOK_INPUT_BYTES {
+        return Err(CaptureError::PayloadSchemaChanged);
+    }
+    let text = std::str::from_utf8(raw).map_err(|_| CaptureError::PayloadSchemaChanged)?;
+    reject_duplicate_json_keys(text.as_bytes()).map_err(|_| CaptureError::PayloadSchemaChanged)?;
+    let value: Value =
+        serde_json::from_str(text).map_err(|_| CaptureError::PayloadSchemaChanged)?;
+    match value {
+        Value::Object(map) => Ok(map),
+        _ => Err(CaptureError::PayloadSchemaChanged),
+    }
+}
+
+fn parse_antigravity_error_exit_code(error: &str) -> Option<i64> {
+    let first_line = error.lines().next()?;
+    let rest = first_line
+        .strip_prefix("exit status ")
+        .or_else(|| first_line.strip_prefix("Exit code "))?;
+    let digits = rest.split_whitespace().next()?;
+    digits.parse::<i64>().ok()
+}
+
+fn parse_antigravity_result_exit_code(result: &str) -> Option<i64> {
+    let first_line = result.lines().next()?.trim_end_matches('\r');
+    let code_str = first_line
+        .strip_prefix("Command exited with code ")?
+        .strip_suffix('.')?;
+    if code_str.is_empty() {
+        return None;
+    }
+    code_str.parse::<i64>().ok()
+}
+
+/// Maps a Codex tool name to its canonical [`ToolClass`] (plan2:D-96,
+/// plan2:UV-26).
+#[must_use]
+pub fn codex_tool_class(tool_name: &str) -> ToolClass {
+    match tool_name {
+        "Bash" | "shell" | "exec_command" | "local_shell" => ToolClass::Exec,
+        "apply_patch" | "Edit" | "Write" => ToolClass::Edit,
+        "Read" | "read_file" => ToolClass::Read,
+        "Grep" | "Glob" | "search" => ToolClass::Search,
+        _ => ToolClass::Other,
+    }
+}
+
+/// Converts a Codex `PostToolUse` hook payload into `[tool_call, tool_result]`
+/// buffer events, failing closed with [`CaptureError::PayloadSchemaChanged`]
+/// whenever `tool_response` lacks an explicit `exit_code` integer, `is_error`
+/// boolean, or `success` boolean (plan2:D-96, plan2:D-106, plan2:UV-26).
+///
+/// # Errors
+///
+/// Returns [`CaptureError::PayloadSchemaChanged`] on missing required fields,
+/// unsupported events, or unstructured `tool_response` values.
+pub fn convert_codex_hook(raw: &[u8]) -> Result<ConvertedHookPayload, CaptureError> {
+    let obj = parse_json_object_checked(raw)?;
+    let host_session_id = obj
+        .get("session_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty() && s.len() <= 256)
+        .ok_or(CaptureError::PayloadSchemaChanged)?
+        .to_owned();
+    if obj.get("hook_event_name").and_then(Value::as_str) != Some("PostToolUse") {
+        return Err(CaptureError::PayloadSchemaChanged);
+    }
+    let tool_name = obj
+        .get("tool_name")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or(CaptureError::PayloadSchemaChanged)?;
+    let cwd = obj.get("cwd").and_then(Value::as_str).map(str::to_owned);
+    let call_id = obj
+        .get("tool_use_id")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+
+    let tool_class = codex_tool_class(tool_name);
+    let tool_input = obj.get("tool_input");
+    let command = tool_input
+        .and_then(|v| v.get("command").or_else(|| v.get("cmd")))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let path = tool_input
+        .and_then(|v| v.get("file_path").or_else(|| v.get("path")))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+
+    // Fail closed unless `tool_response` is a structured object with an explicit
+    // `exit_code` (integer), `is_error` (bool), or `success` (bool).
+    let resp_val = obj
+        .get("tool_response")
+        .ok_or(CaptureError::PayloadSchemaChanged)?;
+    let resp_obj = resp_val
+        .as_object()
+        .ok_or(CaptureError::PayloadSchemaChanged)?;
+    let explicit_exit = resp_obj.get("exit_code").and_then(Value::as_i64);
+    let explicit_is_error = resp_obj.get("is_error").and_then(Value::as_bool);
+    let explicit_success = resp_obj.get("success").and_then(Value::as_bool);
+
+    let (outcome, exit_code) = if let Some(code) = explicit_exit {
+        let out = if code == 0 && explicit_is_error != Some(true) && explicit_success != Some(false)
+        {
+            Outcome::Ok
+        } else {
+            Outcome::Error
+        };
+        (out, Some(code))
+    } else if let Some(is_err) = explicit_is_error {
+        (if is_err { Outcome::Error } else { Outcome::Ok }, None)
+    } else if let Some(ok) = explicit_success {
+        (if ok { Outcome::Ok } else { Outcome::Error }, None)
+    } else {
+        return Err(CaptureError::PayloadSchemaChanged);
+    };
+
+    let content = if outcome == Outcome::Error {
+        resp_obj
+            .get("stderr")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                resp_obj
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+            })
+            .or_else(|| resp_obj.get("stdout").and_then(Value::as_str))
+            .map(str::to_owned)
+            .or_else(|| Some(extract_text_or_compact(resp_val)))
+    } else {
+        resp_obj
+            .get("stdout")
+            .and_then(Value::as_str)
+            .or_else(|| resp_obj.get("output").and_then(Value::as_str))
+            .map(str::to_owned)
+            .or_else(|| Some(extract_text_or_compact(resp_val)))
+    };
+
+    Ok(ConvertedHookPayload {
+        host_session_id,
+        cwd,
+        events: vec![
+            BufferEvent {
+                call_id: call_id.clone(),
+                command: command.clone(),
+                content: None,
+                exit_code: None,
+                kind: EventKind::ToolCall,
+                outcome: None,
+                path: path.clone(),
+                role: None,
+                tool_class: Some(tool_class),
+            },
+            BufferEvent {
+                call_id,
+                command,
+                content,
+                exit_code,
+                kind: EventKind::ToolResult,
+                outcome: Some(outcome),
+                path,
+                role: None,
+                tool_class: Some(tool_class),
+            },
+        ],
+    })
+}
+
+/// Maps an Antigravity tool name to its canonical [`ToolClass`] (plan2:D-96,
+/// plan2:UV-26).
+#[must_use]
+pub fn antigravity_tool_class(tool_name: &str) -> ToolClass {
+    match tool_name {
+        "run_command" => ToolClass::Exec,
+        "edit_file"
+        | "write_file"
+        | "replace_file_content"
+        | "multi_replace_file_content"
+        | "write_to_file" => ToolClass::Edit,
+        "read_file" | "view_file" | "view_file_outline" | "view_code_item" => ToolClass::Read,
+        "grep_search" | "find_by_name" | "list_dir" | "search_files" => ToolClass::Search,
+        _ => ToolClass::Other,
+    }
+}
+
+/// Converts an Antigravity camelCase protojson `PostToolUse` hook payload into
+/// `[tool_call, tool_result]` buffer events (plan2:D-96, plan2:D-115).
+///
+/// # Errors
+///
+/// Returns [`CaptureError::PayloadSchemaChanged`] when required camelCase
+/// fields (`conversationId`, `hookEventName == "PostToolUse"`, `toolCall.name`)
+/// are missing or malformed.
+pub fn convert_antigravity_hook(raw: &[u8]) -> Result<ConvertedHookPayload, CaptureError> {
+    let obj = parse_json_object_checked(raw)?;
+    let host_session_id = obj
+        .get("conversationId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty() && s.len() <= 256)
+        .ok_or(CaptureError::PayloadSchemaChanged)?
+        .to_owned();
+    if obj.get("hookEventName").and_then(Value::as_str) != Some("PostToolUse") {
+        return Err(CaptureError::PayloadSchemaChanged);
+    }
+    let cwd = obj
+        .get("cwd")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            obj.get("workspacePaths")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+                .and_then(Value::as_str)
+        })
+        .map(str::to_owned);
+
+    let tool_call = obj
+        .get("toolCall")
+        .and_then(Value::as_object)
+        .ok_or(CaptureError::PayloadSchemaChanged)?;
+    let tool_name = tool_call
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or(CaptureError::PayloadSchemaChanged)?;
+    if matches!(
+        tool_name,
+        "command_status" | "send_command_input" | "bash" | "Bash"
+    ) {
+        return Err(CaptureError::PayloadSchemaChanged);
+    }
+    let call_id = tool_call
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let args = tool_call.get("args");
+    let command = args
+        .and_then(|a| a.get("CommandLine").or_else(|| a.get("command")))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let path = args
+        .and_then(|a| {
+            a.get("Path")
+                .or_else(|| a.get("TargetFile"))
+                .or_else(|| a.get("file_path"))
+                .or_else(|| a.get("path"))
+        })
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+
+    let error_field = match obj.get("error") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.as_str()),
+        Some(_) => return Err(CaptureError::PayloadSchemaChanged),
+    };
+    let result_field = match obj.get("result") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.as_str()),
+        Some(_) => return Err(CaptureError::PayloadSchemaChanged),
+    };
+
+    let tool_class = antigravity_tool_class(tool_name);
+    let (outcome, exit_code, content) = if let Some(err_str) = error_field.filter(|s| !s.is_empty())
+    {
+        let code = parse_antigravity_error_exit_code(err_str).or_else(|| {
+            (tool_name == "run_command")
+                .then(|| result_field.and_then(parse_antigravity_result_exit_code))
+                .flatten()
+        });
+        let content = match result_field.filter(|s| !s.is_empty()) {
+            Some(res_str) => Some(format!("{res_str}\n{err_str}")),
+            None => Some(err_str.to_owned()),
+        };
+        (Outcome::Error, code, content)
+    } else {
+        let res_str = result_field.ok_or(CaptureError::PayloadSchemaChanged)?;
+        if tool_name == "run_command" {
+            // Never guess command success when `error` is empty; only
+            // `run_command` parses line 1 of `result` for an exit code
+            // (plan2:D-96, plan2:AM-24).
+            let code = parse_antigravity_result_exit_code(res_str)
+                .ok_or(CaptureError::PayloadSchemaChanged)?;
+            let outcome = if code == 0 {
+                Outcome::Ok
+            } else {
+                Outcome::Error
+            };
+            (outcome, Some(code), Some(res_str.to_owned()))
+        } else if tool_class == ToolClass::Exec {
+            return Err(CaptureError::PayloadSchemaChanged);
+        } else {
+            (Outcome::Ok, None, Some(res_str.to_owned()))
+        }
+    };
+
+    Ok(ConvertedHookPayload {
+        host_session_id,
+        cwd,
+        events: vec![
+            BufferEvent {
+                call_id: call_id.clone(),
+                command: command.clone(),
+                content: None,
+                exit_code: None,
+                kind: EventKind::ToolCall,
+                outcome: None,
+                path: path.clone(),
+                role: None,
+                tool_class: Some(tool_class),
+            },
+            BufferEvent {
+                call_id,
+                command,
+                content,
+                exit_code,
+                kind: EventKind::ToolResult,
+                outcome: Some(outcome),
+                path,
+                role: None,
+                tool_class: Some(tool_class),
+            },
+        ],
+    })
+}
+
+/// Maps an OpenCode V1 tool name to its canonical [`ToolClass`] (plan2:D-96,
+/// plan2:UV-22).
+#[must_use]
+pub fn opencode_tool_class(tool_name: &str) -> ToolClass {
+    match tool_name {
+        "bash" => ToolClass::Exec,
+        "edit" | "write" | "patch" | "multiedit" => ToolClass::Edit,
+        "read" => ToolClass::Read,
+        "grep" | "glob" | "list" => ToolClass::Search,
+        _ => ToolClass::Other,
+    }
+}
+
+/// Converts an OpenCode V1 `tool.execute.after` (or `rsia.hook_event.v1`)
+/// payload into `[tool_call, tool_result]` buffer events, failing closed when a
+/// `bash` execution carries neither an explicit exit code nor an explicit error
+/// indicator (plan2:D-96, plan2:D-106, plan2:UV-22).
+///
+/// # Errors
+///
+/// Returns [`CaptureError::PayloadSchemaChanged`] on missing fields or
+/// ambiguous `bash` outcome metadata.
+pub fn convert_opencode_hook(raw: &[u8]) -> Result<ConvertedHookPayload, CaptureError> {
+    let obj = parse_json_object_checked(raw)?;
+    if obj.get("schema").and_then(Value::as_str) == Some(HOOK_EVENT_SCHEMA) {
+        let (phase, payload) = convert_generic_hook_event(raw)?;
+        if phase != CapturePhase::Event {
+            return Err(CaptureError::PayloadSchemaChanged);
+        }
+        return Ok(payload);
+    }
+
+    let host_session_id = obj
+        .get("sessionID")
+        .or_else(|| obj.get("session_id"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty() && s.len() <= 256)
+        .ok_or(CaptureError::PayloadSchemaChanged)?
+        .to_owned();
+    let tool_name = obj
+        .get("tool")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or(CaptureError::PayloadSchemaChanged)?;
+    let call_id = obj
+        .get("callID")
+        .or_else(|| obj.get("call_id"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or(CaptureError::PayloadSchemaChanged)?
+        .to_owned();
+    let cwd = obj
+        .get("cwd")
+        .or_else(|| obj.get("directory"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+
+    let args = obj.get("args");
+    let command = args
+        .and_then(|a| a.get("command"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let path = args
+        .and_then(|a| {
+            a.get("filePath")
+                .or_else(|| a.get("file_path"))
+                .or_else(|| a.get("path"))
+        })
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+
+    let tool_class = opencode_tool_class(tool_name);
+    let metadata = obj.get("metadata").and_then(Value::as_object);
+    let explicit_exit = metadata.and_then(|m| {
+        m.get("exit")
+            .or_else(|| m.get("exitCode"))
+            .or_else(|| m.get("exit_code"))
+            .and_then(Value::as_i64)
+    });
+    let explicit_is_error = obj.get("isError").and_then(Value::as_bool);
+    let explicit_error_str = obj
+        .get("error")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            metadata
+                .and_then(|m| m.get("error").and_then(Value::as_str))
+                .filter(|s| !s.is_empty())
+        });
+
+    let (outcome, exit_code) = if let Some(code) = explicit_exit {
+        let out = if code == 0 && explicit_is_error != Some(true) && explicit_error_str.is_none() {
+            Outcome::Ok
+        } else {
+            Outcome::Error
+        };
+        (out, Some(code))
+    } else if explicit_is_error == Some(true) || explicit_error_str.is_some() {
+        (Outcome::Error, None)
+    } else if explicit_is_error == Some(false) {
+        (Outcome::Ok, None)
+    } else if tool_class == ToolClass::Exec {
+        // Never infer bash pass/fail from unstructured output text.
+        return Err(CaptureError::PayloadSchemaChanged);
+    } else {
+        (Outcome::Ok, None)
+    };
+
+    let content = explicit_error_str
+        .or_else(|| obj.get("output").and_then(Value::as_str))
+        .map(str::to_owned);
+
+    Ok(ConvertedHookPayload {
+        host_session_id,
+        cwd,
+        events: vec![
+            BufferEvent {
+                call_id: Some(call_id.clone()),
+                command: command.clone(),
+                content: None,
+                exit_code: None,
+                kind: EventKind::ToolCall,
+                outcome: None,
+                path: path.clone(),
+                role: None,
+                tool_class: Some(tool_class),
+            },
+            BufferEvent {
+                call_id: Some(call_id),
+                command,
+                content,
+                exit_code,
+                kind: EventKind::ToolResult,
+                outcome: Some(outcome),
+                path,
+                role: None,
+                tool_class: Some(tool_class),
+            },
+        ],
+    })
+}
+
+/// Maps a pi 1.11.0 tool name to its canonical [`ToolClass`] (plan2:D-96,
+/// plan2:UV-25).
+#[must_use]
+pub fn pi_tool_class(tool_name: &str) -> ToolClass {
+    match tool_name {
+        "bash" => ToolClass::Exec,
+        "read" => ToolClass::Read,
+        "edit" | "write" => ToolClass::Edit,
+        "grep" | "find" | "ls" => ToolClass::Search,
+        _ => ToolClass::Other,
+    }
+}
+
+fn extract_pi_content(val: Option<&Value>) -> String {
+    match val {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(|item| item.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+/// Converts either a neutral `rsia.hook_event.v1` payload or a native pi 1.11.0
+/// lifecycle event (`session_start`, `tool_result`, `session_compact`,
+/// `session_shutdown`) into its [`CapturePhase`] and buffer events
+/// (plan2:D-96, plan2:D-115, plan2:UV-25, plan2:A2-29).
+///
+/// # Errors
+///
+/// Returns [`CaptureError`] on invalid schema, missing required fields, or
+/// unsupported event names.
+pub fn convert_pi_hook_event(
+    raw: &[u8],
+) -> Result<(CapturePhase, ConvertedHookPayload), CaptureError> {
+    let obj = parse_json_object_checked(raw)?;
+    if obj.get("schema").and_then(Value::as_str) == Some(HOOK_EVENT_SCHEMA) {
+        return convert_generic_hook_event(raw);
+    }
+
+    let host_session_id = obj
+        .get("sessionId")
+        .or_else(|| obj.get("session_id"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty() && s.len() <= 256)
+        .ok_or(CaptureError::PayloadSchemaChanged)?
+        .to_owned();
+    let cwd = match obj.get("cwd").and_then(Value::as_str) {
+        Some(p) if p.starts_with('/') => Some(p.to_owned()),
+        Some(_) => return Err(CaptureError::PayloadSchemaChanged),
+        None => None,
+    };
+    let event_name = obj
+        .get("event")
+        .and_then(Value::as_str)
+        .ok_or(CaptureError::PayloadSchemaChanged)?;
+
+    match event_name {
+        "session_start" => Ok((
+            CapturePhase::Start,
+            ConvertedHookPayload {
+                host_session_id,
+                cwd,
+                events: Vec::new(),
+            },
+        )),
+        "session_compact" | "pre_compact" => Ok((
+            CapturePhase::Compact,
+            ConvertedHookPayload {
+                host_session_id,
+                cwd,
+                events: Vec::new(),
+            },
+        )),
+        "session_shutdown" | "session_end" => Ok((
+            CapturePhase::End,
+            ConvertedHookPayload {
+                host_session_id,
+                cwd,
+                events: Vec::new(),
+            },
+        )),
+        "assistant_turn" | "turn_end" => Ok((
+            CapturePhase::Flush,
+            ConvertedHookPayload {
+                host_session_id,
+                cwd,
+                events: Vec::new(),
+            },
+        )),
+        "tool_result" => {
+            let tool_name = obj
+                .get("toolName")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or(CaptureError::PayloadSchemaChanged)?;
+            let call_id = obj
+                .get("toolCallId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or(CaptureError::PayloadSchemaChanged)?
+                .to_owned();
+            let is_error = obj
+                .get("isError")
+                .and_then(Value::as_bool)
+                .ok_or(CaptureError::PayloadSchemaChanged)?;
+
+            let tool_class = pi_tool_class(tool_name);
+            let input = obj.get("input");
+            let command = input
+                .and_then(|v| v.get("command"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let path = input
+                .and_then(|v| v.get("path").or_else(|| v.get("file_path")))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let exit_code = obj
+                .get("details")
+                .and_then(|d| d.get("exitCode").or_else(|| d.get("exit_code")))
+                .and_then(Value::as_i64)
+                .or_else(|| {
+                    if tool_class == ToolClass::Exec && !is_error {
+                        Some(0)
+                    } else {
+                        None
+                    }
+                });
+            let outcome = if is_error {
+                Outcome::Error
+            } else {
+                Outcome::Ok
+            };
+            let content = Some(extract_pi_content(obj.get("content")));
+
+            Ok((
+                CapturePhase::Event,
+                ConvertedHookPayload {
+                    host_session_id,
+                    cwd,
+                    events: vec![
+                        BufferEvent {
+                            call_id: Some(call_id.clone()),
+                            command: command.clone(),
+                            content: None,
+                            exit_code: None,
+                            kind: EventKind::ToolCall,
+                            outcome: None,
+                            path: path.clone(),
+                            role: None,
+                            tool_class: Some(tool_class),
+                        },
+                        BufferEvent {
+                            call_id: Some(call_id),
+                            command,
+                            content,
+                            exit_code,
+                            kind: EventKind::ToolResult,
+                            outcome: Some(outcome),
+                            path,
+                            role: None,
+                            tool_class: Some(tool_class),
+                        },
+                    ],
+                },
+            ))
+        }
+        _ => Err(CaptureError::PayloadSchemaChanged),
     }
 }
 

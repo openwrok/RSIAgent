@@ -5,4 +5,4 @@ pub mod echo;
 pub mod gate;
 pub mod lines;
 pub mod prepare;
-pub mod tripwire;
+pub use evo_core::tripwire;

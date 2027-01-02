@@ -16,6 +16,8 @@ schemars.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 uuid.workspace = true
+regex-automata = { version = "=0.4.18", default-features = false, features = ["std", "syntax", "meta", "nfa-pikevm", "nfa-backtrack", "dfa-onepass", "hybrid", "perf-literal"] }
+unicode-normalization = "=0.1.25"
 [dev-dependencies]
 serde.workspace = true
 serde_json.workspace = true

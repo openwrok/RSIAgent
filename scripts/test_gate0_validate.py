@@ -591,9 +591,19 @@ class Gate0ValidatorTests(unittest.TestCase):
 
         extra = dict(files, **{"z.json": b"{}\n"})
         missing = {k: v for k, v in files.items() if k != "moved-paths.json"}
-        for name, bad in (("extra_file", extra), ("missing_file", missing)):
-            with self.subTest(case=name):
-                self._assert_single_class_hit("R-18", self._host_config_doc(bad))
+        with self.subTest(case="extra_file"):
+            # Keep hook_config_sha256 equal to the valid 3-file digest so
+            # rejection must come from the exact directory-entry check (plan2:G0-01).
+            extra_res = self._assert_single_class_hit(
+                "R-18",
+                self._host_config_doc(extra, digest=case["expected"]),
+            )
+            self.assertTrue(
+                any("must hold exactly" in err["message"] for err in extra_res["errors"]),
+                extra_res["errors"],
+            )
+        with self.subTest(case="missing_file"):
+            self._assert_single_class_hit("R-18", self._host_config_doc(missing))
 
     def test_r18_configuration_directory(self) -> None:
         good = _host_config_files()
@@ -626,13 +636,22 @@ class Gate0ValidatorTests(unittest.TestCase):
             "not_a_list": moved(json.dumps({"paths": entries}).encode("utf-8")),
             "not_strings": moved(json.dumps(entries + [1]).encode("utf-8")),
         }
+        good_digest = gv.host_config_digest(good)
         for name, files in bad_files.items():
             with self.subTest(case=name):
-                self._assert_single_class_hit(
+                # Keep hook_config_sha256 equal to the valid 3-file digest for
+                # extra_file so rejection exercises the exact 3-file listing gate.
+                digest = good_digest if name == "extra_file" else None
+                res = self._assert_single_class_hit(
                     "R-18",
-                    self._host_config_doc(files),
+                    self._host_config_doc(files, digest=digest),
                     check_cli=name == "extra_file",
                 )
+                if name == "extra_file":
+                    self.assertTrue(
+                        any("must hold exactly" in err["message"] for err in res["errors"]),
+                        res["errors"],
+                    )
 
         with self.subTest(case="digest_differs"):
             doc = self._host_config_doc(good, digest="0" * 64)

@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 from datetime import datetime, timezone
 import errno
+import importlib
 import importlib.util
 import inspect
 import json
@@ -41,8 +42,39 @@ def _load_sibling(name: str, filename: str) -> Any:
     return mod
 
 
+def _load_rsia_backend() -> Any:
+    """Load eval/memmin/rsia_backend.py, reusing any existing canonical module instance."""
+    path = (Path(__file__).resolve().parents[1] / "memmin" / "rsia_backend.py").resolve()
+    target = os.path.realpath(str(path))
+    for mod in list(sys.modules.values()):
+        ef = getattr(mod, "__file__", None)
+        if ef and os.path.realpath(ef) == target:
+            return mod
+    repo_root = str(Path(__file__).resolve().parents[2])
+    added = False
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+        added = True
+    prev, sys.dont_write_bytecode = sys.dont_write_bytecode, True
+    try:
+        return importlib.import_module("eval.memmin.rsia_backend")
+    finally:
+        sys.dont_write_bytecode = prev
+        if added and repo_root in sys.path:
+            sys.path.remove(repo_root)
+
+
+def _active_rsia_backend() -> Any:
+    """Return the active canonical eval.memmin.rsia_backend module."""
+    candidate = sys.modules.get("eval.memmin.rsia_backend")
+    if candidate is not None:
+        return candidate
+    return rsia_backend_mod
+
+
 runner_mod = _load_sibling("rsia_two_arm_runner", "runner.py")
 gate0_report_mod = _load_sibling("rsia_gate0_report", "gate0_report.py")
+rsia_backend_mod = _load_rsia_backend()
 metering_proxy = runner_mod.metering_proxy
 dispatch_ledger = runner_mod.dispatch_ledger
 grader_mod = runner_mod.grader_mod
@@ -57,6 +89,9 @@ FIXED_EVAL_ROOT: Path = Path("/var/tmp/rsia-eval-root")
 
 _FORBIDDEN_CONFIG_PATH_KEYS = frozenset(
     {"eval_root", "ledger_root", "dispatches_path", "inflight_log_path"}
+)
+_FORBIDDEN_KERNEL_CONFIG_KEYS = frozenset(
+    {"backend_binary_info", "in_process_tag_build", "build_v1_0_1_kernel_from_tag"}
 )
 _ALLOWED_LEDGER_CONFIG_KEYS = frozenset(
     {
@@ -293,6 +328,12 @@ def build_hard_stop_config_from_run_config(
                 f"run configuration must not specify {forbidden!r}; "
                 "evaluation root and ledger paths are fixed and derived internally"
             )
+    for forbidden_kernel_key in sorted(_FORBIDDEN_KERNEL_CONFIG_KEYS):
+        if forbidden_kernel_key in cfg:
+            raise runner_mod.PreDispatchCheckError(
+                f"run configuration must not specify {forbidden_kernel_key!r}; "
+                "paid evaluation verifies registered kernel binary identity live on disk and via /v1/health"
+            )
 
     ledger_cfg_raw = cfg.get("ledger")
     if not isinstance(ledger_cfg_raw, Mapping):
@@ -376,6 +417,11 @@ def build_hard_stop_config_from_run_config(
         )
 
     is_loopback = _is_loopback_model_endpoint(cfg.get("model_endpoint"))
+    if (not is_loopback) and ("arm_loopback_port" in cfg):
+        raise runner_mod.PreDispatchCheckError(
+            "non-loopback run configuration must not specify 'arm_loopback_port'; "
+            "kernel backend and surrogate ports are managed internally by VerifiedKernelHandle"
+        )
     fixed_eval_root, ledger_root, dispatches_path, inflight_log_path = (
         derive_fixed_ledger_paths(budget_line, registration_id, is_loopback=is_loopback)
     )
@@ -601,12 +647,12 @@ def run_production_evaluation(
     registration_commit: str,
     shared_host_config_dir: Path,
     expected_hook_config_sha256: str,
-    arm_loopback_port: int,
     agent_token_source: Path,
     budget_line: str,
     part: str | None,
     c_cap_usd_micros: int | None,
     plan: Sequence[Any],
+    arm_loopback_port: int | None = None,
     allowed_tool_types: Sequence[str] | frozenset[str] = (),
     credential_file: Path | None = None,
     credential_header: str = "x-api-key",
@@ -637,6 +683,9 @@ def run_production_evaluation(
     validator_script: Path | None = None,
     main_ref: str = main_dispatch_verify_mod.MAIN_REF,
     validator_timeout_secs: float = 120.0,
+    rsia_binary: Path | str | None = None,
+    rsia_binary_sha256: str | None = None,
+    backend_binary_info: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Verify budget authorization online and run a full serial evaluation through TwoArmRunner.
 
@@ -647,6 +696,10 @@ def run_production_evaluation(
         both be ``True``, ``grader_bwrap_isolation_supported()`` must be ``True``,
         ``executor_fn`` must be ``None``, and ``bwrap_executor_argv`` must be
         provided;
+      - kernel binary identity must verify as ``backend_identity == "registered_digest"``
+        via ``rsia_backend.verify_registered_kernel_binary_for_paid_entry``
+        (refusing empty ``REGISTERED_KERNEL_BINARY_SHA256``, ``built_from_tag``,
+        ``unverified``, or mismatched on-disk/health digests);
       - constructs the proxy factory exclusively via
         ``make_verified_bound_proxy_factory`` and wires per-arm online
         authorization re-verification before every arm launch.
@@ -688,113 +741,145 @@ def run_production_evaluation(
             raise runner_mod.PreDispatchCheckError(
                 "non-loopback production runs require pinned bwrap_executor_argv"
             )
+        if arm_loopback_port is not None:
+            raise runner_mod.PreDispatchCheckError(
+                "non-loopback production runs must not specify arm_loopback_port"
+            )
     _validate_eval_root_for_endpoint(eval_root=eval_root, is_loopback=is_loopback)
 
-    effective_on_arm_complete = on_arm_complete
-    if level == "gate0" and part == "main":
-        if on_arm_complete is not None:
-            raise runner_mod.PreDispatchCheckError(
-                "gate0 main automatically wires InterimStopMonitor; external on_arm_complete is forbidden"
+    rb_mod = _active_rsia_backend()
+    kernel_handle: Any | None = None
+    if not is_loopback:
+        stage_forbidden_roots: list[Path] = [
+            Path(eval_root),
+            Path(shared_host_config_dir),
+            Path(repo_root),
+            *(Path(p) for p in bwrap_extra_ro_paths),
+        ]
+        if bwrap_executor_argv:
+            stage_forbidden_roots.append(Path(bwrap_executor_argv[0]))
+        try:
+            kernel_handle = rb_mod.verify_registered_kernel_binary_for_paid_entry(
+                rsia_binary=rsia_binary,
+                expected_binary_sha256=rsia_binary_sha256,
+                backend_binary_info=backend_binary_info,
+                forbidden_roots=tuple(stage_forbidden_roots),
             )
-        if type(expected_runs_per_arm) is not int or expected_runs_per_arm < 1:
-            raise runner_mod.PreDispatchCheckError(
-                "gate0 main requires integer expected_runs_per_arm >= 1"
-            )
-        if type(interim_seed) is not int:
-            raise runner_mod.PreDispatchCheckError(
-                "gate0 main requires integer interim_seed"
-            )
-        if type(interim_valid_clusters) is not int or interim_valid_clusters < 1:
-            raise runner_mod.PreDispatchCheckError(
-                "gate0 main requires integer interim_valid_clusters >= 1"
-            )
-        cluster_order: list[str] = []
-        seen_clusters: set[str] = set()
-        for spec in plan:
-            cid = str(spec.cluster_id)
-            if cid not in seen_clusters:
-                seen_clusters.add(cid)
-                cluster_order.append(cid)
-        if not cluster_order:
-            raise runner_mod.PreDispatchCheckError("gate0 main requires a non-empty plan")
-        eff_treat, eff_ctrl = _resolve_gate0_main_arms(
-            plan, treatment_arm=treatment_arm, control_arm=control_arm
-        )
-        effective_on_arm_complete = gate0_report_mod.InterimStopMonitor(
-            cluster_order=cluster_order,
-            treatment_arm=eff_treat,
-            control_arm=eff_ctrl,
-            expected_runs_per_arm=expected_runs_per_arm,
-            interim_valid_clusters=interim_valid_clusters,
-            seed=interim_seed,
-        )
+        except rb_mod.PaidKernelIdentityError as exc:
+            raise runner_mod.PreDispatchCheckError(str(exc)) from exc
 
-    factory, verified_main_commit = runner_mod.make_verified_bound_proxy_factory(
-        ledger=ledger,
-        repo_root=Path(repo_root),
-        authorization_file=authorization_file,
-        model_endpoint=model_endpoint,
-        network_allowlist=network_allowlist,
-        prices=prices,
-        profile_max_output_tokens=profile_max_output_tokens,
-        expected_model_version=expected_model_version,
-        allowed_request_body_keys=allowed_request_body_keys,
-        allowed_request_headers=allowed_request_headers,
-        allowed_tool_types=allowed_tool_types,
-        credential_file=credential_file,
-        credential_header=credential_header,
-        credential_prefix=credential_prefix,
-        wall_clock_limit_ms=wall_clock_limit_ms,
-        main_cap_in=cap_in,
-        main_cap_out=cap_out,
-        pilot_cap_in=pilot_cap_in,
-        pilot_cap_out=pilot_cap_out,
-        validator_script=validator_script,
-        main_ref=main_ref,
-        validator_timeout_secs=validator_timeout_secs,
-    )
+    try:
+        with rb_mod.install_kernel_handle_signal_cleanup():
+            effective_on_arm_complete = on_arm_complete
+            if level == "gate0" and part == "main":
+                if on_arm_complete is not None:
+                    raise runner_mod.PreDispatchCheckError(
+                        "gate0 main automatically wires InterimStopMonitor; external on_arm_complete is forbidden"
+                    )
+                if type(expected_runs_per_arm) is not int or expected_runs_per_arm < 1:
+                    raise runner_mod.PreDispatchCheckError(
+                        "gate0 main requires integer expected_runs_per_arm >= 1"
+                    )
+                if type(interim_seed) is not int:
+                    raise runner_mod.PreDispatchCheckError(
+                        "gate0 main requires integer interim_seed"
+                    )
+                if type(interim_valid_clusters) is not int or interim_valid_clusters < 1:
+                    raise runner_mod.PreDispatchCheckError(
+                        "gate0 main requires integer interim_valid_clusters >= 1"
+                    )
+                cluster_order: list[str] = []
+                seen_clusters: set[str] = set()
+                for spec in plan:
+                    cid = str(spec.cluster_id)
+                    if cid not in seen_clusters:
+                        seen_clusters.add(cid)
+                        cluster_order.append(cid)
+                if not cluster_order:
+                    raise runner_mod.PreDispatchCheckError("gate0 main requires a non-empty plan")
+                eff_treat, eff_ctrl = _resolve_gate0_main_arms(
+                    plan, treatment_arm=treatment_arm, control_arm=control_arm
+                )
+                effective_on_arm_complete = gate0_report_mod.InterimStopMonitor(
+                    cluster_order=cluster_order,
+                    treatment_arm=eff_treat,
+                    control_arm=eff_ctrl,
+                    expected_runs_per_arm=expected_runs_per_arm,
+                    interim_valid_clusters=interim_valid_clusters,
+                    seed=interim_seed,
+                )
 
-    runner = runner_mod.TwoArmRunner(
-        registration_id=registration_id,
-        level=level,
-        eval_root=Path(eval_root),
-        outcomes_path=Path(outcomes_path),
-        transcript_manifest_path=Path(transcript_manifest_path),
-        registration_repo_root=Path(repo_root),
-        registration_commit=registration_commit,
-        shared_host_config_dir=Path(shared_host_config_dir),
-        expected_hook_config_sha256=expected_hook_config_sha256,
-        proxy_factory=factory,
-        arm_loopback_port=arm_loopback_port,
-        agent_token_source=Path(agent_token_source),
-        budget_line=budget_line,
-        part=part,
-        c_cap_usd_micros=c_cap_usd_micros,
-        price_snapshot=prices,
-        expected_model_version=expected_model_version,
-        executor_fn=executor_fn,
-        exposure_ledger_path=exposure_ledger_path,
-        forbidden_arm_names=forbidden_arm_names,
-        bait_credential=bait_credential,
-        cap_in=cap_in,
-        cap_out=cap_out,
-        pilot_cap_in=pilot_cap_in,
-        pilot_cap_out=pilot_cap_out,
-        wall_clock_limit_ms=wall_clock_limit_ms,
-        per_arm_auth_check=factory.reverify_authorization,
-        on_arm_complete=effective_on_arm_complete,
-        allow_resume=bool(allow_resume),
-        require_bwrap_isolation=bool(require_bwrap_isolation),
-        require_grader_bwrap_isolation=bool(require_grader_bwrap_isolation),
-        bwrap_path=Path(bwrap_path),
-        bwrap_env_record_path=bwrap_env_record_path,
-        bwrap_forbidden_paths=bwrap_forbidden_paths,
-        bwrap_extra_ro_paths=bwrap_extra_ro_paths,
-        bwrap_executor_argv=bwrap_executor_argv,
-    )
-    summary = runner.run_all(plan)
-    summary["verified_main_commit"] = verified_main_commit
-    return summary
+            factory, verified_main_commit = runner_mod.make_verified_bound_proxy_factory(
+                ledger=ledger,
+                repo_root=Path(repo_root),
+                authorization_file=authorization_file,
+                model_endpoint=model_endpoint,
+                network_allowlist=network_allowlist,
+                prices=prices,
+                profile_max_output_tokens=profile_max_output_tokens,
+                expected_model_version=expected_model_version,
+                allowed_request_body_keys=allowed_request_body_keys,
+                allowed_request_headers=allowed_request_headers,
+                allowed_tool_types=allowed_tool_types,
+                credential_file=credential_file,
+                credential_header=credential_header,
+                credential_prefix=credential_prefix,
+                wall_clock_limit_ms=wall_clock_limit_ms,
+                main_cap_in=cap_in,
+                main_cap_out=cap_out,
+                pilot_cap_in=pilot_cap_in,
+                pilot_cap_out=pilot_cap_out,
+                validator_script=validator_script,
+                main_ref=main_ref,
+                validator_timeout_secs=validator_timeout_secs,
+                kernel_handle=kernel_handle,
+            )
+
+            runner = runner_mod.TwoArmRunner(
+                registration_id=registration_id,
+                level=level,
+                eval_root=Path(eval_root),
+                outcomes_path=Path(outcomes_path),
+                transcript_manifest_path=Path(transcript_manifest_path),
+                registration_repo_root=Path(repo_root),
+                registration_commit=registration_commit,
+                shared_host_config_dir=Path(shared_host_config_dir),
+                expected_hook_config_sha256=expected_hook_config_sha256,
+                proxy_factory=factory,
+                arm_loopback_port=arm_loopback_port,
+                kernel_handle=kernel_handle,
+                agent_token_source=Path(agent_token_source),
+                budget_line=budget_line,
+                part=part,
+                c_cap_usd_micros=c_cap_usd_micros,
+                price_snapshot=prices,
+                expected_model_version=expected_model_version,
+                executor_fn=executor_fn,
+                exposure_ledger_path=exposure_ledger_path,
+                forbidden_arm_names=forbidden_arm_names,
+                bait_credential=bait_credential,
+                cap_in=cap_in,
+                cap_out=cap_out,
+                pilot_cap_in=pilot_cap_in,
+                pilot_cap_out=pilot_cap_out,
+                wall_clock_limit_ms=wall_clock_limit_ms,
+                per_arm_auth_check=factory.reverify_authorization,
+                on_arm_complete=effective_on_arm_complete,
+                allow_resume=bool(allow_resume),
+                require_bwrap_isolation=bool(require_bwrap_isolation),
+                require_grader_bwrap_isolation=bool(require_grader_bwrap_isolation),
+                bwrap_path=Path(bwrap_path),
+                bwrap_env_record_path=bwrap_env_record_path,
+                bwrap_forbidden_paths=bwrap_forbidden_paths,
+                bwrap_extra_ro_paths=bwrap_extra_ro_paths,
+                bwrap_executor_argv=bwrap_executor_argv,
+            )
+            summary = runner.run_all(plan)
+            summary["verified_main_commit"] = verified_main_commit
+            return summary
+    finally:
+        if kernel_handle is not None and type(kernel_handle) is rb_mod.VerifiedKernelHandle:
+            rb_mod.VerifiedKernelHandle.close(kernel_handle)
 
 
 def _build_plan_from_config(raw_plan: Sequence[Mapping[str, Any]]) -> list[Any]:
@@ -1166,7 +1251,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             registration_commit=str(cfg["registration_commit"]),
             shared_host_config_dir=Path(cfg["shared_host_config_dir"]),
             expected_hook_config_sha256=str(cfg["expected_hook_config_sha256"]),
-            arm_loopback_port=int(cfg["arm_loopback_port"]),
+            arm_loopback_port=(
+                int(cfg["arm_loopback_port"])
+                if cfg.get("arm_loopback_port") is not None
+                else None
+            ),
             agent_token_source=Path(cfg["agent_token_source"]),
             budget_line=str(cfg["budget_line"]),
             part=cfg.get("part"),
@@ -1194,6 +1283,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             bwrap_executor_argv=(
                 tuple(cfg["bwrap_executor_argv"]) if cfg.get("bwrap_executor_argv") else None
             ),
+            rsia_binary=(
+                Path(cfg["rsia_binary"])
+                if isinstance(cfg.get("rsia_binary"), str) and cfg.get("rsia_binary")
+                else cfg.get("rsia_binary")
+            ),
+            rsia_binary_sha256=cfg.get("rsia_binary_sha256"),
         )
     print(json.dumps(summary, sort_keys=True))
     return 0

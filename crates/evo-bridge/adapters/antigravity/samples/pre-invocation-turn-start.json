@@ -1,0 +1,12 @@
+{
+  "conversationId": "agy-sample-conv-001",
+  "workspacePaths": [
+    "/tmp/sample-repo"
+  ],
+  "modelName": "auto",
+  "lastUserInput": "Fix the failing unit test",
+  "hookEventName": "PreInvocation",
+  "cwd": "/tmp/sample-repo",
+  "invocationNum": 0,
+  "initialNumSteps": 1
+}

@@ -1,0 +1,19 @@
+{
+  "conversationId": "agy-sample-conv-001",
+  "workspacePaths": [
+    "/tmp/sample-repo"
+  ],
+  "modelName": "auto",
+  "hookEventName": "PostToolUse",
+  "cwd": "/tmp/sample-repo",
+  "stepIdx": 3,
+  "toolCall": {
+    "id": "toolu_agy_01",
+    "name": "run_command",
+    "args": {
+      "CommandLine": "cargo test --lib"
+    }
+  },
+  "result": "Command exited with code 101.\n\nCommand output:\ntest result: FAILED.\n",
+  "error": ""
+}

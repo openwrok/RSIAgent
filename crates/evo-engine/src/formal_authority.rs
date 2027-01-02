@@ -6310,6 +6310,58 @@ pub(crate) async fn assert_complete_batch_environment_signature_in_session(
 }
 
 #[allow(clippy::too_many_arguments)]
+async fn try_project_verified_existing_signature_in_session(
+    s: &mut Session,
+    ctx: &Context,
+    sig_ctx: &Context,
+    ticket_id: &str,
+    sig_id: &str,
+    report_id: &str,
+    report_digest: &str,
+    verdict: &str,
+) -> Result<bool> {
+    let existing_row = match s.object_row(sig_ctx, "artifact", sig_id).await {
+        Ok(row) => row,
+        Err(err) => {
+            if is_hard_read_or_collection_error_in_session(s, ctx, ticket_id, &err).await {
+                return Err(err);
+            }
+            return Ok(false);
+        }
+    };
+    if existing_row.is_none() {
+        return Ok(false);
+    }
+    let existing: EnvironmentSignatureV1 =
+        match attested_read(s, sig_ctx, "artifact", sig_id, Role::Evaluator).await {
+            Ok(sig) => sig,
+            Err(err) => {
+                if is_hard_read_or_collection_error_in_session(s, ctx, ticket_id, &err).await {
+                    return Err(err);
+                }
+                return Ok(false);
+            }
+        };
+    if let Err(err) = existing.validate_schema_invariants() {
+        if is_hard_read_or_collection_error_in_session(s, ctx, ticket_id, &err).await {
+            return Err(err);
+        }
+        return Ok(false);
+    }
+    if existing.schema_version == ENVIRONMENT_SIGNATURE_SCHEMA
+        && existing.id == sig_id
+        && existing.subject.kind == "formal_report"
+        && existing.subject.id == report_id
+        && existing.subject.digest == report_digest
+    {
+        project_signed_report_in_session(s, ctx, report_id, report_digest, verdict, &existing)
+            .await?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn insert_only_or_project_existing_signature_in_session(
     s: &mut Session,
     ctx: &Context,
@@ -6338,52 +6390,19 @@ async fn insert_only_or_project_existing_signature_in_session(
         }
     };
     if existing_row.is_some() {
-        let existing: EnvironmentSignatureV1 =
-            match attested_read(s, sig_ctx, "artifact", &signature.id, Role::Evaluator).await {
-                Ok(sig) => sig,
-                Err(err) => {
-                    if is_hard_read_or_collection_error_in_session(s, ctx, ticket_id, &err).await {
-                        return Err(err);
-                    }
-                    return record_unsigned_projection_and_skip_audit(
-                        s,
-                        ctx,
-                        report_id,
-                        report_digest,
-                        verdict,
-                        Some("insert_only_conflict"),
-                    )
-                    .await;
-                }
-            };
-        if let Err(err) = existing.validate_schema_invariants() {
-            if is_hard_read_or_collection_error_in_session(s, ctx, ticket_id, &err).await {
-                return Err(err);
-            }
-            return record_unsigned_projection_and_skip_audit(
-                s,
-                ctx,
-                report_id,
-                report_digest,
-                verdict,
-                Some("insert_only_conflict"),
-            )
-            .await;
-        }
-        if existing.id == signature.id
-            && existing.subject.kind == "formal_report"
-            && existing.subject.id == report_id
-            && existing.subject.digest == report_digest
+        if try_project_verified_existing_signature_in_session(
+            s,
+            ctx,
+            sig_ctx,
+            ticket_id,
+            &signature.id,
+            report_id,
+            report_digest,
+            verdict,
+        )
+        .await?
         {
-            return project_signed_report_in_session(
-                s,
-                ctx,
-                report_id,
-                report_digest,
-                verdict,
-                &existing,
-            )
-            .await;
+            return Ok(());
         }
         return record_unsigned_projection_and_skip_audit(
             s,
@@ -6395,25 +6414,37 @@ async fn insert_only_or_project_existing_signature_in_session(
         )
         .await;
     }
-    // Write phase: hard storage/clock/audit-chain errors (including Internal) roll back.
-    match put_environment_signature_in_session(s, sig_ctx, signature).await {
-        Ok(()) => {
-            project_signed_report_in_session(s, ctx, report_id, report_digest, verdict, signature)
-                .await
+    // Complete all pure pre-write checks before the first DML so invalid
+    // signatures stay on the soft path while any write-phase error rolls back
+    // the whole transaction cleanly (plan2:AM-52, plan2:D-87).
+    if let Err(err) = identifier(&signature.id)
+        .and_then(|()| signature.validate_schema_invariants())
+        .and_then(|()| signature.applicable_config_json().map(|_| ()))
+    {
+        if is_hard_read_or_collection_error_in_session(s, ctx, ticket_id, &err).await {
+            return Err(err);
         }
-        Err(err) if !is_hard_storage_or_clock_error(&err) => {
-            record_unsigned_projection_and_skip_audit(
-                s,
-                ctx,
-                report_id,
-                report_digest,
-                verdict,
-                Some("insert_only_conflict"),
-            )
-            .await
-        }
-        Err(err) => Err(err),
+        return record_unsigned_projection_and_skip_audit(
+            s,
+            ctx,
+            report_id,
+            report_digest,
+            verdict,
+            Some("signature_schema_invalid"),
+        )
+        .await;
     }
+    // Write phase: once persistence starts, every error rolls back the transaction.
+    s.put(
+        sig_ctx,
+        "artifact",
+        &signature.id,
+        sig_ctx.actor(),
+        signature,
+    )
+    .await?;
+    attest_content(s, sig_ctx, "artifact", &signature.id, signature).await?;
+    project_signed_report_in_session(s, ctx, report_id, report_digest, verdict, signature).await
 }
 
 /// Atomically persists the formal report's environment signature (on V3
@@ -6487,6 +6518,23 @@ pub(crate) async fn record_formal_report_signature_and_projection_in_session(
                 )));
             }
             FormalReportSignatureMode::EarlyStopped { .. } | FormalReportSignatureMode::Invalid => {
+                let sig_id = environment_signature_id("formal_report", report_id)?;
+                let sig_ctx =
+                    Context::new(ctx.namespace(), &ticket.evaluator_actor, Role::Evaluator)?;
+                if try_project_verified_existing_signature_in_session(
+                    s,
+                    ctx,
+                    &sig_ctx,
+                    &ticket.id,
+                    &sig_id,
+                    report_id,
+                    report_digest,
+                    verdict,
+                )
+                .await?
+                {
+                    return Ok(());
+                }
                 return record_unsigned_projection_and_skip_audit(
                     s,
                     ctx,
@@ -6637,7 +6685,23 @@ pub(crate) async fn record_formal_report_signature_and_projection_in_session(
                 .await;
             }
             signature.created_at_ms = existing.created_at_ms;
-            signature.validate_schema_invariants()?;
+            if let Err(err) = identifier(&signature.id)
+                .and_then(|()| signature.validate_schema_invariants())
+                .and_then(|()| signature.applicable_config_json().map(|_| ()))
+            {
+                if is_hard_read_or_collection_error_in_session(s, ctx, &ticket.id, &err).await {
+                    return Err(err);
+                }
+                return record_unsigned_projection_and_skip_audit(
+                    s,
+                    ctx,
+                    report_id,
+                    report_digest,
+                    verdict,
+                    Some("signature_schema_invalid"),
+                )
+                .await;
+            }
             let mut normalized_existing = existing.clone();
             normalized_existing.subject.digest = signature.subject.digest.clone();
             normalized_existing.host_model = signature.host_model.clone();
@@ -6655,6 +6719,7 @@ pub(crate) async fn record_formal_report_signature_and_projection_in_session(
             let old_sig_digest = evo_core::canonical_fingerprint(&existing)?;
             let new_sig_digest = evo_core::canonical_fingerprint(&signature)?;
             if old_sig_digest != new_sig_digest {
+                // Write phase: once persistence starts, every error rolls back the transaction.
                 s.put(
                     &sig_ctx,
                     "artifact",
@@ -15177,6 +15242,29 @@ fn format_commit_execution_reconciliation_line(
     refusal_code: &str,
     status: &str,
 ) -> String {
+    format_commit_execution_reconciliation_line_with_block_reason(
+        ticket_id,
+        call_id,
+        dispatch_id,
+        response_utf8,
+        provider,
+        refusal_code,
+        status,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn format_commit_execution_reconciliation_line_with_block_reason(
+    ticket_id: &str,
+    call_id: &str,
+    dispatch_id: &str,
+    response_utf8: &str,
+    provider: &RegisteredExternalProviderV3,
+    refusal_code: &str,
+    status: &str,
+    block_reason: Option<CommitExecutionBlockReason>,
+) -> String {
     let tid = if identifier(ticket_id).is_ok() {
         ticket_id
     } else {
@@ -15234,7 +15322,7 @@ fn format_commit_execution_reconciliation_line(
         }
         _ => (None, false),
     };
-    serde_json::json!({
+    let mut record = serde_json::json!({
         "event": "formal_post_spend_reconciliation",
         "operation": "commit_execution",
         "ticket_id": tid,
@@ -15251,8 +15339,14 @@ fn format_commit_execution_reconciliation_line(
         "response_bytes": response_utf8.len(),
         "refusal_code": code,
         "status": st,
-    })
-    .to_string()
+    });
+    if let Some(reason) = block_reason
+        && let Some(map) = record.as_object_mut()
+    {
+        map.insert("response_usable".into(), serde_json::json!(false));
+        map.insert("block_reason".into(), serde_json::json!(reason));
+    }
+    record.to_string()
 }
 
 pub fn format_post_spend_abort_reconciliation_line(
@@ -15842,7 +15936,7 @@ async fn send_provider_request_with_pre_write_retries(
                     return (
                         ProviderCallOutcome::Failed {
                             reason_kind: "provider_http_non_2xx",
-                            possibly_billed: false,
+                            possibly_billed: response.status().is_server_error(),
                             received_bytes: 0,
                         },
                         attempts,
@@ -16270,15 +16364,23 @@ async fn execute_task_client_inner(
             } else if pending_retry_emitted
                 && let Some(ref response_utf8) = validated_response_for_reconcile
             {
-                emit_diag(format_commit_execution_reconciliation_line(
-                    &input.ticket_id,
-                    &prep.call_id,
-                    &prep.dispatch_id,
-                    response_utf8,
-                    &prep.provider_registration,
-                    "none",
-                    "committed",
-                ));
+                let block_reason = if commit_resp.response_usable == Some(false) {
+                    commit_resp.block_reason
+                } else {
+                    None
+                };
+                emit_diag(
+                    format_commit_execution_reconciliation_line_with_block_reason(
+                        &input.ticket_id,
+                        &prep.call_id,
+                        &prep.dispatch_id,
+                        response_utf8,
+                        &prep.provider_registration,
+                        "none",
+                        "committed",
+                        block_reason,
+                    ),
+                );
             }
             Ok(envelope)
         }
@@ -17225,7 +17327,7 @@ pub(crate) fn require_builtin_default_strategy(strategy: &Strategy) -> Result<()
 }
 
 /// The fixed empty-root value may only be inherited from authenticated P.
-fn require_resolved_strategy(strategy: &Strategy, parent: &Strategy) -> Result<()> {
+pub(crate) fn require_resolved_strategy(strategy: &Strategy, parent: &Strategy) -> Result<()> {
     strategy.validate()?;
     if require_builtin_default_strategy(strategy).is_ok() {
         return Ok(());
@@ -24332,6 +24434,87 @@ impl CurrentVerifiedCompilerInputs {
         let content = self.content()?;
         content.replay(bundle, &BTreeSet::new())
     }
+    pub fn content_v4(&self) -> Result<evo_core::contract::CompleteProfileContentProofV4> {
+        let complete = self.profile.complete().ok_or_else(|| {
+            Error::Conflict("v4 bundle requires frozen compiler profile v2".into())
+        })?;
+        let parent = match &self.parent {
+            CurrentParentBody::EmptyRoot(root) => {
+                evo_core::contract::ParentContentV4::EmptyRoot(project_empty_root(root)?)
+            }
+            CurrentParentBody::Bundle { bundle, .. } => {
+                evo_core::contract::ParentContentV4::BundleV3(bundle.clone())
+            }
+        };
+        evo_core::contract::CompleteProfileContentProofV4::from_content(
+            Profile {
+                id: self.profile.profile_id.clone(),
+                evolution_enabled: true,
+                parent_digest: self.binding.parent_digest.clone(),
+                baseline_digest: self.binding.baseline_digest.clone(),
+            },
+            parent,
+            project_complete_frozen_profile(complete)?,
+        )
+    }
+    pub fn compile_v4(
+        &self,
+        skill_patch: &SkillPatch,
+        improver_patch: &ImproverPatch,
+        memory_policy_patch: &evo_core::memory_policy::MemoryPolicyPatch,
+    ) -> Result<evo_core::contract::ResolvedBundleV4> {
+        let content = self.content_v4()?;
+        let bundle = evo_core::contract::compile_complete_bundle_v4(
+            evo_core::contract::CompleteCompilePartsV4 {
+                content: &content,
+                skill_patch,
+                improver_patch,
+                memory_policy_patch,
+                revoked: &BTreeSet::new(),
+            },
+        )?;
+        require_resolved_strategy(&bundle.improver, self.parent_values().1)?;
+        Ok(bundle)
+    }
+    pub fn compile_search_edit_v4(
+        &self,
+        desired: &SkillSnapshot,
+        patch: &ImproverPatch,
+        memory_policy_patch: &evo_core::memory_policy::MemoryPolicyPatch,
+    ) -> Result<evo_core::contract::ResolvedBundleV4> {
+        let profile = Profile {
+            id: self.profile.profile_id.clone(),
+            evolution_enabled: true,
+            parent_digest: self.binding.parent_digest.clone(),
+            baseline_digest: self.binding.baseline_digest.clone(),
+        };
+        let (strategy, _) = evo_core::contract::compile_improver(
+            &profile,
+            &self.search_parent_strategy,
+            &self.profile.baseline_strategy,
+            patch,
+        )?;
+        self.compile_v4(
+            &rebase_skill_patch(self.parent_skill(), desired)?,
+            &ImproverPatch {
+                instruction: evo_core::contract::PatchOp::Set {
+                    value: strategy.instruction,
+                },
+                max_candidates: evo_core::contract::PatchOp::Set {
+                    value: strategy.max_candidates,
+                },
+                max_rounds: evo_core::contract::PatchOp::Set {
+                    value: strategy.max_rounds,
+                },
+            },
+            memory_policy_patch,
+        )
+    }
+    pub fn replay_v4(&self, bundle: &evo_core::contract::ResolvedBundleV4) -> Result<()> {
+        require_resolved_strategy(&bundle.improver, self.parent_values().1)?;
+        let content = self.content_v4()?;
+        evo_core::contract::replay_complete_resolved_bundle_v4(bundle, &content, &BTreeSet::new())
+    }
 }
 
 pub async fn resolve_current_compiler_inputs(
@@ -25690,6 +25873,8 @@ pub enum CurrentParentMaterial {
         bundle: ResolvedBundleV3,
     },
 }
+pub use crate::compiler::{ApprovedReleaseParentBundle, ParentMaterialV4};
+
 impl CurrentVerifiedCompilerInputs {
     pub(crate) fn original_material(&self) -> (LoadedFrozenCompilerProfile, CurrentParentMaterial) {
         let parent = match &self.parent {
@@ -25704,6 +25889,21 @@ impl CurrentVerifiedCompilerInputs {
             }
         };
         (self.profile.clone(), parent)
+    }
+    pub fn original_material_v4(&self) -> Result<(FrozenCompilerProfileV2, ParentMaterialV4)> {
+        let complete = self.profile.complete().cloned().ok_or_else(|| {
+            Error::Conflict("v4 bundle requires frozen compiler profile v2".into())
+        })?;
+        let parent = match &self.parent {
+            CurrentParentBody::EmptyRoot(root) => {
+                ParentMaterialV4::EmptyRoot { root: root.clone() }
+            }
+            CurrentParentBody::Bundle { release_id, bundle } => ParentMaterialV4::ApprovedRelease {
+                release_id: release_id.clone(),
+                bundle: ApprovedReleaseParentBundle::V3(bundle.clone()),
+            },
+        };
+        Ok((complete, parent))
     }
 }
 pub(crate) async fn replay_current_record_material(
@@ -25854,6 +26054,165 @@ pub(crate) async fn replay_current_record_material(
     // Liveness of these original immutable dependencies is current. Historical
     // profile-selection/pointer/watermark observations are not rewritten as new input.
     let roots = baseline
+        .dependencies
+        .iter()
+        .map(|d| (d.kind.clone(), d.id.clone()))
+        .collect::<Vec<_>>();
+    read_typed_closure(s, ctx, &roots).await?;
+    Ok(())
+}
+
+/// Resolves live compiler inputs in `s`, compiles a `ResolvedBundleV4`, re-resolves
+/// canonical output inputs, and returns a validated `AuthenticatedBundleRecordV4`
+/// without persisting to `objects` (persistence lands with candidate v3 and cleanup).
+pub async fn build_authenticated_bundle_v4_in_session(
+    s: &mut Session,
+    ctx: &Context,
+    input: &CompilerInputRequest,
+    skill_patch: &SkillPatch,
+    improver_patch: &ImproverPatch,
+    memory_policy_patch: &evo_core::memory_policy::MemoryPolicyPatch,
+    scope: crate::compiler::CredentialIdScope<'_>,
+) -> Result<(
+    evo_core::contract::ResolvedBundleV4,
+    crate::compiler::AuthenticatedBundleRecordV4,
+    CurrentVerifiedCompilerInputs,
+)> {
+    let verified = resolve_current_compiler_inputs(s, ctx, input).await?;
+    let bundle = verified.compile_v4(skill_patch, improver_patch, memory_policy_patch)?;
+    let mut output = verified.request_for_search_parent(bundle.skill.clone());
+    output.search_parent_strategy = bundle.improver.clone();
+    let output_inputs = resolve_current_compiler_inputs(s, ctx, &output).await?;
+    output_inputs.replay_v4(&bundle)?;
+    let (original_baseline, original_parent) = output_inputs.original_material_v4()?;
+    let record = crate::compiler::AuthenticatedBundleRecordV4 {
+        id: crate::compiler::credential_id_for_scope(&bundle.digest, scope)?,
+        schema_version: crate::compiler::AUTHENTICATED_BUNDLE_SCHEMA_V4.into(),
+        bundle: bundle.clone(),
+        input: output,
+        binding: output_inputs.binding().clone(),
+        original_baseline,
+        original_parent,
+    };
+    record.validate_and_replay(scope)?;
+    Ok((bundle, record, output_inputs))
+}
+
+/// Replays an `AuthenticatedBundleRecordV4` against live attested storage in `s`,
+/// verifying profile v2 equality, parent selection and authority, and liveness of
+/// `baseline_v2.dependencies` via `read_typed_closure` (full compiler-input
+/// re-resolution and byte-for-byte `binding` comparison are wired with downstream
+/// v4 parent and candidate persistence).
+pub async fn replay_v4_record_material_in_session(
+    s: &mut Session,
+    ctx: &Context,
+    record: &crate::compiler::AuthenticatedBundleRecordV4,
+    scope: crate::compiler::CredentialIdScope<'_>,
+    visiting: &mut BTreeSet<String>,
+) -> Result<()> {
+    record.validate_and_replay(scope)?;
+    if record.binding.namespace != ctx.namespace() {
+        return Err(Error::Conflict(
+            "authenticated v4 namespace differs from context".into(),
+        ));
+    }
+    let baseline: LoadedFrozenCompilerProfile = attested_read(
+        s,
+        ctx,
+        "artifact",
+        &record.original_baseline.id,
+        Role::Admin,
+    )
+    .await?;
+    baseline.validate(ctx)?;
+    let baseline_v2 = baseline
+        .complete()
+        .ok_or_else(|| Error::Conflict("v4 bundle requires frozen compiler profile v2".into()))?;
+    if serde_json::to_vec(baseline_v2).map_err(|_| Error::Internal)?
+        != serde_json::to_vec(&record.original_baseline).map_err(|_| Error::Internal)?
+    {
+        return Err(Error::Conflict(
+            "full frozen profile original differs".into(),
+        ));
+    }
+    match &record.original_parent {
+        ParentMaterialV4::EmptyRoot { root: stored } => {
+            let original: EmptyRootAuthorization =
+                attested_read(s, ctx, "artifact", &stored.id, Role::Admin).await?;
+            original.validate(ctx, &baseline)?;
+            exact_root_projection(&original, &project_empty_root(stored)?)?;
+            match parent_selection(s, ctx, &record.bundle.parent_digest).await? {
+                ParentAuthority::EmptyRoot { id } if id == original.id => {}
+                _ => return Err(Error::Forbidden),
+            }
+        }
+        ParentMaterialV4::ApprovedRelease {
+            release_id,
+            bundle: stored,
+        } => {
+            match parent_selection(s, ctx, &record.bundle.parent_digest).await? {
+                ParentAuthority::ApprovedRelease { release_id: id } if id == *release_id => {}
+                _ => return Err(Error::Forbidden),
+            }
+            let release: crate::release_store::PersistentRelease =
+                attested_read(s, ctx, "release", release_id, Role::Admin).await?;
+            if !matches!(
+                release.state,
+                crate::release_store::PersistentReleaseState::Approved
+                    | crate::release_store::PersistentReleaseState::Canary
+                    | crate::release_store::PersistentReleaseState::Active
+                    | crate::release_store::PersistentReleaseState::Superseded
+            ) {
+                return Err(Error::Forbidden);
+            }
+            if release.bundle_digest != stored.digest()
+                || release.profile_id != baseline_v2.profile_id
+                || release.environment_digest != baseline_v2.environment_digest
+            {
+                return Err(Error::Conflict(
+                    "authenticated v4 parent release metadata differs".into(),
+                ));
+            }
+            match stored {
+                ApprovedReleaseParentBundle::V3(stored_v3) => {
+                    let wire: crate::release_store::ReadCandidate =
+                        s.need(ctx, "artifact", &release.candidate_id).await?;
+                    let candidate = wire.current()?;
+                    verify_current_release_principal(s, ctx, &release, candidate).await?;
+                    verify_current_issued_authority(s, ctx, &release.report_id, candidate).await?;
+                    if serde_json::to_vec(&candidate.bundle).map_err(|_| Error::Internal)?
+                        != serde_json::to_vec(stored_v3).map_err(|_| Error::Internal)?
+                    {
+                        return Err(Error::Conflict(
+                            "authenticated parent original differs".into(),
+                        ));
+                    }
+                    let parent = Box::pin(crate::compiler::read_current_parent_bundle_in_session(
+                        s,
+                        ctx,
+                        &stored_v3.digest,
+                        &release.environment_digest,
+                        candidate.revoke_watermark,
+                        visiting,
+                    ))
+                    .await?;
+                    if serde_json::to_vec(&parent.bundle).map_err(|_| Error::Internal)?
+                        != serde_json::to_vec(stored_v3).map_err(|_| Error::Internal)?
+                    {
+                        return Err(Error::Conflict(
+                            "authenticated parent material differs".into(),
+                        ));
+                    }
+                }
+                ApprovedReleaseParentBundle::V4(_) => {
+                    return Err(Error::Conflict(
+                        "v4 parent release candidate lookup requires v3 candidate reader".into(),
+                    ));
+                }
+            }
+        }
+    }
+    let roots = baseline_v2
         .dependencies
         .iter()
         .map(|d| (d.kind.clone(), d.id.clone()))
@@ -88592,7 +88951,51 @@ mod finalize_environment_signature_tests {
     }
 
     #[tokio::test]
-    async fn finalize_all_terminations_views_backfill_routed_rollback_and_guard_matrix() {
+    async fn finalize_matrix_complete_batch_models_and_backfill() {
+        run_finalize_hardening_matrix_slice(
+            "complete_models_views",
+            "finalize_matrix_complete_batch_models_and_backfill",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn finalize_matrix_early_stopped_invalid_and_backfill() {
+        run_finalize_hardening_matrix_slice(
+            "early_stopped_invalid_views",
+            "finalize_matrix_early_stopped_invalid_and_backfill",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn finalize_matrix_routed_finalize_and_negatives() {
+        run_finalize_hardening_matrix_slice(
+            "routed",
+            "finalize_matrix_routed_finalize_and_negatives",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn finalize_matrix_guard_mutations_and_fallbacks() {
+        run_finalize_hardening_matrix_slice(
+            "guards_and_fallbacks",
+            "finalize_matrix_guard_mutations_and_fallbacks",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn finalize_matrix_early_stop_chain_and_delivery_guards() {
+        run_finalize_hardening_matrix_slice(
+            "chain_and_delivery",
+            "finalize_matrix_early_stop_chain_and_delivery_guards",
+        )
+        .await;
+    }
+
+    async fn run_finalize_hardening_matrix_slice(slice: &str, test_fn: &str) {
         const CHILD: &str = "RSIA_TEST_FINALIZE_HARDENING_CHILD";
         const SERVING_KEY: &str = "RSIA_TEST_FINH_SERVING_KEY";
         const SERVING_SECRET: &str = "serving-finh-secret-32bytes-000001";
@@ -88603,12 +89006,10 @@ mod finalize_environment_signature_tests {
             let mut perms = std::fs::metadata(dir.path()).unwrap().permissions();
             std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o700);
             std::fs::set_permissions(dir.path(), perms).unwrap();
+            let test_path =
+                format!("formal_authority::finalize_environment_signature_tests::{test_fn}");
             let out = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "formal_authority::finalize_environment_signature_tests::finalize_all_terminations_views_backfill_routed_rollback_and_guard_matrix",
-                    "--nocapture",
-                ])
+                .args(["--exact", &test_path, "--nocapture"])
                 .current_dir(dir.path())
                 .env(CHILD, "1")
                 .env("RUST_MIN_STACK", super::LARGE_TEST_BODY_STACK)
@@ -89297,9 +89698,90 @@ mod finalize_environment_signature_tests {
             }
         };
 
-        // --- SECTION 1: Trusted clock, CompleteBatch (single / mixed / unknown / partial-missing),
-        // unsigned legacy ProgramFixture, view.reports.list 5-field projection, and backfill parity ---
-        let (tk_single, sig_single, derived_id, tk_mixed, tk_unk, tk_part, tk_pf, t_single_ms) =
+        #[derive(Debug, PartialEq, Eq)]
+        struct ReportIndexRow {
+            report_digest: String,
+            record_kind: String,
+            report_kind: String,
+            verdict: String,
+            grader_isolation: Option<String>,
+            applicable_config_json: String,
+            model_unverified: i64,
+            state: String,
+            created_at_ms: i64,
+        }
+        let read_view_report_index_rows = || {
+            let db_path = db_path.clone();
+            async move {
+                use evo_storage::sqlx::Row as _;
+                let mut conn: evo_storage::sqlx::SqliteConnection =
+                    <evo_storage::sqlx::SqliteConnection as evo_storage::sqlx::Connection>::connect(
+                        &format!("sqlite://{}", db_path.display()),
+                    )
+                    .await
+                    .unwrap();
+                let rows = evo_storage::sqlx::query(
+                    "SELECT report_id, report_digest, record_kind, report_kind, verdict, \
+                            grader_isolation, applicable_config_json, model_unverified, state, \
+                            created_at_ms \
+                     FROM view_report_index WHERE namespace='n' ORDER BY report_id",
+                )
+                .fetch_all(&mut conn)
+                .await
+                .unwrap();
+                <evo_storage::sqlx::SqliteConnection as evo_storage::sqlx::Connection>::close(conn)
+                    .await
+                    .unwrap();
+                let mut map: BTreeMap<String, ReportIndexRow> = BTreeMap::new();
+                for row in rows {
+                    let id: String = row.get(0);
+                    map.insert(
+                        id,
+                        ReportIndexRow {
+                            report_digest: row.get(1),
+                            record_kind: row.get(2),
+                            report_kind: row.get(3),
+                            verdict: row.get(4),
+                            grader_isolation: row.get(5),
+                            applicable_config_json: row.get(6),
+                            model_unverified: row.get(7),
+                            state: row.get(8),
+                            created_at_ms: row.get(9),
+                        },
+                    );
+                }
+                map
+            }
+        };
+
+        let read_skipped_audits = || {
+            let db_path = db_path.clone();
+            async move {
+                let mut conn: evo_storage::sqlx::SqliteConnection =
+                    <evo_storage::sqlx::SqliteConnection as evo_storage::sqlx::Connection>::connect(
+                        &format!("sqlite://{}", db_path.display()),
+                    )
+                    .await
+                    .unwrap();
+                let entities: Vec<String> = evo_storage::sqlx::query_scalar(
+                    "SELECT json_extract(payload, '$.entity') FROM audit \
+                     WHERE namespace='n' AND json_extract(payload, '$.operation')='formal.environment_signature.skipped' \
+                     ORDER BY seq ASC",
+                )
+                .fetch_all(&mut conn)
+                .await
+                .unwrap();
+                <evo_storage::sqlx::SqliteConnection as evo_storage::sqlx::Connection>::close(conn)
+                    .await
+                    .unwrap();
+                entities
+            }
+        };
+
+        if slice == "complete_models_views" {
+            // --- SECTION 1: Trusted clock, CompleteBatch (single / mixed / unknown / partial-missing),
+            // unsigned legacy ProgramFixture, view.reports.list 5-field projection, and backfill parity ---
+            let (tk_single, sig_single, derived_id, tk_mixed, tk_unk, tk_part, tk_pf, t_single_ms) =
             crate::boxed(|| async {
                 let t_single_ms = base_clock_ms + 1_000;
                 clock_ms.store(t_single_ms, std::sync::atomic::Ordering::SeqCst);
@@ -89654,9 +90136,119 @@ mod finalize_environment_signature_tests {
             })
             .await;
 
-        // --- SECTION 2: EarlyStopped (CommitGrade + late Role::Host CommitExecution re-derivation +
-        // tampered prior envsig refusal) AND Invalid across ALL termination paths ---
-        let (tk_es, t_es_ms, tk_unattr) = crate::boxed(|| async {
+            let live_sql_rows = read_view_report_index_rows().await;
+            assert_eq!(
+                live_sql_rows[&tk_unk.id].model_unverified, 1,
+                "tk_unk view_report_index.model_unverified must be 1"
+            );
+            assert_eq!(
+                live_sql_rows[&tk_part.id].model_unverified, 1,
+                "tk_part view_report_index.model_unverified must be 1"
+            );
+            for verified_id in [&tk_single.id, &derived_id, &tk_mixed.id, &tk_pf.id] {
+                assert_eq!(
+                    live_sql_rows[verified_id].model_unverified, 0,
+                    "{verified_id} view_report_index.model_unverified must be 0"
+                );
+            }
+            assert_eq!(
+                live_sql_rows[&tk_single.id].created_at_ms,
+                sig_single.created_at_ms
+            );
+
+            let live_views = list_reports_map().await;
+            let check_sec1_views = |views: &BTreeMap<String, Value>| {
+                let v_single = &views[&tk_single.id];
+                assert_eq!(v_single["applicable_config"]["host_model"], "model-v3");
+                assert_eq!(
+                    v_single["applicable_config"]["environment_signature_digest"],
+                    sig_single.environment_signature_digest().unwrap()
+                );
+                assert_eq!(v_single["applicable_config"].as_object().unwrap().len(), 5);
+                assert_eq!(v_single["grader_isolation"], "distinct_uid");
+                assert_eq!(v_single["model_unverified"], false);
+                assert!(v_single.get("environment_unrecorded").is_none());
+                assert_eq!(v_single["created_at_ms"], t_single_ms);
+
+                let v_derived = &views[&derived_id];
+                assert_eq!(v_derived["applicable_config"]["host_model"], "model-v3");
+                assert_eq!(v_derived["grader_isolation"], "distinct_uid");
+                assert_eq!(v_derived["model_unverified"], false);
+
+                let v_mixed = &views[&tk_mixed.id];
+                assert_eq!(v_mixed["applicable_config"]["host_model"], "mixed");
+                assert_eq!(v_mixed["model_unverified"], false);
+                assert_eq!(v_mixed["grader_isolation"], "distinct_uid");
+
+                let v_unk = &views[&tk_unk.id];
+                assert_eq!(v_unk["applicable_config"]["host_model"], "unknown");
+                assert_eq!(v_unk["model_unverified"], true);
+                assert_eq!(v_unk["grader_isolation"], "distinct_uid");
+
+                let v_part = &views[&tk_part.id];
+                assert_eq!(v_part["applicable_config"]["host_model"], "unknown");
+                assert_eq!(v_part["model_unverified"], true);
+
+                let v_pf = &views[&tk_pf.id];
+                assert!(v_pf["applicable_config"].is_null());
+                assert_eq!(v_pf["environment_unrecorded"], true);
+                assert_eq!(v_pf["model_unverified"], false);
+                assert!(v_pf.get("grader_isolation").is_none());
+            };
+            check_sec1_views(&live_views);
+            {
+                let mut conn: evo_storage::sqlx::SqliteConnection =
+                    <evo_storage::sqlx::SqliteConnection as evo_storage::sqlx::Connection>::connect(
+                        &format!("sqlite://{}", db_path.display()),
+                    )
+                    .await
+                    .unwrap();
+                evo_storage::sqlx::query("DELETE FROM view_report_index")
+                    .execute(&mut conn)
+                    .await
+                    .unwrap();
+                <evo_storage::sqlx::SqliteConnection as evo_storage::sqlx::Connection>::close(conn)
+                    .await
+                    .unwrap();
+                let bf = evo_storage::projection::backfill_projections(&store)
+                    .await
+                    .unwrap();
+                assert!(bf.reports.projected >= 6);
+            }
+            let backfilled_sql_rows = read_view_report_index_rows().await;
+            assert_eq!(live_sql_rows.len(), backfilled_sql_rows.len());
+            for (rid, live_row) in &live_sql_rows {
+                let bf_row = &backfilled_sql_rows[rid];
+                if rid == &tk_pf.id {
+                    assert_eq!(live_row.report_digest, bf_row.report_digest);
+                    assert_eq!(live_row.record_kind, bf_row.record_kind);
+                    assert_eq!(live_row.report_kind, bf_row.report_kind);
+                    assert_eq!(live_row.verdict, bf_row.verdict);
+                    assert_eq!(live_row.grader_isolation, bf_row.grader_isolation);
+                    assert_eq!(
+                        live_row.applicable_config_json,
+                        bf_row.applicable_config_json
+                    );
+                    assert_eq!(live_row.model_unverified, bf_row.model_unverified);
+                    assert_eq!(live_row.state, bf_row.state);
+                } else {
+                    assert_eq!(
+                        live_row, bf_row,
+                        "live and backfilled view_report_index row mismatch for {rid}"
+                    );
+                }
+            }
+            let backfilled_views = list_reports_map().await;
+            check_sec1_views(&backfilled_views);
+            store.close().await;
+            println!("{DONE}");
+            return;
+        }
+
+        if slice == "early_stopped_invalid_views" {
+            // --- SECTION 2: EarlyStopped (CommitGrade + late Role::Host CommitExecution re-derivation +
+            // tampered prior envsig refusal) AND Invalid across ALL termination paths ---
+            let (tk_es, t_es_ms, tk_unattr) = crate::boxed(|| async {
         // 2a) EarlyStopped + initial rollback + late CommitExecution (Role::Host) re-derivation.
         let t_es_ms = base_clock_ms + 6_789;
         clock_ms.store(t_es_ms, std::sync::atomic::Ordering::SeqCst);
@@ -90297,190 +90889,64 @@ mod finalize_environment_signature_tests {
         })
         .await;
 
-        // Verify view.reports.list, raw SQLite view_report_index columns (including persisted
-        // model_unverified and created_at_ms), AND backfill_projections parity across all reports!
-        #[derive(Debug, PartialEq, Eq)]
-        struct ReportIndexRow {
-            report_digest: String,
-            record_kind: String,
-            report_kind: String,
-            verdict: String,
-            grader_isolation: Option<String>,
-            applicable_config_json: String,
-            model_unverified: i64,
-            state: String,
-            created_at_ms: i64,
-        }
-        let read_view_report_index_rows = || {
-            let db_path = db_path.clone();
-            async move {
-                use evo_storage::sqlx::Row as _;
-                let mut conn: evo_storage::sqlx::SqliteConnection =
-                    <evo_storage::sqlx::SqliteConnection as evo_storage::sqlx::Connection>::connect(
-                        &format!("sqlite://{}", db_path.display()),
-                    )
-                    .await
-                    .unwrap();
-                let rows = evo_storage::sqlx::query(
-                    "SELECT report_id, report_digest, record_kind, report_kind, verdict, \
-                            grader_isolation, applicable_config_json, model_unverified, state, \
-                            created_at_ms \
-                     FROM view_report_index WHERE namespace='n' ORDER BY report_id",
-                )
-                .fetch_all(&mut conn)
-                .await
-                .unwrap();
-                <evo_storage::sqlx::SqliteConnection as evo_storage::sqlx::Connection>::close(conn)
-                    .await
-                    .unwrap();
-                let mut map: BTreeMap<String, ReportIndexRow> = BTreeMap::new();
-                for row in rows {
-                    let id: String = row.get(0);
-                    map.insert(
-                        id,
-                        ReportIndexRow {
-                            report_digest: row.get(1),
-                            record_kind: row.get(2),
-                            report_kind: row.get(3),
-                            verdict: row.get(4),
-                            grader_isolation: row.get(5),
-                            applicable_config_json: row.get(6),
-                            model_unverified: row.get(7),
-                            state: row.get(8),
-                            created_at_ms: row.get(9),
-                        },
-                    );
-                }
-                map
+            // Verify view.reports.list, raw SQLite view_report_index columns (including persisted
+            // model_unverified and created_at_ms), AND backfill_projections parity across Section 2 reports!
+            let live_sql_rows = read_view_report_index_rows().await;
+            for verified_id in [&tk_es.id, &tk_unattr.id] {
+                assert_eq!(
+                    live_sql_rows[verified_id].model_unverified, 0,
+                    "{verified_id} view_report_index.model_unverified must be 0"
+                );
             }
-        };
-        let live_sql_rows = read_view_report_index_rows().await;
-        assert_eq!(
-            live_sql_rows[&tk_unk.id].model_unverified, 1,
-            "tk_unk view_report_index.model_unverified must be 1"
-        );
-        assert_eq!(
-            live_sql_rows[&tk_part.id].model_unverified, 1,
-            "tk_part view_report_index.model_unverified must be 1"
-        );
-        for verified_id in [
-            &tk_single.id,
-            &derived_id,
-            &tk_mixed.id,
-            &tk_es.id,
-            &tk_unattr.id,
-            &tk_pf.id,
-        ] {
-            assert_eq!(
-                live_sql_rows[verified_id].model_unverified, 0,
-                "{verified_id} view_report_index.model_unverified must be 0"
-            );
-        }
-        assert_eq!(
-            live_sql_rows[&tk_single.id].created_at_ms,
-            sig_single.created_at_ms
-        );
-        assert_eq!(live_sql_rows[&tk_es.id].created_at_ms, t_es_ms);
+            assert_eq!(live_sql_rows[&tk_es.id].created_at_ms, t_es_ms);
 
-        let live_views = list_reports_map().await;
-        let check_views = |views: &BTreeMap<String, Value>| {
-            let v_single = &views[&tk_single.id];
-            assert_eq!(v_single["applicable_config"]["host_model"], "model-v3");
-            assert_eq!(
-                v_single["applicable_config"]["environment_signature_digest"],
-                sig_single.environment_signature_digest().unwrap()
-            );
-            assert_eq!(v_single["applicable_config"].as_object().unwrap().len(), 5);
-            assert_eq!(v_single["grader_isolation"], "distinct_uid");
-            assert_eq!(v_single["model_unverified"], false);
-            assert!(v_single.get("environment_unrecorded").is_none());
-            assert_eq!(v_single["created_at_ms"], t_single_ms);
+            let live_views = list_reports_map().await;
+            let check_sec2_views = |views: &BTreeMap<String, Value>| {
+                let v_es = &views[&tk_es.id];
+                assert_eq!(v_es["applicable_config"]["host_model"], "mixed");
+                assert_eq!(v_es["grader_isolation"], "distinct_uid");
+                assert_eq!(v_es["created_at_ms"], t_es_ms);
 
-            let v_derived = &views[&derived_id];
-            assert_eq!(v_derived["applicable_config"]["host_model"], "model-v3");
-            assert_eq!(v_derived["grader_isolation"], "distinct_uid");
-            assert_eq!(v_derived["model_unverified"], false);
-
-            let v_mixed = &views[&tk_mixed.id];
-            assert_eq!(v_mixed["applicable_config"]["host_model"], "mixed");
-            assert_eq!(v_mixed["model_unverified"], false);
-            assert_eq!(v_mixed["grader_isolation"], "distinct_uid");
-
-            let v_unk = &views[&tk_unk.id];
-            assert_eq!(v_unk["applicable_config"]["host_model"], "unknown");
-            assert_eq!(v_unk["model_unverified"], true);
-            assert_eq!(v_unk["grader_isolation"], "distinct_uid");
-
-            let v_part = &views[&tk_part.id];
-            assert_eq!(v_part["applicable_config"]["host_model"], "unknown");
-            assert_eq!(v_part["model_unverified"], true);
-
-            let v_es = &views[&tk_es.id];
-            assert_eq!(v_es["applicable_config"]["host_model"], "mixed");
-            assert_eq!(v_es["grader_isolation"], "distinct_uid");
-            assert_eq!(v_es["created_at_ms"], t_es_ms);
-
-            let v_unattr = &views[&tk_unattr.id];
-            assert_eq!(v_unattr["applicable_config"]["host_model"], "model-v3");
-            assert_eq!(v_unattr["grader_isolation"], "distinct_uid");
-
-            let v_pf = &views[&tk_pf.id];
-            assert!(v_pf["applicable_config"].is_null());
-            assert_eq!(v_pf["environment_unrecorded"], true);
-            assert_eq!(v_pf["model_unverified"], false);
-            assert!(v_pf.get("grader_isolation").is_none());
-        };
-        check_views(&live_views);
-        // Clear view_report_index and verify backfill_projections reconstructs identical projections!
-        {
-            let mut conn: evo_storage::sqlx::SqliteConnection =
+                let v_unattr = &views[&tk_unattr.id];
+                assert_eq!(v_unattr["applicable_config"]["host_model"], "model-v3");
+                assert_eq!(v_unattr["grader_isolation"], "distinct_uid");
+            };
+            check_sec2_views(&live_views);
+            // Clear view_report_index and verify backfill_projections reconstructs identical projections!
+            {
+                let mut conn: evo_storage::sqlx::SqliteConnection =
                 <evo_storage::sqlx::SqliteConnection as evo_storage::sqlx::Connection>::connect(
                     &format!("sqlite://{}", db_path.display()),
                 )
                 .await
                 .unwrap();
-            evo_storage::sqlx::query("DELETE FROM view_report_index")
-                .execute(&mut conn)
-                .await
-                .unwrap();
-            <evo_storage::sqlx::SqliteConnection as evo_storage::sqlx::Connection>::close(conn)
-                .await
-                .unwrap();
-            let bf = evo_storage::projection::backfill_projections(&store)
-                .await
-                .unwrap();
-            assert!(bf.reports.projected >= 9);
-        }
-        let backfilled_sql_rows = read_view_report_index_rows().await;
-        assert_eq!(live_sql_rows.len(), backfilled_sql_rows.len());
-        for (rid, live_row) in &live_sql_rows {
-            let bf_row = &backfilled_sql_rows[rid];
-            if rid == &tk_pf.id {
-                // Unsigned ProgramFixture reports derive backfill created_at_ms from second-precision audit time.
-                assert_eq!(live_row.report_digest, bf_row.report_digest);
-                assert_eq!(live_row.record_kind, bf_row.record_kind);
-                assert_eq!(live_row.report_kind, bf_row.report_kind);
-                assert_eq!(live_row.verdict, bf_row.verdict);
-                assert_eq!(live_row.grader_isolation, bf_row.grader_isolation);
-                assert_eq!(
-                    live_row.applicable_config_json,
-                    bf_row.applicable_config_json
-                );
-                assert_eq!(live_row.model_unverified, bf_row.model_unverified);
-                assert_eq!(live_row.state, bf_row.state);
-            } else {
+                evo_storage::sqlx::query("DELETE FROM view_report_index")
+                    .execute(&mut conn)
+                    .await
+                    .unwrap();
+                <evo_storage::sqlx::SqliteConnection as evo_storage::sqlx::Connection>::close(conn)
+                    .await
+                    .unwrap();
+                let bf = evo_storage::projection::backfill_projections(&store)
+                    .await
+                    .unwrap();
+                assert!(bf.reports.projected >= 3);
+            }
+            let backfilled_sql_rows = read_view_report_index_rows().await;
+            assert_eq!(live_sql_rows.len(), backfilled_sql_rows.len());
+            for (rid, live_row) in &live_sql_rows {
+                let bf_row = &backfilled_sql_rows[rid];
                 assert_eq!(
                     live_row, bf_row,
                     "live and backfilled view_report_index row mismatch for {rid}"
                 );
             }
-        }
-        let backfilled_views = list_reports_map().await;
-        check_views(&backfilled_views);
+            let backfilled_views = list_reports_map().await;
+            check_sec2_views(&backfilled_views);
 
-        // --- SECTION 2c: Pre-upgrade EarlyStopped report without signature MUST NOT be backfilled
-        // on late-receipt re-derivation (plan2:D-87, plan2:AM-52) ---
-        crate::boxed(|| async {
+            // --- SECTION 2c: Pre-upgrade EarlyStopped report without signature MUST NOT be backfilled
+            // on late-receipt re-derivation (plan2:D-87, plan2:AM-52) ---
+            crate::boxed(|| async {
             let t_pre_ms = base_clock_ms + 19_000;
             clock_ms.store(t_pre_ms, std::sync::atomic::Ordering::SeqCst);
             let (tk_es_pre, _) = make_ticket_for(
@@ -90595,9 +91061,14 @@ mod finalize_environment_signature_tests {
             assert!(v_pre.get("grader_isolation").is_none());
         })
         .await;
+            store.close().await;
+            println!("{DONE}");
+            return;
+        }
 
-        // --- SECTION 3: Routed candidate Finalize end-to-end (plan2:H2-06) + fail-closed negatives ---
-        crate::boxed(|| async {
+        if slice == "routed" {
+            // --- SECTION 3: Routed candidate Finalize end-to-end (plan2:H2-06) + fail-closed negatives ---
+            crate::boxed(|| async {
             let register_svc_and_policy = |svc_id: &str,
                                            model_name: &str,
                                            bind_rk: &str,
@@ -91035,9 +91506,80 @@ mod finalize_environment_signature_tests {
             }
         })
         .await;
+            store.close().await;
+            println!("{DONE}");
+            return;
+        }
 
-        // --- SECTION 4: Guard mutation-kill tests (execute_finalize_at, execute_record_cost, CaptureCost) ---
-        crate::boxed(|| async {
+        if slice == "guards_and_fallbacks" {
+            // Seed minimal finalized `tk_single` + `sig_single` + `tk_pf` needed by Sections 4 and 5.
+            let (tk_single, sig_single, tk_pf) = crate::boxed(|| async {
+                let t_single_ms = base_clock_ms + 1_000;
+                clock_ms.store(t_single_ms, std::sync::atomic::Ordering::SeqCst);
+                let (tk_single, _) = make_ticket_for(
+                    "m-single",
+                    "scope-m-single",
+                    "ctrl-m-single",
+                    &cid_main,
+                    &bundle_main.digest,
+                    &sbr_main.baseline_bundle_digest,
+                    crate::streaming_evaluator::EvaluationEvidenceScope::RegisteredExternalHost,
+                )
+                .await;
+                drive_complete_models(&tk_single, "m-single", Some("model-v3"), Some("model-v3"))
+                    .await;
+                seal_and_cost(&tk_single.id, "meter-m-single").await;
+                let (fin_ok, _) = send_wire_with(
+                    service.clone(),
+                    store.clone(),
+                    grader_peer.clone(),
+                    grader_secret,
+                    FormalOperatorCommand::Finalize {
+                        ticket_id: tk_single.id.clone(),
+                    },
+                )
+                .await;
+                fin_ok.unwrap();
+                let single_env_id =
+                    environment_signature_id("formal_report", &tk_single.id).unwrap();
+                let sig_single: EnvironmentSignatureV1 = {
+                    let mut s = store.session().await.unwrap();
+                    attested_read(
+                        &mut s,
+                        &admin_ctx,
+                        "artifact",
+                        &single_env_id,
+                        Role::Evaluator,
+                    )
+                    .await
+                    .unwrap()
+                };
+                clock_ms.store(base_clock_ms + 5_444, std::sync::atomic::Ordering::SeqCst);
+                let (tk_pf, _) = make_ticket_for(
+                    "m-pf",
+                    "scope-m-pf",
+                    "ctrl-m-pf",
+                    &cid_main,
+                    &bundle_main.digest,
+                    &sbr_main.baseline_bundle_digest,
+                    crate::streaming_evaluator::EvaluationEvidenceScope::ProgramFixture,
+                )
+                .await;
+                crate::streaming_evaluator::IndependentEvaluationControl::invalidate(
+                    &grader_ctx,
+                    &store,
+                    &tk_pf.id,
+                    "fixture_invalid",
+                    10,
+                )
+                .await
+                .unwrap();
+                (tk_single, sig_single, tk_pf)
+            })
+            .await;
+
+            // --- SECTION 4: Guard mutation-kill tests (execute_finalize_at, execute_record_cost, CaptureCost) ---
+            crate::boxed(|| async {
         // 4a) execute_finalize_at direct call without OPERATOR_CREDENTIAL / wrong peer UID (verify_v3_grader_operator_peer).
         {
             let outcome_no_cap = service
@@ -91443,33 +91985,9 @@ mod finalize_environment_signature_tests {
         })
         .await;
 
-        let read_skipped_audits = || {
-            let db_path = db_path.clone();
-            async move {
-                let mut conn: evo_storage::sqlx::SqliteConnection =
-                    <evo_storage::sqlx::SqliteConnection as evo_storage::sqlx::Connection>::connect(
-                        &format!("sqlite://{}", db_path.display()),
-                    )
-                    .await
-                    .unwrap();
-                let entities: Vec<String> = evo_storage::sqlx::query_scalar(
-                    "SELECT json_extract(payload, '$.entity') FROM audit \
-                     WHERE namespace='n' AND json_extract(payload, '$.operation')='formal.environment_signature.skipped' \
-                     ORDER BY seq ASC",
-                )
-                .fetch_all(&mut conn)
-                .await
-                .unwrap();
-                <evo_storage::sqlx::SqliteConnection as evo_storage::sqlx::Connection>::close(conn)
-                    .await
-                    .unwrap();
-                entities
-            }
-        };
-
-        // --- SECTION 5: Non-rolling-back Invalid/EarlyStopped settlement fallbacks,
-        // insert-only 409 on CompleteBatch & Invalid, and Finalize fail-closed -> invalidate recovery ---
-        crate::boxed(|| async {
+            // --- SECTION 5: Non-rolling-back Invalid/EarlyStopped settlement fallbacks,
+            // insert-only 409 on CompleteBatch & Invalid, and Finalize fail-closed -> invalidate recovery ---
+            crate::boxed(|| async {
             // 5a) Redacted candidate (rsia.redacted.v1) + invalidate -> settles without signature + audit!
             clock_ms.store(base_clock_ms + 25_000, std::sync::atomic::Ordering::SeqCst);
             let (cid_red, bundle_red, sbr_red) =
@@ -91953,7 +92471,12 @@ mod finalize_environment_signature_tests {
             );
         })
         .await;
+            store.close().await;
+            println!("{DONE}");
+            return;
+        }
 
+        assert_eq!(slice, "chain_and_delivery");
         // --- SECTION 6: EarlyStopped chain & immutable-field guards, Item 3 no-selection fallback,
         // Item 6 in-tx Finalize assertion, Item 5 delivery-surface guard (allow/refuse), and
         // post-CompleteBatch registration append + Finalize replay refusal ---
@@ -94730,6 +95253,310 @@ mod finalize_environment_signature_tests {
         })
         .await;
 
+        // === PART D: Same-reason invalidate retry with broken collection (11-column live vs
+        //     backfill parity), forged unwitnessed existing signature refusal, and write-phase
+        //     rollback hardening ===
+        Box::pin(async {
+            let policy_digest = hash(b"corrupt-routing-policy-json-row");
+            let t_cf = base_clock_ms + 80_000;
+            clock_ms.store(t_cf, std::sync::atomic::Ordering::SeqCst);
+            let (cid_cf, bundle_cf, sbr_cf) =
+                stage_candidate("same-cf", "cand same-reason collection fail").await;
+            let (tk_cf, _) = make_ticket_for(
+                "r2-same-cf",
+                "scope-r2-same-cf",
+                "ctrl-r2-same-cf",
+                &cid_cf,
+                &bundle_cf.digest,
+                &sbr_cf.baseline_bundle_digest,
+            )
+            .await;
+            reserve_undispatched_50("scope-r2-same-cf", &tk_cf.id, "same-cf").await;
+            crate::streaming_evaluator::IndependentEvaluationControl::invalidate(
+                &grader_ctx,
+                &store,
+                &tk_cf.id,
+                "same_reason_collection_fails_on_retry",
+                134,
+            )
+            .await
+            .unwrap();
+            let live_before_cf = read_full_report_row(&db_path, &tk_cf.id).await.unwrap();
+            assert_ne!(live_before_cf.applicable_config_json, "null");
+            assert_eq!(
+                live_before_cf.grader_isolation.as_deref(),
+                Some("distinct_uid")
+            );
+            // Break collection between the two same-reason invalidations by attaching the
+            // corrupted routing policy onto cid_cf's producing optimization job.
+            {
+                let mut s = store.session().await.unwrap();
+                let deps = s
+                    .dependents(&admin_ctx, "artifact", &cid_cf)
+                    .await
+                    .unwrap();
+                let job_id = deps
+                    .into_iter()
+                    .find_map(|(k, id)| (k == "job").then_some(id))
+                    .unwrap();
+                let mut job: evo_storage::ManagementJobV2 =
+                    s.get(&admin_ctx, "job", &job_id).await.unwrap().unwrap();
+                job.state = evo_storage::ManagementJobState::Succeeded;
+                job.routing_policy_digest = Some(policy_digest.clone());
+                job.routing_model_digest = Some(hash(b"rt-corrupt-model-digest"));
+                s.put(&worker_ctx, "job", &job.id, &job.owner_actor, &job)
+                    .await
+                    .unwrap();
+                s.commit().await.unwrap();
+            }
+            clock_ms.store(t_cf + 3_000, std::sync::atomic::Ordering::SeqCst);
+            crate::streaming_evaluator::IndependentEvaluationControl::invalidate(
+                &grader_ctx,
+                &store,
+                &tk_cf.id,
+                "same_reason_collection_fails_on_retry",
+                135,
+            )
+            .await
+            .unwrap();
+            let live_after_cf = read_full_report_row(&db_path, &tk_cf.id).await.unwrap();
+            assert_ne!(
+                live_after_cf.applicable_config_json, "null",
+                "same-reason invalidate retry with broken collection must keep existing signed projection"
+            );
+            assert_eq!(
+                live_after_cf.grader_isolation.as_deref(),
+                Some("distinct_uid")
+            );
+            assert_eq!(
+                live_after_cf, live_before_cf,
+                "same-reason invalidate retry with broken collection must preserve all 11 live columns"
+            );
+            // Delete view_report_index and backfill -> compare all 11 columns against live row!
+            {
+                let mut conn: evo_storage::sqlx::SqliteConnection =
+                    <evo_storage::sqlx::SqliteConnection as evo_storage::sqlx::Connection>::connect(
+                        &format!("sqlite://{}", db_path.display()),
+                    )
+                    .await
+                    .unwrap();
+                evo_storage::sqlx::query("DELETE FROM view_report_index")
+                    .execute(&mut conn)
+                    .await
+                    .unwrap();
+                <evo_storage::sqlx::SqliteConnection as evo_storage::sqlx::Connection>::close(conn)
+                    .await
+                    .unwrap();
+                evo_storage::projection::backfill_projections(&store)
+                    .await
+                    .unwrap();
+            }
+            let rebuilt_after_cf = read_full_report_row(&db_path, &tk_cf.id).await.unwrap();
+            assert_eq!(
+                live_after_cf, rebuilt_after_cf,
+                "live row after same-reason retry with broken collection must match backfill across all 11 columns"
+            );
+
+            // Forged (unwitnessed) existing signature MUST NOT be projected on either
+            // the collection-succeeds or collection-fails same-reason retry path!
+            let t_forged = base_clock_ms + 86_000;
+            clock_ms.store(t_forged, std::sync::atomic::Ordering::SeqCst);
+            let (cid_forged, bundle_forged, sbr_forged) =
+                stage_candidate("forged-sig", "cand forged existing signature").await;
+            let (tk_forged, _) = make_ticket_for(
+                "r2-forged-sig",
+                "scope-r2-forged-sig",
+                "ctrl-r2-forged-sig",
+                &cid_forged,
+                &bundle_forged.digest,
+                &sbr_forged.baseline_bundle_digest,
+            )
+            .await;
+            crate::streaming_evaluator::IndependentEvaluationControl::invalidate(
+                &grader_ctx,
+                &store,
+                &tk_forged.id,
+                "forged_existing_sig_reason",
+                136,
+            )
+            .await
+            .unwrap();
+            let forged_env_id = environment_signature_id("formal_report", &tk_forged.id).unwrap();
+            // Overwrite the stored EnvironmentSignatureV1 row with a schema-valid body that has
+            // identical id + subject.digest but NO Evaluator content witness for the new body
+            // (audit chain stays intact; s.need would succeed while attested_read MUST fail).
+            {
+                let mut s = store.session().await.unwrap();
+                let mut forged_sig: EnvironmentSignatureV1 =
+                    s.need(&grader_ctx, "artifact", &forged_env_id).await.unwrap();
+                forged_sig.effort = "forged_unwitnessed_effort".into();
+                forged_sig.validate_schema_invariants().unwrap();
+                s.put(
+                    &grader_ctx,
+                    "artifact",
+                    &forged_env_id,
+                    grader_ctx.actor(),
+                    &forged_sig,
+                )
+                .await
+                .unwrap();
+                s.commit().await.unwrap();
+            }
+            // Path (i): collection succeeds -> insert_only_or_project_existing_signature_in_session
+            // must reject the unwitnessed existing signature and project null.
+            clock_ms.store(t_forged + 1_000, std::sync::atomic::Ordering::SeqCst);
+            crate::streaming_evaluator::IndependentEvaluationControl::invalidate(
+                &grader_ctx,
+                &store,
+                &tk_forged.id,
+                "forged_existing_sig_reason",
+                137,
+            )
+            .await
+            .unwrap();
+            let row_forged_1 = read_full_report_row(&db_path, &tk_forged.id).await.unwrap();
+            assert_eq!(
+                row_forged_1.applicable_config_json, "null",
+                "unwitnessed existing signature must not be projected when collection succeeds"
+            );
+            assert_eq!(row_forged_1.grader_isolation, None);
+
+            // Path (ii): collection fails -> Err(col_err) fallback must also reject the unwitnessed
+            // existing signature and project null.
+            {
+                let mut s = store.session().await.unwrap();
+                let deps = s
+                    .dependents(&admin_ctx, "artifact", &cid_forged)
+                    .await
+                    .unwrap();
+                let job_id = deps
+                    .into_iter()
+                    .find_map(|(k, id)| (k == "job").then_some(id))
+                    .unwrap();
+                let mut job: evo_storage::ManagementJobV2 =
+                    s.get(&admin_ctx, "job", &job_id).await.unwrap().unwrap();
+                job.state = evo_storage::ManagementJobState::Succeeded;
+                job.routing_policy_digest = Some(policy_digest.clone());
+                job.routing_model_digest = Some(hash(b"rt-corrupt-model-digest"));
+                s.put(&worker_ctx, "job", &job.id, &job.owner_actor, &job)
+                    .await
+                    .unwrap();
+                s.commit().await.unwrap();
+            }
+            clock_ms.store(t_forged + 2_000, std::sync::atomic::Ordering::SeqCst);
+            crate::streaming_evaluator::IndependentEvaluationControl::invalidate(
+                &grader_ctx,
+                &store,
+                &tk_forged.id,
+                "forged_existing_sig_reason",
+                138,
+            )
+            .await
+            .unwrap();
+            let row_forged_2 = read_full_report_row(&db_path, &tk_forged.id).await.unwrap();
+            assert_eq!(
+                row_forged_2.applicable_config_json, "null",
+                "unwitnessed existing signature must not be projected when collection fails"
+            );
+            assert_eq!(row_forged_2.grader_isolation, None);
+
+            // Write-phase hardening:
+            // (a) pure pre-write schema validation error takes the soft path with zero envsig written;
+            // (b) non-Internal error AFTER s.put starts rolls back cleanly (never caught as soft).
+            {
+                let soft_rep_id = "rep-pure-prewrite-invalid";
+                let soft_env_id = environment_signature_id("formal_report", soft_rep_id).unwrap();
+                let mut invalid_sig = EnvironmentSignatureV1 {
+                    schema_version: ENVIRONMENT_SIGNATURE_SCHEMA.into(),
+                    id: soft_env_id.clone(),
+                    created_at_ms: t_forged + 3_000,
+                    subject: EnvironmentSignatureSubjectV1 {
+                        kind: "formal_report".into(),
+                        id: soft_rep_id.into(),
+                        digest: hash(b"rep-pure-prewrite-invalid-digest"),
+                    },
+                    host_class: None,
+                    ingress: None,
+                    host_surface_id: None,
+                    host_surface_digest: None,
+                    harness: EnvironmentSignatureHarnessV1 {
+                        name: host.host_id.clone(),
+                        version: host.host_version.clone(),
+                        launch_args_sha256: "unknown".into(),
+                        hook_config_sha256: None,
+                    },
+                    host_model: "model-v3".into(),
+                    effort: "unknown".into(),
+                    tool_surface_digest: None,
+                    routing_policy_digest: None,
+                    routing_component_sha256: None,
+                    routing_model_digest: None,
+                    memory_policy_sha256: None,
+                    delivery: None,
+                    execution_profile_sha256: "unknown".into(),
+                    grader_isolation: Some("distinct_uid".into()),
+                    evaluation_environment_digest: "not-hex64".into(),
+                    delivery_environment_digest: None,
+                };
+                assert!(invalid_sig.validate_schema_invariants().is_err());
+                let mut s = store.session().await.unwrap();
+                insert_only_or_project_existing_signature_in_session(
+                    &mut s,
+                    &grader_ctx,
+                    &grader_ctx,
+                    &tk_forged.id,
+                    soft_rep_id,
+                    &invalid_sig.subject.digest,
+                    "invalid",
+                    &invalid_sig,
+                )
+                .await
+                .expect("pre-write schema validation failure must stay on the soft path");
+                assert!(
+                    s.object_row(&grader_ctx, "artifact", &soft_env_id)
+                        .await
+                        .unwrap()
+                        .is_none(),
+                    "pre-write soft fallback must not persist any signature row"
+                );
+                drop(s);
+
+                // Valid signature passes pre-write checks -> s.put(&worker_ctx, ...) writes
+                // the envsig row -> attest_content fails with non-hard Error::Forbidden ->
+                // MUST propagate Err(Error::Forbidden) (never caught as soft) so s.put rolls back!
+                invalid_sig.evaluation_environment_digest = prof.environment_digest.clone();
+                invalid_sig.validate_schema_invariants().unwrap();
+                let mut s2 = store.session().await.unwrap();
+                let wp_err = insert_only_or_project_existing_signature_in_session(
+                    &mut s2,
+                    &grader_ctx,
+                    &worker_ctx,
+                    &tk_forged.id,
+                    soft_rep_id,
+                    &invalid_sig.subject.digest,
+                    "invalid",
+                    &invalid_sig,
+                )
+                .await
+                .unwrap_err();
+                assert!(
+                    matches!(wp_err, Error::Forbidden),
+                    "post-put non-Internal error must propagate for full rollback, got {wp_err:?}"
+                );
+                drop(s2);
+                let mut s_chk = store.session().await.unwrap();
+                assert!(
+                    s_chk
+                        .object_row(&grader_ctx, "artifact", &soft_env_id)
+                        .await
+                        .unwrap()
+                        .is_none(),
+                    "rolled-back write phase must leave zero persisted signature row"
+                );
+            }
+        })
+        .await;
+
         store.close().await;
         println!("{DONE}");
     }
@@ -95452,6 +96279,12 @@ mod local_host_pure_client_tests {
                 stderr.iter().any(|l| l.contains("provider_timeout")),
                 "expected provider_timeout diagnostic, got {stderr:?}"
             );
+            let timeout_diag: Value = stderr
+                .iter()
+                .find_map(|l| serde_json::from_str::<Value>(l).ok())
+                .expect("expected structured provider_timeout JSON diagnostic");
+            assert_eq!(timeout_diag["failure_kind"], "provider_timeout");
+            assert_eq!(timeout_diag["possibly_billed"], true);
 
             // Connect-phase timeout (TLS handshake stall with connect_timeout -> is_connect && is_timeout):
             // is_strict_pre_write_connect_error MUST return false so connect-phase timeouts never retry.
@@ -98937,9 +99770,21 @@ mod local_host_pure_client_tests {
             assert!(!stderr2[0].contains(PROVIDER_SECRET));
         }
 
-        // 4) Over-2MiB (both Content-Length header and chunked stream) & mid-stream disconnect:
+        // 4) Over-2MiB (both Content-Length header and chunked stream), mid-stream disconnect,
+        //    5xx vs 4xx non-2xx, header timeout, body timeout, and post-write transport failure:
         //    NOT counted as response-in-hand (submits Failed{}, no post-spend retry), emits
-        //    `possibly_billed: true` + exact `received_bytes` + NO `response_sha256`!
+        //    exact `possibly_billed` + `received_bytes` + NO `response_sha256`!
+        let prov_1s = sample_provider_v3(PROVIDER_KEY, PROVIDER_SECRET, 1);
+        let make_prep_value_1s = |dispatch_id: &str| {
+            json!({
+                "call_id": "formal-call-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "dispatch_id": dispatch_id,
+                "new_dispatch": true,
+                "projection": projection,
+                "model_digest": prov_1s.model_digest,
+                "provider_registration": prov_1s,
+            })
+        };
         for (tag, mode, expected_kind, expected_billed, min_received_bytes) in [
             (
                 "over-2m-header",
@@ -98962,7 +99807,17 @@ mod local_host_pure_client_tests {
                 true,
                 1024usize,
             ),
-            ("non-2xx", 3u8, "provider_http_non_2xx", false, 0usize),
+            ("non-2xx-5xx", 3u8, "provider_http_non_2xx", true, 0usize),
+            ("non-2xx-4xx", 4u8, "provider_http_non_2xx", false, 0usize),
+            ("header-timeout", 5u8, "provider_timeout", true, 0usize),
+            ("body-timeout", 6u8, "provider_timeout", true, 512usize),
+            (
+                "transport-failed",
+                7u8,
+                "provider_transport_failed",
+                true,
+                0usize,
+            ),
         ] {
             let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = tcp.local_addr().unwrap();
@@ -99001,16 +99856,43 @@ mod local_host_pure_client_tests {
                         let _ = s.flush().await;
                         drop(s);
                     }
-                    _ => {
+                    3 => {
                         let _ = s
                             .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                             .await;
+                    }
+                    4 => {
+                        let _ = s
+                            .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    }
+                    5 => {
+                        tokio::time::sleep(Duration::from_millis(1300)).await;
+                        drop(s);
+                    }
+                    6 => {
+                        let _ = s
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n")
+                            .await;
+                        let _ = s.write_all(&vec![b'y'; 512]).await;
+                        let _ = s.flush().await;
+                        tokio::time::sleep(Duration::from_millis(1300)).await;
+                        drop(s);
+                    }
+                    _ => {
+                        let _ = s.write_all(b"NOT_HTTP_GARBAGE\r\n\r\n").await;
+                        let _ = s.flush().await;
+                        drop(s);
                     }
                 }
             });
             let sock = cwd.join(format!("p4-{mode}.sock"));
             let listener = tokio::net::UnixListener::bind(&sock).unwrap();
-            let prep_v = make_prep_value(&format!("disp-pb-{tag}"));
+            let prep_v = if matches!(mode, 5 | 6) {
+                make_prep_value_1s(&format!("disp-pb-{tag}"))
+            } else {
+                make_prep_value(&format!("disp-pb-{tag}"))
+            };
             let commit_hits = Arc::new(AtomicUsize::new(0));
             let commit_hits_c = commit_hits.clone();
             let auth = tokio::spawn(async move {
@@ -99049,7 +99931,7 @@ mod local_host_pure_client_tests {
             assert_eq!(
                 commit_hits.load(Ordering::SeqCst),
                 1,
-                "{tag}: over-2MiB / mid-stream / non-2xx must NOT retry CommitExecution"
+                "{tag}: over-2MiB / mid-stream / non-2xx / timeout / transport failure must NOT retry CommitExecution"
             );
             assert_eq!(stderr.len(), 1, "{tag}: got {stderr:?}");
             let diag: Value = serde_json::from_str(&stderr[0]).unwrap();
@@ -99059,6 +99941,8 @@ mod local_host_pure_client_tests {
             let got_bytes = diag["received_bytes"].as_u64().unwrap() as usize;
             if mode == 2 {
                 assert_eq!(got_bytes, 1024, "{tag}");
+            } else if mode == 6 {
+                assert_eq!(got_bytes, 512, "{tag}");
             } else if mode == 1 {
                 assert!(got_bytes >= min_received_bytes, "{tag}: got {got_bytes}");
             } else {
@@ -99290,6 +100174,91 @@ mod local_host_pure_client_tests {
                 stderr[1].contains("formal_meter_reconciled")
                     && stderr[1].contains("status=committed")
             );
+        }
+
+        // 7) Post-retry CommitExecution success with `response_usable: false` and `block_reason`:
+        //    terminal reconciliation line MUST carry `status: "committed"`, `refusal_code: "none"`,
+        //    `response_usable: false`, and `block_reason: "lease_expired"`.
+        {
+            let body = json!({
+                "id": "chatcmpl-post-retry-blocked",
+                "model": "model-client-v1",
+                "choices": [{"message": {"role": "assistant", "content": "blocked-after-retry"}}],
+                "usage": {"prompt_tokens": 12, "completion_tokens": 6}
+            })
+            .to_string();
+            let body_srv = body.clone();
+            let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = tcp.local_addr().unwrap();
+            let srv = tokio::spawn(async move {
+                let (mut s, _) = tcp.accept().await.unwrap();
+                let mut buf = vec![0u8; 64 * 1024];
+                let _ = s.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body_srv.len(),
+                    body_srv
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            });
+            let sock = cwd.join("p7-blocked.sock");
+            let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+            let prep_v = make_prep_value("disp-post-retry-blocked");
+            let auth = tokio::spawn(async move {
+                let (mut s1, _) = listener.accept().await.unwrap();
+                let _ = read_one_framed_json(&mut s1, MAX_DEFAULT_REQUEST_FRAME_BYTES).await;
+                write_one_framed_json(&mut s1, &json!({"status": "complete", "value": prep_v}))
+                    .await;
+                // First CommitExecution attempt drops -> triggers pending_retry emission.
+                let (mut s2, _) = listener.accept().await.unwrap();
+                let _ =
+                    read_one_framed_json(&mut s2, MAX_COMMIT_EXECUTION_REQUEST_FRAME_BYTES).await;
+                drop(s2);
+                // Second CommitExecution attempt succeeds with response_usable=false + block_reason.
+                let (mut s3, _) = listener.accept().await.unwrap();
+                let _ =
+                    read_one_framed_json(&mut s3, MAX_COMMIT_EXECUTION_REQUEST_FRAME_BYTES).await;
+                write_one_framed_json(
+                    &mut s3,
+                    &json!({
+                        "status": "complete",
+                        "value": {
+                            "receipt_id": null,
+                            "capture_id": null,
+                            "call_state": "finalized",
+                            "response_usable": false,
+                            "block_reason": "lease_expired"
+                        }
+                    }),
+                )
+                .await;
+            });
+            let mut stderr = Vec::new();
+            let out = execute_task_client_inner(
+                make_exec_input(&sock, "ticket-r2-post-retry-blocked"),
+                fast_retry_cfg(Duration::from_secs(2)),
+                Duration::ZERO,
+                Some(&format!("http://{addr}/v1/chat/completions")),
+                &mut stderr,
+            )
+            .await
+            .expect("retry CommitExecution with response_usable=false must succeed");
+            auth.await.unwrap();
+            srv.await.unwrap();
+            assert_eq!(out["value"]["response_usable"], false);
+            assert_eq!(out["value"]["block_reason"], "lease_expired");
+            assert_eq!(
+                stderr.len(),
+                2,
+                "expected pending_retry + committed lines: {stderr:?}"
+            );
+            let l0: Value = serde_json::from_str(&stderr[0]).unwrap();
+            let l1: Value = serde_json::from_str(&stderr[1]).unwrap();
+            assert_eq!(l0["status"], "pending_retry");
+            assert_eq!(l1["status"], "committed");
+            assert_eq!(l1["refusal_code"], "none");
+            assert_eq!(l1["response_usable"], false);
+            assert_eq!(l1["block_reason"], "lease_expired");
         }
 
         println!("{DONE}");

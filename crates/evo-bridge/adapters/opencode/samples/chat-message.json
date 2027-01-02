@@ -1,0 +1,9 @@
+{
+  "sessionID": "oc-sample-session-001",
+  "cwd": "/tmp/sample-repo",
+  "prompt": "Fix the failing build",
+  "model": {
+    "providerID": "provider-a",
+    "modelID": "model-fixture-v1"
+  }
+}

@@ -1,0 +1,10 @@
+{
+  "conversationId": "agy-sample-conv-001",
+  "workspacePaths": [
+    "/tmp/sample-repo"
+  ],
+  "modelName": "auto",
+  "lastUserInput": "",
+  "hookEventName": "SessionStart",
+  "cwd": "/tmp/sample-repo"
+}

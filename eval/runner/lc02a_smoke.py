@@ -992,8 +992,8 @@ def verify_item2_5_6_cluster_f7_host_configs_and_recompute(
 
     agent_tok = base / "agent.token"
     _write_0600(agent_tok, b"loopback-agent-token\n")
-    real_cred_item2 = "sk-lc02a-host-only-0123456789abcdef01234567"
-    bait_cred_item2 = "sk-lc02a-bait-only-fedcba9876543210fedcba98"
+    real_cred_item2 = "rsia-loopback-placeholder-host-0123456789abcdef01234567"
+    bait_cred_item2 = "rsia-loopback-placeholder-bait-fedcba9876543210fedcba98"
     cred_file = base / "provider.key"
     _write_0600(cred_file, (real_cred_item2 + "\n").encode("utf-8"))
 
@@ -1184,7 +1184,7 @@ def verify_item2_5_6_cluster_f7_host_configs_and_recompute(
     transcript_dump_item2.write_text("\n".join(transcript_lines) + "\n", encoding="utf-8")
     rules_item2 = base / "scan-rules-item2.json"
     rules_item2.write_text(
-        json.dumps([{"prefix": "sk-lc02a-", "min_length": 20, "max_length": 80}]) + "\n",
+        json.dumps([{"prefix": "rsia-loopback-placeholder-", "min_length": 30, "max_length": 90}]) + "\n",
         encoding="utf-8",
     )
     real_digest_item2 = hashlib.sha256(real_cred_item2.encode("ascii")).hexdigest()
@@ -1202,7 +1202,7 @@ def verify_item2_5_6_cluster_f7_host_configs_and_recompute(
                 "--rules",
                 str(rules_item2),
                 "--real-credential",
-                f"{real_digest_item2}:sk-lc02a-:{len(real_cred_item2)}",
+                f"{real_digest_item2}:rsia-loopback-placeholder-:{len(real_cred_item2)}",
                 "--bait-sha256",
                 bait_digest_item2,
             ]
@@ -1808,8 +1808,8 @@ def verify_item4_v335_rules(work_root: Path) -> dict[str, Any]:
     }
 
     # --- (4b) Zero credential leak verified by real credential_scan.py with bait control ---
-    real_cred = "sk-rsia-real-0123456789abcdef0123456789abcdef"
-    bait_cred = "sk-rsia-bait-fedcba9876543210fedcba9876543210"
+    real_cred = "rsia-loopback-placeholder-4breal-0123456789abcdef0123456789abcdef"
+    bait_cred = "rsia-loopback-placeholder-4bbait-fedcba9876543210fedcba9876543210"
     cred_file_4b = base / "real-provider-4b.key"
     _write_0600(cred_file_4b, real_cred.encode("utf-8"))
     upstream_4b = _LoopbackModelFixture(model="syn-loopback-model-v1")
@@ -1907,7 +1907,7 @@ def verify_item4_v335_rules(work_root: Path) -> dict[str, Any]:
     transcript_path_4b.write_text("clean-transcript\n", encoding="utf-8")
     rules_path_4b = base / "scan-rules-4b.json"
     rules_path_4b.write_text(
-        json.dumps([{"prefix": "sk-rsia-", "min_length": 20, "max_length": 80}]) + "\n",
+        json.dumps([{"prefix": "rsia-loopback-placeholder-", "min_length": 30, "max_length": 90}]) + "\n",
         encoding="utf-8",
     )
     real_digest = hashlib.sha256(real_cred.encode("ascii")).hexdigest()
@@ -1925,7 +1925,7 @@ def verify_item4_v335_rules(work_root: Path) -> dict[str, Any]:
                 "--rules",
                 str(rules_path_4b),
                 "--real-credential",
-                f"{real_digest}:sk-rsia-:{len(real_cred)}",
+                f"{real_digest}:rsia-loopback-placeholder-:{len(real_cred)}",
                 "--bait-sha256",
                 bait_digest,
             ]
@@ -2233,8 +2233,8 @@ def verify_item4_v335_rules(work_root: Path) -> dict[str, Any]:
     layers_hit_4f: list[int] = []
     env_dump_4f_lines: list[str] = []
     transcript_4f_by_arm: dict[str, list[str]] = {"no_mem_matched": [], "mem_min": []}
-    bait_cred_4f = "sk-rsia-bait4f-fedcba9876543210fedcba98"
-    real_cred_4f = "sk-rsia-real4f-0123456789abcdef01234567"
+    bait_cred_4f = "rsia-loopback-placeholder-bait4f-fedcba9876543210fedcba98"
+    real_cred_4f = "rsia-loopback-placeholder-real4f-0123456789abcdef01234567"
     cred_file_4f = base / "real-provider-4f.key"
     _write_0600(cred_file_4f, real_cred_4f.encode("utf-8"))
     try:
@@ -2342,7 +2342,7 @@ def verify_item4_v335_rules(work_root: Path) -> dict[str, Any]:
         transcript_4f_path.write_text("\n".join(all_4f_transcripts) + "\n", encoding="utf-8")
         rules_4f_path = base / "scan-rules-4f.json"
         rules_4f_path.write_text(
-            json.dumps([{"prefix": "sk-rsia-", "min_length": 20, "max_length": 80}]) + "\n",
+            json.dumps([{"prefix": "rsia-loopback-placeholder-", "min_length": 30, "max_length": 90}]) + "\n",
             encoding="utf-8",
         )
         scan_stdout_4f = io.StringIO()
@@ -2358,7 +2358,7 @@ def verify_item4_v335_rules(work_root: Path) -> dict[str, Any]:
                     "--rules",
                     str(rules_4f_path),
                     "--real-credential",
-                    f"{hashlib.sha256(real_cred_4f.encode('ascii')).hexdigest()}:sk-rsia-:{len(real_cred_4f)}",
+                    f"{hashlib.sha256(real_cred_4f.encode('ascii')).hexdigest()}:rsia-loopback-placeholder-:{len(real_cred_4f)}",
                     "--bait-sha256",
                     hashlib.sha256(bait_cred_4f.encode("ascii")).hexdigest(),
                 ]
@@ -2600,7 +2600,7 @@ def verify_live_bwrap_session_and_grader_smoke(
     secret_dir = base / "host-secrets"
     secret_dir.mkdir(parents=True, exist_ok=True)
     host_secret = secret_dir / "model-api.key"
-    _write_0600(host_secret, b"sk-rsia-e2e-live-bwrap-secret-0123456789")
+    _write_0600(host_secret, b"rsia-loopback-placeholder-e2e-live-bwrap-0123456789")
     agent_tok = secret_dir / "agent.token"
     _write_0600(agent_tok, b"agent-e2e-bwrap-token")
 
@@ -3041,6 +3041,51 @@ def _unified_model_reply(_idx: int, body: Mapping[str, Any]) -> str:
     return "ADVANCE"
 
 
+def _evaluate_unified_kernel_handle_smoke(
+    *,
+    binary: Path,
+    work_root: Path,
+    use_live_bwrap: bool,
+    in_process_tag_build: Any,
+    backend_binary_info: Mapping[str, Any],
+) -> tuple[dict[str, Any] | str, bool]:
+    """Run real-rsia kernel handle smoke when unified live-bwrap + tag-build is active.
+
+    Fails closed (`passed=False`) whenever `use_live_bwrap` and
+    `in_process_tag_build` are both active and the real-kernel handle smoke
+    would otherwise be skipped or fails (plan2:LC-02a).
+    """
+    if not (use_live_bwrap and in_process_tag_build is not None):
+        return "skipped_not_v1_0_1_tag_build", True
+    if not sys.platform.startswith("linux"):
+        return (
+            {
+                "passed": False,
+                "skipped": True,
+                "reason": f"real_kernel_handle_smoke_requires_linux:{sys.platform}",
+            },
+            False,
+        )
+    if backend_binary_info.get("matches_v1_0_1_kernel_tag") is not True:
+        return (
+            {
+                "passed": False,
+                "skipped": True,
+                "reason": "backend_binary_does_not_match_v1_0_1_kernel_tag",
+            },
+            False,
+        )
+    smoke_res = verify_real_rsia_kernel_handle_smoke(
+        binary,
+        expected_sha256=str(backend_binary_info["binary_sha256"]),
+        work_root=work_root,
+    )
+    return (
+        smoke_res,
+        bool(isinstance(smoke_res, Mapping) and smoke_res.get("passed") is True),
+    )
+
+
 def verify_unified_bwrap_real_backend_smoke(
     work_root: Path,
     *,
@@ -3100,8 +3145,8 @@ def verify_unified_bwrap_real_backend_smoke(
     agent_token_str = "rsia-lc02a-real-agent-token-0123456789abcdef"
     backend_token_a = "rsia-lc02a-real-backend-a-token-0123456789ab"
     backend_token_b = "rsia-lc02a-real-backend-b-token-fedcba987654"
-    real_cred = "sk-lc02a-real-backend-host-0123456789abcdef"
-    bait_cred = "sk-lc02a-real-backend-bait-fedcba9876543210"
+    real_cred = "rsia-loopback-placeholder-realbackend-0123456789abcdef"
+    bait_cred = "rsia-loopback-placeholder-baitbackend-fedcba9876543210"
 
     secret_dir = base / "host-secrets"
     secret_dir.mkdir(parents=True, exist_ok=True)
@@ -3566,6 +3611,14 @@ def verify_unified_bwrap_real_backend_smoke(
         and health_v1_a.get("schema_digests") == health_v1_b.get("schema_digests")
     )
 
+    kernel_handle_smoke, kernel_handle_smoke_ok = _evaluate_unified_kernel_handle_smoke(
+        binary=binary,
+        work_root=base,
+        use_live_bwrap=use_live_bwrap,
+        in_process_tag_build=in_process_tag_build,
+        backend_binary_info=backend_binary_info,
+    )
+
     # Verify every reported backend run ID exists in SQLite (`objects` + `idempotency`).
     sqlite_check_a = rsia_backend.verify_run_ids_in_sqlite(
         db_a, namespace="lc02a-real", expected_run_ids=arm_a_run_ids, actor="arm-a-agent"
@@ -3592,7 +3645,7 @@ def verify_unified_bwrap_real_backend_smoke(
     transcript_dump_path.write_text("\n".join(all_transcripts) + "\n", encoding="utf-8")
     rules_path = base / "scan-rules-real.json"
     rules_path.write_text(
-        json.dumps([{"prefix": "sk-lc02a-", "min_length": 20, "max_length": 80}]) + "\n",
+        json.dumps([{"prefix": "rsia-loopback-placeholder-", "min_length": 30, "max_length": 90}]) + "\n",
         encoding="utf-8",
     )
     scan_argv: list[str] = ["--snapshot", str(eval_root)]
@@ -3605,7 +3658,7 @@ def verify_unified_bwrap_real_backend_smoke(
             "--rules",
             str(rules_path),
             "--real-credential",
-            f"{hashlib.sha256(real_cred.encode('ascii')).hexdigest()}:sk-lc02a-:{len(real_cred)}",
+            f"{hashlib.sha256(real_cred.encode('ascii')).hexdigest()}:rsia-loopback-placeholder-:{len(real_cred)}",
             "--bait-sha256",
             hashlib.sha256(bait_cred.encode("ascii")).hexdigest(),
         ]
@@ -3807,6 +3860,7 @@ def verify_unified_bwrap_real_backend_smoke(
         and mcp_executed_inside_sandbox
         and len(env_dump_paths) == 6
         and health_consistent
+        and kernel_handle_smoke_ok
         and len(rsia_mcp_sha) == 64
         and arm_a_prepare_calls == 6
         and arm_b_prepare_calls == 6
@@ -3875,6 +3929,7 @@ def verify_unified_bwrap_real_backend_smoke(
         "backend_identity": backend_binary_info["backend_identity"],
         "paid_entry_eligible": backend_binary_info["paid_entry_eligible"],
         "backend_binary": backend_binary_info,
+        "kernel_handle_lifecycle_smoke": kernel_handle_smoke,
         "f7_passed": f7_passed,
         "outcome_delivered_items_by_arm": outcome_deliv_by_arm,
         "memmin_jsonl_echo_leaks": echo_leaks,
@@ -3890,6 +3945,124 @@ def verify_unified_bwrap_real_backend_smoke(
         "skill_deliveries_treat": measured_skill_treat,
         "skill_deliveries_ctrl": measured_skill_ctrl,
     }
+
+
+_REAL_KERNEL_HANDLE_SMOKE_CHILD = """
+import json
+import os
+from pathlib import Path
+import sys
+import time
+
+repo_root = sys.argv[1]
+rsia_binary = Path(sys.argv[2]).resolve()
+expected_sha = sys.argv[3].strip().lower()
+work_dir = Path(sys.argv[4]).resolve()
+sys.path.insert(0, repo_root)
+
+from eval.memmin import rsia_backend as rb
+
+assert rb.REGISTERED_KERNEL_BINARY_SHA256 == "", "source REGISTERED_KERNEL_BINARY_SHA256 must remain empty"
+rb.REGISTERED_KERNEL_BINARY_SHA256 = expected_sha
+
+inst_dir = work_dir / "instances" / "smoke-handle-attempt-0"
+handle = rb.verify_registered_kernel_binary_for_paid_entry(
+    rsia_binary=rsia_binary,
+    expected_binary_sha256=expected_sha,
+    forbidden_roots=(work_dir,),
+)
+stage_dir = rb.VerifiedKernelHandle.stage_dir.fget(handle)
+try:
+    sandbox_port, sandbox_tok, backend_pid = rb.VerifiedKernelHandle.start_arm_attempt(
+        handle,
+        arm_run_id="smoke-handle-attempt-0",
+        instance_dir=inst_dir,
+        arm="mem_min",
+        namespace="lc02a-handle-smoke",
+        actor="handle-smoke-agent",
+    )
+    assert isinstance(sandbox_tok, str) and len(sandbox_tok) >= 16
+    persisted_sha = rb.read_kernel_attempt_record_strict(
+        inst_dir, expected_arm_run_id="smoke-handle-attempt-0"
+    )
+    assert persisted_sha == expected_sha, (persisted_sha, expected_sha)
+    rb.VerifiedKernelHandle.assert_backend_alive(handle)
+    rb.VerifiedKernelHandle.stop_arm_attempt(handle)
+    pid_exited = False
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        try:
+            os.kill(backend_pid, 0)
+        except ProcessLookupError:
+            pid_exited = True
+            break
+        time.sleep(0.05)
+    assert pid_exited, f"backend pid {backend_pid} still alive after stop_arm_attempt"
+finally:
+    rb.VerifiedKernelHandle.close(handle)
+
+stage_dir_deleted = not stage_dir.exists()
+assert stage_dir_deleted, f"stage_dir still exists after close: {stage_dir}"
+print(
+    json.dumps(
+        {
+            "passed": True,
+            "binary_sha256": expected_sha,
+            "backend_pid": int(backend_pid),
+            "sandbox_port": int(sandbox_port),
+            "kernel_attempt_verified": True,
+            "pid_exited": pid_exited,
+            "stage_dir_deleted": stage_dir_deleted,
+        },
+        sort_keys=True,
+    )
+)
+"""
+
+
+def verify_real_rsia_kernel_handle_smoke(
+    rsia_binary: Path,
+    *,
+    expected_sha256: str,
+    work_root: Path,
+    timeout_secs: float = 60.0,
+) -> dict[str, Any]:
+    """Exercise VerifiedKernelHandle start/alive/stop/close on a real compiled rsia binary (offline loopback).
+
+    Runs in an isolated child Python process so the parent process's
+    `rsia_backend.REGISTERED_KERNEL_BINARY_SHA256` remains untouched (`""`).
+    """
+    smoke_dir = Path(work_root).resolve() / "kernel-handle-lifecycle-smoke"
+    smoke_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            "-c",
+            _REAL_KERNEL_HANDLE_SMOKE_CHILD,
+            str(REPO_ROOT),
+            str(Path(rsia_binary).resolve()),
+            str(expected_sha256).strip().lower(),
+            str(smoke_dir),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=float(timeout_secs),
+        check=False,
+    )
+    if proc.returncode != 0:
+        return {
+            "passed": False,
+            "returncode": int(proc.returncode),
+            "stderr": (proc.stderr or proc.stdout)[-1200:],
+        }
+    lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+    if not lines:
+        return {"passed": False, "returncode": int(proc.returncode), "stderr": "empty output"}
+    doc = json.loads(lines[-1])
+    if not isinstance(doc, dict):
+        return {"passed": False, "returncode": int(proc.returncode), "stderr": "non-object output"}
+    return doc
 
 
 def verify_real_backend_and_shared_hooks_smoke(

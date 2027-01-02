@@ -1,0 +1,11 @@
+{
+  "session_id": "cc-sample-session-001",
+  "hook_event_name": "PostToolUseFailure",
+  "cwd": "/tmp/sample-repo",
+  "tool_name": "Bash",
+  "tool_use_id": "toolu_cc_01",
+  "tool_input": {
+    "command": "cargo test --lib"
+  },
+  "error": "Exit code 101\nassertion failed in /tmp/sample-repo/src/lib.rs:12"
+}
