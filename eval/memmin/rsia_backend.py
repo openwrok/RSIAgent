@@ -24,6 +24,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import tomllib
 from dataclasses import dataclass
@@ -83,6 +84,9 @@ _LOWER_HEX_CHARS = frozenset("0123456789abcdef")
 # externally supplied proof file, CLI flag, or serialized payload is accepted
 # for `built_from_tag`.
 _PROCESS_TAG_BUILD_SECRET = secrets.token_bytes(32)
+# Per-process secret used to bind live VerifiedKernelHandle instances minted
+# exclusively by verify_registered_kernel_binary_for_paid_entry.
+_PROCESS_KERNEL_HANDLE_SECRET = secrets.token_bytes(32)
 
 # Strictly allowlisted host keys passed to `cargo build` when compiling the
 # pinned rsia-v1.0.1-kernel tag in a clean detached worktree. Never inherit
@@ -248,11 +252,8 @@ def _expected_rustup_host_triples() -> tuple[str, ...]:
 
 
 def _exact_toolchain_dir_names(preferred_channel: str) -> tuple[str, ...]:
-    """Return exact permitted rustup toolchain directory names (never arbitrary prefix matches)."""
-    names: list[str] = [preferred_channel]
-    for triple in _expected_rustup_host_triples():
-        names.append(f"{preferred_channel}-{triple}")
-    return tuple(names)
+    """Return exact official rustup host-triple toolchain directory names only."""
+    return tuple(f"{preferred_channel}-{triple}" for triple in _expected_rustup_host_triples())
 
 
 def _find_cargo_and_rustc(
@@ -1752,6 +1753,570 @@ def require_registered_kernel_binary_for_paid_entry(
     return bin_sha
 
 
+def _unlock_and_remove_stage_dir(stage_dir: Path | None) -> None:
+    """Restore write permission on a private read-only staging directory and delete it cleanly."""
+    if stage_dir is None or not os.path.lexists(stage_dir):
+        return
+    try:
+        os.chmod(stage_dir, 0o700)
+    except OSError:
+        pass
+    try:
+        for child in stage_dir.iterdir():
+            try:
+                os.chmod(child, 0o700)
+            except OSError:
+                pass
+    except OSError:
+        pass
+    shutil.rmtree(stage_dir, ignore_errors=True)
+
+
+def _copy_and_hash_binary_from_single_fd(
+    binary_path: Path,
+) -> tuple[Path, Path, str, int, int]:
+    """Open `binary_path` once (O_NOFOLLOW), copy into a private 0500 dir while hashing, and return metadata.
+
+    Eliminates TOCTOU file-swap races between digest verification and process
+    execution: `binary_path` is opened once, validated on the opened file
+    descriptor, copied from that exact descriptor into a private read-only
+    directory with mode 0500, and never opened or executed again.
+    """
+    try:
+        src_fd = os.open(
+            os.fsencode(str(binary_path)),
+            os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0),
+        )
+    except OSError as exc:
+        raise PaidKernelIdentityError(
+            f"paid evaluation refused: cannot open regular non-symlink rsia_binary {binary_path}: {exc}"
+        ) from exc
+
+    stage_dir: Path | None = None
+    try:
+        src_st = os.fstat(src_fd)
+        if not stat.S_ISREG(src_st.st_mode):
+            raise PaidKernelIdentityError(
+                f"paid evaluation refused: rsia_binary is not a regular file: {binary_path}"
+            )
+        if (src_st.st_mode & 0o111) == 0:
+            raise PaidKernelIdentityError(
+                f"paid evaluation refused: rsia_binary is not executable: {binary_path}"
+            )
+
+        stage_dir = Path(tempfile.mkdtemp(prefix="rsia-verified-kernel-")).resolve()
+        os.chmod(stage_dir, 0o700)
+        staged_bin = stage_dir / "rsia"
+        dst_fd = os.open(
+            os.fsencode(str(staged_bin)),
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+            0o700,
+        )
+        h = hashlib.sha256()
+        try:
+            while True:
+                chunk = os.read(src_fd, 1 << 20)
+                if not chunk:
+                    break
+                h.update(chunk)
+                view = memoryview(chunk)
+                written = 0
+                while written < len(view):
+                    n = os.write(dst_fd, view[written:])
+                    if n <= 0:
+                        raise OSError("short write while staging verified kernel binary")
+                    written += n
+            os.fsync(dst_fd)
+            os.fchmod(dst_fd, 0o500)
+            dst_st = os.fstat(dst_fd)
+        finally:
+            os.close(dst_fd)
+        os.chmod(stage_dir, 0o500)
+        return stage_dir, staged_bin, h.hexdigest(), int(dst_st.st_dev), int(dst_st.st_ino)
+    except PaidKernelIdentityError:
+        _unlock_and_remove_stage_dir(stage_dir)
+        raise
+    except OSError as exc:
+        _unlock_and_remove_stage_dir(stage_dir)
+        raise PaidKernelIdentityError(
+            f"paid evaluation refused: failed to stage verified kernel binary: {exc}"
+        ) from exc
+    finally:
+        os.close(src_fd)
+
+
+def _probe_wrong_token_rejected(
+    base_url: str,
+    *,
+    valid_token: str,
+    timeout_secs: float = 5.0,
+) -> None:
+    """Confirm /v1/health rejects a mismatched bearer token with 401/403 (defeats open-auth spoofing)."""
+    wrong_token = secrets.token_hex(24)
+    if hmac.compare_digest(wrong_token, valid_token):
+        wrong_token = wrong_token + "x"
+    req = urllib.request.Request(
+        f"{base_url}/v1/health",
+        headers={
+            "Authorization": f"Bearer {wrong_token}",
+            "Accept": "application/json",
+        },
+        method="GET",
+    )
+    try:
+        with _NO_ENV_PROXY_OPENER.open(req, timeout=timeout_secs) as resp:
+            status = int(resp.status)
+    except urllib.error.HTTPError as exc:
+        code = int(exc.code)
+        try:
+            exc.close()
+        except Exception:
+            pass
+        if code in (401, 403):
+            return
+        raise PaidKernelIdentityError(
+            f"paid evaluation refused: unexpected HTTP {code} on wrong-token /v1/health probe"
+        ) from exc
+    except Exception as exc:
+        raise PaidKernelIdentityError(
+            f"paid evaluation refused: wrong-token /v1/health probe failed: {exc}"
+        ) from exc
+    raise PaidKernelIdentityError(
+        f"paid evaluation refused: /v1/health accepted invalid bearer token (HTTP {status})"
+    )
+
+
+def _verify_health_payload_matches_kernel(health_v1: Mapping[str, Any]) -> tuple[str, str]:
+    """Validate /v1/health git_sha and 7-migration bundle SHA-256 against rsia-v1.0.1-kernel."""
+    raw_sha = health_v1.get("git_sha")
+    git_sha = str(raw_sha).strip().lower() if isinstance(raw_sha, str) and raw_sha.strip() else ""
+    if git_sha != REQUIRED_KERNEL_COMMIT_SHA:
+        raise PaidKernelIdentityError(
+            f"paid evaluation refused: live /v1/health git_sha ({git_sha!r}) != {REQUIRED_KERNEL_COMMIT_SHA!r}"
+        )
+    raw_digests = health_v1.get("schema_digests")
+    bundle = (
+        compute_schema_digests_bundle_sha256(raw_digests)
+        if isinstance(raw_digests, Mapping)
+        else None
+    )
+    if bundle != REQUIRED_KERNEL_SCHEMA_BUNDLE_SHA256:
+        raise PaidKernelIdentityError(
+            "paid evaluation refused: live /v1/health schema_digests do not match rsia-v1.0.1-kernel"
+        )
+    return git_sha, bundle
+
+
+def _verify_staged_binary_inode_and_hash(
+    staged_binary_path: Path,
+    *,
+    expected_sha256: str,
+    expected_dev: int,
+    expected_ino: int,
+) -> None:
+    """Verify the private staged binary has unchanged (dev, ino), read-only mode, and exact SHA-256."""
+    try:
+        st = os.lstat(staged_binary_path)
+    except OSError as exc:
+        raise PaidKernelIdentityError(
+            f"paid evaluation refused: staged kernel binary missing or unreadable: {exc}"
+        ) from exc
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise PaidKernelIdentityError(
+            "paid evaluation refused: staged kernel binary is not a regular non-symlink file"
+        )
+    if int(st.st_dev) != expected_dev or int(st.st_ino) != expected_ino:
+        raise PaidKernelIdentityError(
+            "paid evaluation refused: staged kernel binary inode changed unexpectedly"
+        )
+    if (st.st_mode & 0o222) != 0:
+        raise PaidKernelIdentityError(
+            "paid evaluation refused: staged kernel binary is writable (must remain read-only)"
+        )
+    try:
+        actual_sha = sha256_file(staged_binary_path)
+    except OSError as exc:
+        raise PaidKernelIdentityError(
+            f"paid evaluation refused: cannot re-hash staged kernel binary: {exc}"
+        ) from exc
+    if not hmac.compare_digest(actual_sha, expected_sha256):
+        raise PaidKernelIdentityError(
+            "paid evaluation refused: staged kernel binary digest changed after staging"
+        )
+
+
+def _compute_kernel_handle_hmac(
+    *,
+    handle_id: str,
+    staged_binary_path: Path,
+    binary_sha256: str,
+    staged_dev: int,
+    staged_ino: int,
+    registered_sha256: str,
+    git_sha: str,
+    schema_bundle_sha256: str,
+) -> bytes:
+    payload = json.dumps(
+        {
+            "handle_id": handle_id,
+            "staged_binary_path": str(Path(staged_binary_path).resolve()),
+            "binary_sha256": binary_sha256,
+            "staged_dev": int(staged_dev),
+            "staged_ino": int(staged_ino),
+            "registered_sha256": registered_sha256,
+            "git_sha": git_sha,
+            "schema_bundle_sha256": schema_bundle_sha256,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hmac.new(_PROCESS_KERNEL_HANDLE_SECRET, payload, hashlib.sha256).digest()
+
+
+class VerifiedKernelHandle:
+    """Process-bound handle owning a private read-only verified `rsia` copy and its managed backend process.
+
+    Minted exclusively by `verify_registered_kernel_binary_for_paid_entry`.
+    External callers cannot forge a valid handle, and non-loopback runner
+    factories and `TwoArmRunner` require a live, integrity-verified handle so
+    the exact staged copy verified against `REGISTERED_KERNEL_BINARY_SHA256`
+    is the only backend process launched and connected to by both arms.
+    """
+
+    def __init__(
+        self,
+        *,
+        handle_id: str,
+        stage_dir: Path,
+        staged_binary_path: Path,
+        source_binary_path: Path,
+        binary_sha256: str,
+        staged_dev: int,
+        staged_ino: int,
+        registered_sha256: str,
+        verified_info: Mapping[str, Any],
+        _process_token: bytes,
+    ) -> None:
+        self._lock = threading.RLock()
+        self._handle_id = str(handle_id)
+        self._stage_dir = Path(stage_dir)
+        self._staged_binary_path = Path(staged_binary_path)
+        self._source_binary_path = Path(source_binary_path)
+        self._binary_sha256 = str(binary_sha256)
+        self._staged_dev = int(staged_dev)
+        self._staged_ino = int(staged_ino)
+        self._registered_sha256 = str(registered_sha256)
+        self._verified_info = dict(verified_info)
+        self._process_token = bytes(_process_token)
+        self._closed = False
+        self._active_serve: RsiaServeProcess | None = None
+        self._active_pid: int | None = None
+        self._active_port: int | None = None
+        self._active_http_token: str | None = None
+        self._managed_launches = 0
+
+    @property
+    def handle_id(self) -> str:
+        return self._handle_id
+
+    @property
+    def staged_binary_path(self) -> Path:
+        return self._staged_binary_path
+
+    @property
+    def source_binary_path(self) -> Path:
+        return self._source_binary_path
+
+    @property
+    def binary_sha256(self) -> str:
+        return self._binary_sha256
+
+    @property
+    def backend_identity(self) -> str:
+        return str(self._verified_info.get("backend_identity", BACKEND_IDENTITY_UNVERIFIED))
+
+    @property
+    def verified_info(self) -> dict[str, Any]:
+        return dict(self._verified_info)
+
+    @property
+    def is_closed(self) -> bool:
+        with self._lock:
+            return self._closed
+
+    @property
+    def active_port(self) -> int | None:
+        with self._lock:
+            return self._active_port
+
+    @property
+    def active_pid(self) -> int | None:
+        with self._lock:
+            return self._active_pid
+
+    @property
+    def active_http_token(self) -> str | None:
+        with self._lock:
+            return self._active_http_token
+
+    @property
+    def managed_launches(self) -> int:
+        with self._lock:
+            return self._managed_launches
+
+    def verify_handle_integrity(
+        self,
+        *,
+        registered_binary_sha256: str | None = None,
+    ) -> None:
+        """Fail closed unless handle is unclosed, HMAC-authentic, registered-matching, and staged copy is intact."""
+        with self._lock:
+            if self._closed:
+                raise PaidKernelIdentityError(
+                    "paid evaluation refused: VerifiedKernelHandle has been closed"
+                )
+            reg_raw = (
+                REGISTERED_KERNEL_BINARY_SHA256
+                if registered_binary_sha256 is None
+                else registered_binary_sha256
+            )
+            reg_norm = reg_raw.strip().lower() if isinstance(reg_raw, str) else ""
+            if not _is_sha256_hex(reg_norm):
+                raise PaidKernelIdentityError(
+                    "paid evaluation refused: REGISTERED_KERNEL_BINARY_SHA256 is empty or invalid"
+                )
+            if (
+                not hmac.compare_digest(self._registered_sha256, reg_norm)
+                or not hmac.compare_digest(self._binary_sha256, reg_norm)
+            ):
+                raise PaidKernelIdentityError(
+                    "paid evaluation refused: VerifiedKernelHandle digest does not match REGISTERED_KERNEL_BINARY_SHA256"
+                )
+            require_registered_kernel_binary_for_paid_entry(
+                self._verified_info,
+                registered_binary_sha256=reg_norm,
+            )
+            expected_token = _compute_kernel_handle_hmac(
+                handle_id=self._handle_id,
+                staged_binary_path=self._staged_binary_path,
+                binary_sha256=self._binary_sha256,
+                staged_dev=self._staged_dev,
+                staged_ino=self._staged_ino,
+                registered_sha256=self._registered_sha256,
+                git_sha=str(self._verified_info.get("binary_git_sha", "")),
+                schema_bundle_sha256=str(self._verified_info.get("schema_bundle_sha256", "")),
+            )
+            if not isinstance(self._process_token, (bytes, bytearray)) or not hmac.compare_digest(
+                bytes(self._process_token), expected_token
+            ):
+                raise PaidKernelIdentityError(
+                    "paid evaluation refused: forged or tampered VerifiedKernelHandle"
+                )
+            _verify_staged_binary_inode_and_hash(
+                self._staged_binary_path,
+                expected_sha256=self._binary_sha256,
+                expected_dev=self._staged_dev,
+                expected_ino=self._staged_ino,
+            )
+
+    def start_backend(
+        self,
+        *,
+        db_path: Path,
+        namespace: str,
+        actor: str,
+        startup_timeout_secs: float = 20.0,
+        forbidden_ports: Sequence[int] = (),
+        registered_binary_sha256: str | None = None,
+    ) -> int:
+        """Start an isolated `rsia serve` strictly from the staged read-only copy on a fresh OS-assigned port."""
+        with self._lock:
+            self.verify_handle_integrity(registered_binary_sha256=registered_binary_sha256)
+            self.stop_backend()
+            forb = {int(p) for p in forbidden_ports if p is not None}
+            last_err: Exception | None = None
+            for _attempt in range(5):
+                port = _pick_free_loopback_port()
+                while port in forb:
+                    port = _pick_free_loopback_port()
+                token = secrets.token_hex(32)
+                srv = RsiaServeProcess(
+                    rsia_binary=self._staged_binary_path,
+                    db_path=db_path,
+                    http_token=token,
+                    namespace=namespace,
+                    actor=actor,
+                    bind_port=port,
+                    startup_timeout_secs=startup_timeout_secs,
+                    require_empty_db=True,
+                )
+                try:
+                    srv.start()
+                    proc = srv._proc
+                    if proc is None or proc.poll() is not None:
+                        raise PaidKernelIdentityError(
+                            "managed kernel backend process exited immediately after start"
+                        )
+                    health_v1 = srv.fetch_v1_health(timeout_secs=min(10.0, startup_timeout_secs))
+                    _verify_health_payload_matches_kernel(health_v1)
+                    _probe_wrong_token_rejected(
+                        srv.base_url,
+                        valid_token=token,
+                        timeout_secs=min(5.0, startup_timeout_secs),
+                    )
+                    if proc.poll() is not None:
+                        raise PaidKernelIdentityError(
+                            "managed kernel backend process exited during identity verification"
+                        )
+                    self._active_serve = srv
+                    self._active_pid = int(proc.pid)
+                    self._active_port = int(srv.port)
+                    self._active_http_token = token
+                    self._managed_launches += 1
+                    return int(srv.port)
+                except PaidKernelIdentityError:
+                    srv.close()
+                    raise
+                except Exception as exc:
+                    srv.close()
+                    last_err = exc
+                    # Clean partial DB artifacts only if bind raced before retry.
+                    for suffix in ("", "-wal", "-shm"):
+                        cand = Path(str(db_path) + suffix)
+                        try:
+                            cand.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+            raise PaidKernelIdentityError(
+                f"paid evaluation refused: unable to start managed kernel backend: {last_err}"
+            )
+
+    def assert_backend_alive(
+        self,
+        *,
+        timeout_secs: float = 5.0,
+        registered_binary_sha256: str | None = None,
+    ) -> None:
+        """Verify our managed backend process is alive, unreplaced, and answering authenticated /v1/health."""
+        with self._lock:
+            self.verify_handle_integrity(registered_binary_sha256=registered_binary_sha256)
+            srv = self._active_serve
+            proc = None if srv is None else srv._proc
+            if (
+                srv is None
+                or proc is None
+                or self._active_pid is None
+                or self._active_port is None
+                or self._active_http_token is None
+            ):
+                raise PaidKernelIdentityError(
+                    "paid evaluation refused: managed kernel backend is not running"
+                )
+            try:
+                if int(proc.pid) != self._active_pid or proc.poll() is not None:
+                    raise PaidKernelIdentityError(
+                        f"managed kernel backend process (pid={self._active_pid}) exited or changed"
+                    )
+                if sys.platform.startswith("linux"):
+                    staged_real = os.path.realpath(str(self._staged_binary_path))
+                    with self._staged_binary_path.open("rb") as fh:
+                        is_shebang = fh.read(2) == b"#!"
+                    if not is_shebang:
+                        proc_exe = Path(f"/proc/{self._active_pid}/exe")
+                        try:
+                            if os.path.realpath(str(proc_exe)) != staged_real:
+                                raise PaidKernelIdentityError(
+                                    "managed kernel backend /proc/pid/exe no longer matches staged binary"
+                                )
+                        except OSError as exc:
+                            raise PaidKernelIdentityError(
+                                f"cannot verify managed kernel backend /proc/pid/exe: {exc}"
+                            ) from exc
+                    else:
+                        proc_cmd = Path(f"/proc/{self._active_pid}/cmdline")
+                        try:
+                            raw_cmd = proc_cmd.read_bytes()
+                        except OSError as exc:
+                            raise PaidKernelIdentityError(
+                                f"cannot verify managed kernel backend /proc/pid/cmdline: {exc}"
+                            ) from exc
+                        argv_items = [
+                            os.fsdecode(part) for part in raw_cmd.split(b"\x00") if part
+                        ]
+                        matched_staged = any(
+                            os.path.realpath(arg) == staged_real
+                            for arg in argv_items[:3]
+                        )
+                        if not matched_staged or "serve" not in argv_items:
+                            raise PaidKernelIdentityError(
+                                "managed kernel backend /proc/pid/cmdline no longer matches staged binary"
+                            )
+                health_v1 = srv.fetch_v1_health(timeout_secs=timeout_secs)
+                _verify_health_payload_matches_kernel(health_v1)
+                _probe_wrong_token_rejected(
+                    srv.base_url,
+                    valid_token=self._active_http_token,
+                    timeout_secs=timeout_secs,
+                )
+                if proc.poll() is not None:
+                    raise PaidKernelIdentityError(
+                        f"managed kernel backend process (pid={self._active_pid}) exited during health check"
+                    )
+            except PaidKernelIdentityError:
+                self.stop_backend()
+                raise
+            except Exception as exc:
+                self.stop_backend()
+                raise PaidKernelIdentityError(
+                    f"managed kernel backend liveness/identity check failed: {exc}"
+                ) from exc
+
+    def stop_backend(self) -> None:
+        """Stop the currently active managed `rsia serve` process if running."""
+        with self._lock:
+            srv = self._active_serve
+            self._active_serve = None
+            self._active_pid = None
+            self._active_port = None
+            self._active_http_token = None
+            if srv is not None:
+                srv.close()
+
+    def close(self) -> None:
+        """Stop any managed backend, invalidate this handle, and delete the private staged binary."""
+        with self._lock:
+            self.stop_backend()
+            self._closed = True
+            _unlock_and_remove_stage_dir(self._stage_dir)
+
+    def __enter__(self) -> "VerifiedKernelHandle":
+        return self
+
+    def __exit__(self, _exc_type: Any, _exc_val: Any, _exc_tb: Any) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
+def verify_registered_kernel_handle(
+    handle: Any,
+    *,
+    registered_binary_sha256: str | None = None,
+) -> VerifiedKernelHandle:
+    """Validate that `handle` is an untampered, unclosed, registered-digest `VerifiedKernelHandle`."""
+    if not isinstance(handle, VerifiedKernelHandle):
+        raise PaidKernelIdentityError(
+            "paid evaluation refused: valid VerifiedKernelHandle is required "
+            f"(got {type(handle).__name__})"
+        )
+    handle.verify_handle_integrity(registered_binary_sha256=registered_binary_sha256)
+    return handle
+
+
 def verify_registered_kernel_binary_for_paid_entry(
     *,
     rsia_binary: Path | str | None = None,
@@ -1759,15 +2324,17 @@ def verify_registered_kernel_binary_for_paid_entry(
     backend_binary_info: Mapping[str, Any] | None = None,
     registered_binary_sha256: str | None = None,
     startup_timeout_secs: float = 20.0,
-) -> dict[str, Any]:
-    """Fail-closed live verification of a registered `rsia-v1.0.1-kernel` binary before paid dispatch.
+) -> VerifiedKernelHandle:
+    """Fail-closed live verification returning a process-bound `VerifiedKernelHandle` owning a private 0500 copy.
 
     Checks non-empty `REGISTERED_KERNEL_BINARY_SHA256`, refuses any supplied
     `backend_binary_info` that does not satisfy `require_registered_kernel_binary_for_paid_entry`
-    (including `built_from_tag`), hashes the on-disk regular non-symlink executable
-    before spawning it, probes live authenticated `/v1/health` in an isolated
-    ephemeral `RsiaServeProcess`, re-checks on-disk digest parity, and enforces
-    `require_registered_kernel_binary_for_paid_entry` on the freshly verified report.
+    (including `built_from_tag`), opens `rsia_binary` once (`O_NOFOLLOW`), copies
+    from that exact file descriptor into a private read-only (`0500`) directory
+    while streaming SHA-256, compares that digest before ever launching the
+    staged copy, probes authenticated + wrong-token `/v1/health` strictly on the
+    staged copy, re-verifies the staged copy's inode and SHA-256, and returns a
+    process-HMAC-bound `VerifiedKernelHandle`.
     """
     reg_raw = (
         REGISTERED_KERNEL_BINARY_SHA256
@@ -1842,30 +2409,24 @@ def verify_registered_kernel_binary_for_paid_entry(
             "paid evaluation refused: rsia_binary_sha256 is missing or does not equal REGISTERED_KERNEL_BINARY_SHA256"
         )
 
-    if not _is_executable_file(binary_path):
-        raise PaidKernelIdentityError(
-            f"paid evaluation refused: rsia_binary must be a regular non-symlink executable file: {binary_path}"
-        )
-
+    stage_dir, staged_bin, staged_sha256, staged_dev, staged_ino = (
+        _copy_and_hash_binary_from_single_fd(binary_path)
+    )
     try:
-        disk_sha_before = sha256_file(binary_path)
-    except OSError as exc:
-        raise PaidKernelIdentityError(
-            f"paid evaluation refused: cannot hash rsia_binary {binary_path}: {exc}"
-        ) from exc
+        # Pre-execution digest check: NEVER spawn or execute a binary whose copied bytes
+        # do not match REGISTERED_KERNEL_BINARY_SHA256.
+        if not hmac.compare_digest(staged_sha256, reg_norm):
+            raise PaidKernelIdentityError(
+                f"paid evaluation refused: staged rsia_binary SHA-256 ({staged_sha256}) "
+                "does not equal REGISTERED_KERNEL_BINARY_SHA256"
+            )
 
-    if not hmac.compare_digest(disk_sha_before, reg_norm):
-        raise PaidKernelIdentityError(
-            f"paid evaluation refused: on-disk rsia_binary SHA-256 ({disk_sha_before}) "
-            "does not equal REGISTERED_KERNEL_BINARY_SHA256"
-        )
-
-    try:
         with tempfile.TemporaryDirectory(prefix="rsia-paid-kernel-verify-") as tmp_dir:
+            probe_token = secrets.token_hex(24)
             srv = RsiaServeProcess(
-                rsia_binary=binary_path,
+                rsia_binary=staged_bin,
                 db_path=Path(tmp_dir) / "preflight.sqlite3",
-                http_token=secrets.token_hex(24),
+                http_token=probe_token,
                 namespace="rsia-paid-preflight",
                 actor="paid-preflight",
                 startup_timeout_secs=startup_timeout_secs,
@@ -1873,33 +2434,68 @@ def verify_registered_kernel_binary_for_paid_entry(
             )
             srv.start()
             try:
+                if srv._proc is None or srv._proc.poll() is not None:
+                    raise PaidKernelIdentityError(
+                        "paid evaluation refused: staged kernel binary exited before /v1/health probe"
+                    )
                 health_v1 = srv.fetch_v1_health()
+                _probe_wrong_token_rejected(srv.base_url, valid_token=probe_token)
+                if srv._proc.poll() is not None:
+                    raise PaidKernelIdentityError(
+                        "paid evaluation refused: staged kernel binary exited during /v1/health probe"
+                    )
             finally:
                 srv.close()
 
         live_info = inspect_rsia_binary(
-            binary_path,
+            staged_bin,
             health_v1=health_v1,
             expected_binary_sha256=exp_norm,
             registered_binary_sha256=reg_norm,
         )
-        disk_sha_after = sha256_file(binary_path)
+        # Post-probe staged copy integrity check (inode + read-only mode + SHA-256 parity).
+        _verify_staged_binary_inode_and_hash(
+            staged_bin,
+            expected_sha256=staged_sha256,
+            expected_dev=staged_dev,
+            expected_ino=staged_ino,
+        )
+        require_registered_kernel_binary_for_paid_entry(
+            live_info,
+            registered_binary_sha256=reg_norm,
+        )
+        git_sha, schema_bundle = _verify_health_payload_matches_kernel(health_v1)
+        handle_id = secrets.token_hex(16)
+        token = _compute_kernel_handle_hmac(
+            handle_id=handle_id,
+            staged_binary_path=staged_bin,
+            binary_sha256=staged_sha256,
+            staged_dev=staged_dev,
+            staged_ino=staged_ino,
+            registered_sha256=reg_norm,
+            git_sha=git_sha,
+            schema_bundle_sha256=schema_bundle,
+        )
+        return VerifiedKernelHandle(
+            handle_id=handle_id,
+            stage_dir=stage_dir,
+            staged_binary_path=staged_bin,
+            source_binary_path=binary_path,
+            binary_sha256=staged_sha256,
+            staged_dev=staged_dev,
+            staged_ino=staged_ino,
+            registered_sha256=reg_norm,
+            verified_info=live_info,
+            _process_token=token,
+        )
     except PaidKernelIdentityError:
+        _unlock_and_remove_stage_dir(stage_dir)
         raise
     except (OSError, RuntimeError, ValueError, TypeError) as exc:
+        _unlock_and_remove_stage_dir(stage_dir)
         raise PaidKernelIdentityError(
             f"paid evaluation refused: live kernel binary verification failed: {exc}"
         ) from exc
-
-    if not hmac.compare_digest(disk_sha_after, disk_sha_before):
-        raise PaidKernelIdentityError(
-            "paid evaluation refused: rsia_binary digest changed during verification"
-        )
-    require_registered_kernel_binary_for_paid_entry(
-        live_info,
-        registered_binary_sha256=reg_norm,
-    )
-    return live_info
 
 
 def verify_run_ids_in_sqlite(

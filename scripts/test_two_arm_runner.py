@@ -4025,12 +4025,13 @@ class RunnerHardStopInterlockAndNoResumeTests(unittest.TestCase):
             )
             self.assertIs(p_rem.upstream_is_loopback, False)
 
-            # All 4 interlock violations -> proxy closed, PreDispatchCheckError, 0 executor calls!
+            # All 5 interlock violations -> proxy closed, PreDispatchCheckError, 0 executor calls!
             violations = [
                 ("1_non_loopback_no_bwrap", True, False, False, None, lambda _c: self.fail("must not run"), (ans_tasks[0],)),
                 ("2_non_loopback_external_executor", True, False, True, None, lambda _c: self.fail("must not run"), (ans_tasks[0],)),
                 ("3_non_loopback_unisolated_test_command", True, False, True, False, None, (test_cmd_task,)),
                 ("4_missing_upstream_is_loopback_attr", False, None, False, None, lambda _c: self.fail("must not run"), (ans_tasks[0],)),
+                ("5_non_loopback_missing_kernel_handle", True, False, True, True, None, (ans_tasks[0],)),
             ]
             for idx, (label, has_attr, is_loop, req_bwrap, req_grader_bwrap, exec_fn, stasks) in enumerate(violations):
                 with self.subTest(violation=label):
@@ -4071,31 +4072,96 @@ class RunnerHardStopInterlockAndNoResumeTests(unittest.TestCase):
                     self.assertEqual(len(proxies_made), 1)
                     self.assertTrue(proxies_made[0].closed)
 
-            # Positive control: non-loopback + require_bwrap_isolation + own run_bwrap_session + answer_file only PASSES interlock!
-            ok_proxy = _StubProxy(has_attr=True, is_loopback=False)
-            r_ok = self.runner.TwoArmRunner(
-                registration_id="reg-il-ok",
-                level="gate0",
-                eval_root=tmp / "eval-il-ok",
-                outcomes_path=tmp / "out-il-ok.jsonl",
-                transcript_manifest_path=tmp / "man-il-ok.json",
-                registration_repo_root=REPO_ROOT,
-                registration_commit=_repo_head_sha(REPO_ROOT),
-                shared_host_config_dir=cfg_dir,
-                expected_hook_config_sha256=hook_sha,
-                proxy_factory=lambda _b: ok_proxy,
-                arm_loopback_port=18978,
-                agent_token_source=agent_tok,
-                budget_line="B-01",
-                part="main",
-                c_cap_usd_micros=10_000_000,
-                price_snapshot=_sample_price_snapshot(),
-                expected_model_version="syn-model-20260101",
-                executor_fn=None,
-                require_bwrap_isolation=True,
-                bwrap_executor_argv=[sys.executable, "-c", "pass"],
+            # Positive control: non-loopback + require_bwrap_isolation + own run_bwrap_session + VerifiedKernelHandle + answer_file only PASSES interlock!
+            rb = self.runner._active_rsia_backend()
+            mig_dir = REPO_ROOT / "crates" / "evo-storage" / "migrations"
+            real_digests = {
+                m: hashlib.sha256((mig_dir / m).read_bytes()).hexdigest()
+                for m in sorted(rb.REQUIRED_KERNEL_SCHEMA_MIGRATIONS)
+            }
+            stub_health = {
+                "version": "0.2.0",
+                "git_sha": rb.REQUIRED_KERNEL_COMMIT_SHA,
+                "schema_digests": real_digests,
+                "guarantee_tier": "default_local_single_tenant",
+                "bank_epoch_id": None,
+            }
+            stub_bin = tmp / "rsia-interlock-stub"
+            stub_bin.write_text(
+                f"#!{sys.executable}\n"
+                "import http.server, json, os, signal, sys\n"
+                f"HEALTH = {stub_health!r}\n"
+                "args = sys.argv[1:]\n"
+                "if args == ['--version']:\n"
+                "    print('rsia 0.2.0')\n"
+                "    raise SystemExit(0)\n"
+                "if args and args[0] == 'serve':\n"
+                "    bind = args[args.index('--bind') + 1]\n"
+                "    token = os.environ.get('RSIA_HTTP_TOKEN', '')\n"
+                "    host, port_s = bind.rsplit(':', 1)\n"
+                "    class H(http.server.BaseHTTPRequestHandler):\n"
+                "        def log_message(self, fmt, *a):\n"
+                "            return\n"
+                "        def _send(self, code, obj):\n"
+                "            raw = json.dumps(obj, separators=(',', ':')).encode('utf-8')\n"
+                "            self.send_response(code)\n"
+                "            self.send_header('Content-Type', 'application/json')\n"
+                "            self.send_header('Content-Length', str(len(raw)))\n"
+                "            self.end_headers()\n"
+                "            self.wfile.write(raw)\n"
+                "        def do_GET(self):\n"
+                "            if self.path == '/healthz':\n"
+                "                self._send(200, {'ok': True})\n"
+                "                return\n"
+                "            if self.headers.get('Authorization') != f'Bearer {token}':\n"
+                "                self._send(401, {'error': 'unauthorized'})\n"
+                "                return\n"
+                "            if self.path == '/v1/health':\n"
+                "                self._send(200, HEALTH)\n"
+                "                return\n"
+                "            self._send(404, {'error': 'not_found'})\n"
+                "    srv = http.server.ThreadingHTTPServer((host, int(port_s)), H)\n"
+                "    signal.signal(signal.SIGTERM, lambda _s, _f: (_ for _ in ()).throw(SystemExit(0)))\n"
+                "    try:\n"
+                "        srv.serve_forever()\n"
+                "    finally:\n"
+                "        srv.server_close()\n"
+                "raise SystemExit(2)\n",
+                encoding="utf-8",
             )
-            r_ok._check_non_loopback_interlock(ok_proxy, plan_has_test_command=False)
+            os.chmod(stub_bin, 0o755)
+            stub_sha = rb.sha256_file(stub_bin)
+            ok_proxy = _StubProxy(has_attr=True, is_loopback=False)
+            with mock.patch.object(rb, "REGISTERED_KERNEL_BINARY_SHA256", stub_sha):
+                il_handle = rb.verify_registered_kernel_binary_for_paid_entry(
+                    rsia_binary=stub_bin, expected_binary_sha256=stub_sha
+                )
+                try:
+                    r_ok = self.runner.TwoArmRunner(
+                        registration_id="reg-il-ok",
+                        level="gate0",
+                        eval_root=tmp / "eval-il-ok",
+                        outcomes_path=tmp / "out-il-ok.jsonl",
+                        transcript_manifest_path=tmp / "man-il-ok.json",
+                        registration_repo_root=REPO_ROOT,
+                        registration_commit=_repo_head_sha(REPO_ROOT),
+                        shared_host_config_dir=cfg_dir,
+                        expected_hook_config_sha256=hook_sha,
+                        proxy_factory=lambda _b: ok_proxy,
+                        kernel_handle=il_handle,
+                        agent_token_source=agent_tok,
+                        budget_line="B-01",
+                        part="main",
+                        c_cap_usd_micros=10_000_000,
+                        price_snapshot=_sample_price_snapshot(),
+                        expected_model_version="syn-model-20260101",
+                        executor_fn=None,
+                        require_bwrap_isolation=True,
+                        bwrap_executor_argv=[sys.executable, "-c", "pass"],
+                    )
+                    r_ok._check_non_loopback_interlock(ok_proxy, plan_has_test_command=False)
+                finally:
+                    il_handle.close()
 
             # Hidden-test / expected-answer mount-source disjointness (all overlap directions refused!).
             overlap_cases = [

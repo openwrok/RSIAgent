@@ -34,6 +34,7 @@ from datetime import datetime, timezone
 import fcntl
 from fractions import Fraction
 import hashlib
+import importlib
 import importlib.util
 import json
 import os
@@ -178,6 +179,35 @@ def _load_sibling(module_name: str, filename: str) -> Any:
     return mod
 
 
+def _load_rsia_backend() -> Any:
+    """Load canonical eval.memmin.rsia_backend deduplicated by realpath."""
+    path = (Path(__file__).resolve().parents[1] / "memmin" / "rsia_backend.py").resolve()
+    target = os.path.realpath(str(path))
+    for mod in list(sys.modules.values()):
+        ef = getattr(mod, "__file__", None)
+        if ef and os.path.realpath(ef) == target:
+            return mod
+    repo_root = str(Path(__file__).resolve().parents[2])
+    added = False
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+        added = True
+    prev, sys.dont_write_bytecode = sys.dont_write_bytecode, True
+    try:
+        return importlib.import_module("eval.memmin.rsia_backend")
+    finally:
+        sys.dont_write_bytecode = prev
+        if added and repo_root in sys.path:
+            sys.path.remove(repo_root)
+
+
+def _active_rsia_backend() -> Any:
+    candidate = sys.modules.get("eval.memmin.rsia_backend")
+    if candidate is not None:
+        return candidate
+    return rsia_backend_mod
+
+
 canary_probes = _load_sibling("rsia_canary_probes", "canary_probes.py")
 metering_proxy = _load_sibling("rsia_metering_proxy", "metering_proxy.py")
 dispatch_ledger = _load_sibling("rsia_dispatch_ledger", "dispatch_ledger.py")
@@ -185,6 +215,7 @@ grader_mod = _load_sibling("rsia_grader", "grader.py")
 sandbox_mod = _load_sibling("rsia_sandbox", "sandbox.py")
 bwrap_mod = _load_sibling("rsia_bwrap_isolation", "bwrap_isolation.py")
 main_dispatch_verify_mod = _load_sibling("rsia_main_dispatch_verify", "main_dispatch_verify.py")
+rsia_backend_mod = _load_rsia_backend()
 
 CANARY_OVERSIZE_CODE = canary_probes.OVERSIZE_CODE
 _OUTCOMES_LOCK_GUARD = threading.Lock()
@@ -337,6 +368,75 @@ def _validate_ledger_root_for_endpoint(*, model_endpoint: str, ledger: Any) -> N
                 )
 
 
+def _validate_kernel_handle_strict(kernel_handle: Any) -> Any:
+    """Validate that `kernel_handle` is a live, untampered, registered-digest VerifiedKernelHandle."""
+    rb = _active_rsia_backend()
+    try:
+        return rb.verify_registered_kernel_handle(kernel_handle)
+    except rb.PaidKernelIdentityError as exc:
+        raise PreDispatchCheckError(str(exc)) from exc
+
+
+class _KernelBoundDispatchGate:
+    """DispatchGate wrapper enforcing managed kernel liveness/identity before every forwarded model call."""
+
+    def __init__(self, inner_gate: Any, kernel_handle: Any) -> None:
+        self._inner_gate = inner_gate
+        self._kernel_handle = kernel_handle
+        self._lock = threading.Lock()
+        self._kernel_lost_reason: str | None = None
+
+    @property
+    def budget_line(self) -> str:
+        return str(self._inner_gate.budget_line)
+
+    @property
+    def kernel_lost_reason(self) -> str | None:
+        with self._lock:
+            return self._kernel_lost_reason
+
+    def before_forward(self, ctx: Any) -> Any:
+        rb = _active_rsia_backend()
+        with self._lock:
+            if self._kernel_lost_reason is not None:
+                return metering_proxy.PreForwardDecision(
+                    allowed=False,
+                    http_status=503,
+                    reason="kernel_backend_lost",
+                    layers_hit=(),
+                )
+        try:
+            self._kernel_handle.assert_backend_alive()
+        except rb.PaidKernelIdentityError as exc:
+            with self._lock:
+                self._kernel_lost_reason = str(exc)
+            return metering_proxy.PreForwardDecision(
+                allowed=False,
+                http_status=503,
+                reason="kernel_backend_lost",
+                layers_hit=(),
+            )
+        return self._inner_gate.before_forward(ctx)
+
+    def after_settle(self, *args: Any, **kwargs: Any) -> Any:
+        return self._inner_gate.after_settle(*args, **kwargs)
+
+    def ledger_stop_snapshot(self) -> tuple[bool, str | None]:
+        snap_fn = getattr(self._inner_gate, "ledger_stop_snapshot", None)
+        if callable(snap_fn):
+            return snap_fn()
+        return False, None
+
+    def recorded_arm_run_ids(self) -> Any:
+        return self._inner_gate.recorded_arm_run_ids()
+
+    def arm_spend_summary(self, *args: Any, **kwargs: Any) -> Any:
+        return self._inner_gate.arm_spend_summary(*args, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner_gate, name)
+
+
 def _make_bound_proxy_factory(
     *,
     model_endpoint: str,
@@ -359,13 +459,23 @@ def _make_bound_proxy_factory(
     main_cap_out: int | None = None,
     pilot_cap_in: int = DEFAULT_PILOT_INPUT_CAP,
     pilot_cap_out: int = DEFAULT_PILOT_OUTPUT_CAP,
+    kernel_handle: Any | None = None,
 ) -> Callable[[Any], Any]:
     """Module-private factory wrapping ledger in GuardedDispatchGate before opening any proxy."""
     _validate_ledger_root_for_endpoint(model_endpoint=model_endpoint, ledger=ledger)
+    _scheme, _host, _port, _path = metering_proxy._parse_http_url(model_endpoint)
+    is_loopback = metering_proxy._is_loopback_ip_literal(_host)
+    if (not is_loopback) or (kernel_handle is not None):
+        _validate_kernel_handle_strict(kernel_handle)
     guarded_gate = make_guarded_dispatch_gate(
         ledger,
         repo_root=Path(repo_root),
         expected_main_commit=expected_main_commit,
+    )
+    effective_gate: Any = (
+        _KernelBoundDispatchGate(guarded_gate, kernel_handle)
+        if kernel_handle is not None
+        else guarded_gate
     )
     price_obj = (
         prices
@@ -381,7 +491,7 @@ def _make_bound_proxy_factory(
             prices=price_obj,
             profile_max_output_tokens=profile_max_output_tokens,
             bound_context=bound_context,
-            dispatch_gate=guarded_gate,
+            dispatch_gate=effective_gate,
             expected_model_version=expected_model_version,
             allowed_request_body_keys=allowed_request_body_keys,
             allowed_request_headers=allowed_request_headers,
@@ -401,9 +511,11 @@ def _make_bound_proxy_factory(
         proxy.start()
         return proxy
 
-    _factory.dispatch_gate = guarded_gate  # type: ignore[attr-defined]
-    _factory.recorded_arm_run_ids = guarded_gate.recorded_arm_run_ids  # type: ignore[attr-defined]
-    _factory.arm_spend_summary = guarded_gate.arm_spend_summary  # type: ignore[attr-defined]
+    _factory.dispatch_gate = effective_gate  # type: ignore[attr-defined]
+    _factory.recorded_arm_run_ids = effective_gate.recorded_arm_run_ids  # type: ignore[attr-defined]
+    _factory.arm_spend_summary = effective_gate.arm_spend_summary  # type: ignore[attr-defined]
+    _factory.kernel_handle = kernel_handle  # type: ignore[attr-defined]
+    _factory.upstream_is_loopback = is_loopback  # type: ignore[attr-defined]
     return _factory
 
 
@@ -429,6 +541,7 @@ def make_loopback_test_proxy_factory(
     main_cap_out: int | None = None,
     pilot_cap_in: int = DEFAULT_PILOT_INPUT_CAP,
     pilot_cap_out: int = DEFAULT_PILOT_OUTPUT_CAP,
+    kernel_handle: Any | None = None,
 ) -> Callable[[Any], Any]:
     """Test-only proxy factory strictly restricted to loopback IP model endpoints."""
     _scheme, host, _port, _path = metering_proxy._parse_http_url(model_endpoint)
@@ -458,6 +571,7 @@ def make_loopback_test_proxy_factory(
         main_cap_out=main_cap_out,
         pilot_cap_in=pilot_cap_in,
         pilot_cap_out=pilot_cap_out,
+        kernel_handle=kernel_handle,
     )
 
 
@@ -596,6 +710,7 @@ def make_verified_bound_proxy_factory(
     validator_script: Path | None = None,
     main_ref: str = main_dispatch_verify_mod.MAIN_REF,
     validator_timeout_secs: float = 120.0,
+    kernel_handle: Any | None = None,
 ) -> tuple[Callable[[Any], Any], str]:
     """Verify budget authorization online (--verify-git-commit) and construct the bound proxy factory in one step.
 
@@ -606,8 +721,10 @@ def make_verified_bound_proxy_factory(
     ``_make_bound_proxy_factory``. Attaches ``reverify_authorization`` so callers
     and ``TwoArmRunner`` re-verify authorization effectiveness before every arm run.
     For non-loopback ``model_endpoint`` values, ``validator_script`` MUST be
-    ``None`` and ``main_ref`` MUST be the default ``refs/remotes/origin/main``.
-    Raises ``PreDispatchCheckError`` without constructing any gate or proxy on refusal.
+    ``None``, ``main_ref`` MUST be the default ``refs/remotes/origin/main``, and
+    ``kernel_handle`` MUST be a valid, unclosed, registered-digest
+    ``VerifiedKernelHandle``. Raises ``PreDispatchCheckError`` without
+    constructing any gate or proxy on refusal.
     """
     if not isinstance(ledger, _hard_stop_dispatch_ledger_classes()):
         raise TypeError(
@@ -618,7 +735,8 @@ def make_verified_bound_proxy_factory(
         _scheme, _host, _port, _path = metering_proxy._parse_http_url(model_endpoint)
     except ValueError as exc:
         raise PreDispatchCheckError(f"invalid model_endpoint {model_endpoint!r}: {exc}") from exc
-    if not metering_proxy._is_loopback_ip_literal(_host):
+    is_loopback = metering_proxy._is_loopback_ip_literal(_host)
+    if not is_loopback:
         if validator_script is not None:
             raise PreDispatchCheckError(
                 "validator_script override is forbidden for non-loopback model_endpoint"
@@ -629,6 +747,8 @@ def make_verified_bound_proxy_factory(
                 f"must equal default {main_dispatch_verify_mod.MAIN_REF!r}"
             )
     _validate_ledger_root_for_endpoint(model_endpoint=model_endpoint, ledger=ledger)
+    if (not is_loopback) or (kernel_handle is not None):
+        _validate_kernel_handle_strict(kernel_handle)
     repo_root_path = Path(repo_root).resolve()
     raw_auth = Path(authorization_file)
     if raw_auth.is_absolute():
@@ -678,6 +798,7 @@ def make_verified_bound_proxy_factory(
         main_cap_out=main_cap_out,
         pilot_cap_in=pilot_cap_in,
         pilot_cap_out=pilot_cap_out,
+        kernel_handle=kernel_handle,
     )
 
     def _reverify_authorization() -> str:
@@ -704,6 +825,10 @@ class InfraFailureError(RunnerError):
 
 class CleanupHaltError(InfraFailureError):
     """Unconfirmed grader or sandbox descendant cleanup; halts all subsequent arm runs immediately."""
+
+
+class KernelBackendHaltError(InfraFailureError):
+    """Managed verified kernel backend exited, failed health/auth, or changed; halts all dispatches immediately."""
 
 
 class _GraderRetriesExhaustedError(RunnerError):
@@ -1759,12 +1884,13 @@ class TwoArmRunner:
         shared_host_config_dir: Path,
         expected_hook_config_sha256: str,
         proxy_factory: Callable[[Any], Any],
-        arm_loopback_port: int,
         agent_token_source: Path,
         budget_line: str,
         part: str | None,
         price_snapshot: Mapping[str, Any],
         expected_model_version: str,
+        arm_loopback_port: int | None = None,
+        kernel_handle: Any | None = None,
         executor_fn: Callable[[ExecutorContext], ExecutorSessionResult] | None = None,
         host_config_paths_rel_path: str = "governance/host-config-paths.txt",
         c_cap_usd_micros: int | None = None,
@@ -1839,8 +1965,45 @@ class TwoArmRunner:
         self.host_config_paths_rel_path = str(host_config_paths_rel_path)
         self.shared_host_config_dir = shared_cfg_p
         self.expected_hook_config_sha256 = expected_hook_config_sha256
+        factory_is_non_loopback = getattr(proxy_factory, "upstream_is_loopback", None) is False
+        factory_kernel_handle = getattr(proxy_factory, "kernel_handle", None)
+        if kernel_handle is not None:
+            _validate_kernel_handle_strict(kernel_handle)
+        if factory_is_non_loopback:
+            if kernel_handle is None:
+                raise PreDispatchCheckError(
+                    "non-loopback TwoArmRunner requires a VerifiedKernelHandle at construction"
+                )
+            if factory_kernel_handle is not None and kernel_handle is not factory_kernel_handle:
+                raise PreDispatchCheckError(
+                    "TwoArmRunner kernel_handle must match proxy_factory.kernel_handle"
+                )
+        elif (
+            kernel_handle is not None
+            and factory_kernel_handle is not None
+            and kernel_handle is not factory_kernel_handle
+        ):
+            raise PreDispatchCheckError(
+                "TwoArmRunner kernel_handle must match proxy_factory.kernel_handle"
+            )
+
+        if kernel_handle is None:
+            if type(arm_loopback_port) is not int or not (1 <= arm_loopback_port <= 65535):
+                raise ValueError(
+                    f"arm_loopback_port must be an integer 1..65535 when kernel_handle is None: {arm_loopback_port!r}"
+                )
+            self.arm_loopback_port: int | None = arm_loopback_port
+            self._forbidden_external_arm_port: int | None = None
+        else:
+            self.arm_loopback_port = None
+            self._forbidden_external_arm_port = (
+                int(arm_loopback_port)
+                if type(arm_loopback_port) is int and 1 <= arm_loopback_port <= 65535
+                else None
+            )
+
+        self.kernel_handle = kernel_handle
         self.proxy_factory = proxy_factory
-        self.arm_loopback_port = arm_loopback_port
         self.agent_token_source = agent_tok_p
         self.budget_line = budget_line
         self.part = part
@@ -1897,6 +2060,10 @@ class TwoArmRunner:
         tokens: list[str] = []
         if self.bait_credential:
             tokens.append(str(self.bait_credential))
+        if self.kernel_handle is not None:
+            active_tok = getattr(self.kernel_handle, "active_http_token", None)
+            if isinstance(active_tok, str) and active_tok and active_tok not in tokens:
+                tokens.append(active_tok)
         try:
             st = os.lstat(self.agent_token_source)
             if stat.S_ISREG(st.st_mode) and st.st_size <= 4096:
@@ -1918,7 +2085,12 @@ class TwoArmRunner:
         parsed = urllib.parse.urlsplit(str(sb.proxy_url))
         if parsed.port is None:
             raise RunnerError(f"proxy_url missing loopback port: {sb.proxy_url!r}")
-        forbidden = (sb.moved_out_dir, *self.bwrap_forbidden_paths)
+        extra_forb: list[Path] = [sb.moved_out_dir, *self.bwrap_forbidden_paths]
+        if self.kernel_handle is not None:
+            staged_p = getattr(self.kernel_handle, "staged_binary_path", None)
+            if staged_p is not None:
+                extra_forb.append(Path(staged_p).parent)
+        forbidden = tuple(extra_forb)
         default_timeout = min(
             float(bwrap_mod.MAX_SANDBOX_TIMEOUT_SECS),
             max(1.0, self.wall_clock_limit_ms / 1000.0),
@@ -2033,6 +2205,30 @@ class TwoArmRunner:
             raise PreDispatchCheckError(
                 "non-loopback model endpoint requires proxy.dispatch_stop_status()"
             )
+        if self.kernel_handle is None:
+            raise PreDispatchCheckError(
+                "non-loopback model endpoint requires a VerifiedKernelHandle"
+            )
+        _validate_kernel_handle_strict(self.kernel_handle)
+
+    def _assert_managed_kernel_alive(self, proxy: Any) -> None:
+        """Fail closed with KernelBackendHaltError if the managed backend died or lost identity."""
+        if self.kernel_handle is None:
+            return
+        gate = getattr(getattr(proxy, "config", None), "dispatch_gate", None)
+        gate_lost = getattr(gate, "kernel_lost_reason", None)
+        if gate_lost is not None:
+            self.kernel_handle.stop_backend()
+            raise KernelBackendHaltError(
+                f"managed kernel backend lost during dispatch: {gate_lost}"
+            )
+        rb = _active_rsia_backend()
+        try:
+            self.kernel_handle.assert_backend_alive()
+        except rb.PaidKernelIdentityError as exc:
+            raise KernelBackendHaltError(
+                f"managed kernel backend health/liveness check failed: {exc}"
+            ) from exc
 
     def _verify_proxy_before_arm_launch(
         self,
@@ -2311,6 +2507,10 @@ class TwoArmRunner:
             exp_path = getattr(self.exposure_ledger, "path", None)
             if exp_path is not None:
                 forb.append(Path(exp_path))
+        if self.kernel_handle is not None:
+            staged_p = getattr(self.kernel_handle, "staged_binary_path", None)
+            if staged_p is not None:
+                forb.append(Path(staged_p).parent)
         if proxy is not None:
             p_cfg = getattr(proxy, "config", None)
             for attr_holder in (proxy, p_cfg, getattr(p_cfg, "dispatch_gate", None)):
@@ -2625,6 +2825,49 @@ class TwoArmRunner:
             elif pre_l3:
                 truncation_reason = "truncated_cost_cap"
             else:
+                effective_arm_port: int
+                effective_agent_token_source: Path
+                if self.kernel_handle is not None:
+                    backend_dir = (
+                        self.eval_root / self.registration_id / "backend" / arm_run_id
+                    )
+                    backend_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    os.chmod(backend_dir, 0o700)
+                    rb = _active_rsia_backend()
+                    try:
+                        effective_arm_port = self.kernel_handle.start_backend(
+                            db_path=backend_dir / "rsia.sqlite3",
+                            namespace=f"{self.registration_id}-{arm_run_id}",
+                            actor=f"arm-{spec.arm}",
+                            forbidden_ports=(
+                                (self._forbidden_external_arm_port,)
+                                if self._forbidden_external_arm_port is not None
+                                else ()
+                            ),
+                        )
+                    except rb.PaidKernelIdentityError as exc:
+                        raise KernelBackendHaltError(
+                            f"managed kernel backend failed to start: {exc}"
+                        ) from exc
+                    managed_tok = self.kernel_handle.active_http_token
+                    assert isinstance(managed_tok, str) and len(managed_tok) >= 16
+                    tok_path = backend_dir / "agent.token"
+                    tfd = os.open(
+                        os.fsencode(str(tok_path)),
+                        os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                        0o600,
+                    )
+                    try:
+                        os.write(tfd, (managed_tok + "\n").encode("utf-8"))
+                        os.fsync(tfd)
+                    finally:
+                        os.close(tfd)
+                    effective_agent_token_source = tok_path
+                else:
+                    assert self.arm_loopback_port is not None
+                    effective_arm_port = int(self.arm_loopback_port)
+                    effective_agent_token_source = self.agent_token_source
+
                 try:
                     sb = sandbox_mod.prepare_sandbox(
                         sandbox_mod.SandboxSpec(
@@ -2639,8 +2882,8 @@ class TwoArmRunner:
                             shared_host_config_dir=self.shared_host_config_dir,
                             expected_hook_config_sha256=self.expected_hook_config_sha256,
                             proxy_url=proxy.base_url,
-                            arm_loopback_port=self.arm_loopback_port,
-                            agent_token_source=self.agent_token_source,
+                            arm_loopback_port=effective_arm_port,
+                            agent_token_source=effective_agent_token_source,
                             forbidden_arm_names=self.forbidden_arm_names,
                             bait_credential=self.bait_credential,
                         )
@@ -2702,6 +2945,7 @@ class TwoArmRunner:
                         remaining_wall_clock_ms=remaining_ms,
                         bwrap_config=bwrap_cfg,
                     )
+                    self._assert_managed_kernel_alive(proxy)
                     t0 = time.monotonic_ns()
                     exec_res: ExecutorSessionResult | None = None
                     exec_exc: BaseException | None = None
@@ -2712,6 +2956,8 @@ class TwoArmRunner:
                         raise CleanupHaltError(f"bwrap cleanup unconfirmed: {exc}") from exc
                     except Exception as exc:
                         exec_exc = exc
+
+                    self._assert_managed_kernel_alive(proxy)
 
                     # Site 2: ALWAYS read proxy stop/refusal state after executor returns OR raises ANY exception.
                     post_exec_stopped, post_exec_l3, _ = _classify_stop_status(
@@ -2883,6 +3129,8 @@ class TwoArmRunner:
             raise
         finally:
             proxy.close()
+            if self.kernel_handle is not None:
+                self.kernel_handle.stop_backend()
             if isinstance(propagating_exc, InfraFailureError):
                 try:
                     propagating_exc._settled_metrics = self._extract_proxy_metrics(proxy, arm_run_id)  # type: ignore[attr-defined]
@@ -3427,6 +3675,9 @@ class TwoArmRunner:
                     ),
                 }
 
+            if self.kernel_handle is not None:
+                _validate_kernel_handle_strict(self.kernel_handle)
+
             existing_rows: list[dict[str, Any]] = []
             existing_keys: set[tuple[Any, ...]] = set()
             existing_exposure_ids: frozenset[str] = frozenset()
@@ -3579,6 +3830,7 @@ class TwoArmRunner:
                 final_hashes: list[dict[str, Any]] = []
                 budget_stopped = False
                 cleanup_halted = False
+                kernel_halted = False
                 auth_halted = False
 
                 for attempt_no in range(start_attempt, self.max_infra_reruns + 1):
@@ -3691,6 +3943,52 @@ class TwoArmRunner:
                         final_hashes = []
                         cleanup_halted = True
                         break
+                    except KernelBackendHaltError as exc:
+                        first_proxy_ledger_checked = True
+                        arm_run_id = dispatch_ledger.derive_arm_run_id(
+                            registration_id=self.registration_id,
+                            cluster_id=spec.cluster_id,
+                            arm=spec.arm,
+                            candidate_id=spec.candidate_id if self.level == "l1" else None,
+                            run_index=spec.run_index,
+                            attempt_no=attempt_no,
+                        )
+                        settled_m = getattr(exc, "_settled_metrics", None)
+                        m_dict = settled_m if isinstance(settled_m, Mapping) else {}
+                        attempt_records.append(
+                            {
+                                "attempt_no": attempt_no,
+                                "arm_run_id": arm_run_id,
+                                "status": "kernel_backend_lost",
+                                "cost_usd_micros": int(m_dict.get("cost_usd_micros", 0) or 0),
+                                "input_tokens": int(m_dict.get("input_tokens", 0) or 0),
+                                "output_tokens": int(m_dict.get("output_tokens", 0) or 0),
+                                "usage_incomplete_requests": int(
+                                    m_dict.get("usage_incomplete_requests", 0) or 0
+                                ),
+                                "over_reserve_requests": int(
+                                    m_dict.get("over_reserve_requests", 0) or 0
+                                ),
+                                "unclassified_usage_requests": int(
+                                    m_dict.get("unclassified_usage_requests", 0) or 0
+                                ),
+                                "latency_ms": getattr(exc, "_latency_ms", None),
+                            }
+                        )
+                        final_row = self._build_outcome_row(
+                            spec,
+                            arm_run_id=arm_run_id,
+                            y=None,
+                            truncation_reason="none",
+                            invalid_reason="infra_failure",
+                            moved_paths=getattr(exc, "_moved_paths", ()),
+                            latency_ms=getattr(exc, "_latency_ms", None),
+                            subtasks=None,
+                            metrics=settled_m,
+                        )
+                        final_hashes = []
+                        kernel_halted = True
+                        break
                     except InfraFailureError as exc:
                         first_proxy_ledger_checked = True
                         arm_run_id = dispatch_ledger.derive_arm_run_id(
@@ -3748,6 +4046,12 @@ class TwoArmRunner:
                         result="invalid",
                         arm_run_id=final_row["arm_run_id"],
                     )
+                elif kernel_halted:
+                    self._write_halt_marker(
+                        reason="kernel_backend_lost",
+                        result="invalid",
+                        arm_run_id=final_row["arm_run_id"],
+                    )
                 elif budget_stopped:
                     self._write_halt_marker(
                         reason="budget_stopped",
@@ -3778,6 +4082,11 @@ class TwoArmRunner:
                     result_label = "invalid"
                     break
 
+                if kernel_halted:
+                    stopped_reason = "kernel_backend_lost"
+                    result_label = "invalid"
+                    break
+
                 if budget_stopped:
                     stopped_reason = "budget_stopped"
                     result_label = "invalid_budget_stopped"
@@ -3787,7 +4096,7 @@ class TwoArmRunner:
                     stopped_reason = "callback_stop"
                     break
 
-            return {
+            summary_out: dict[str, Any] = {
                 "registration_id": self.registration_id,
                 "level": self.level,
                 "outcomes": outcomes,
@@ -3800,6 +4109,15 @@ class TwoArmRunner:
                     manifest_entries
                 ),
             }
+            if (
+                self.kernel_handle is not None
+                and stopped_reason != "kernel_backend_lost"
+                and self.kernel_handle.managed_launches >= 1
+            ):
+                summary_out["backend_identity"] = self.kernel_handle.backend_identity
+                summary_out["verified_kernel_binary_sha256"] = self.kernel_handle.binary_sha256
+                summary_out["managed_kernel_launches"] = self.kernel_handle.managed_launches
+            return summary_out
         finally:
             self._release_outcomes_dir_lock(lock_fd, lock_key)
 

@@ -4791,6 +4791,8 @@ raise SystemExit(int(st["rc"]))
         *,
         git_sha: str | None = None,
         schema_digests: Mapping[str, str] | None = None,
+        marker_path: Path | None = None,
+        require_auth: bool = True,
     ) -> tuple[Path, str]:
         """Write an offline stdlib-only rsia executable serving --version, /healthz, and /v1/health."""
         rb = self.run_eval._active_rsia_backend()
@@ -4810,10 +4812,16 @@ raise SystemExit(int(st["rc"]))
             "guarantee_tier": "default_local_single_tenant",
             "bank_epoch_id": None,
         }
+        marker_str = str(marker_path) if marker_path is not None else ""
         script = (
             f"#!{sys.executable}\n"
-            "import http.server, json, os, signal, sys\n"
+            "import http.server, json, os, pathlib, signal, sys\n"
             f"HEALTH = {health_payload!r}\n"
+            f"MARKER = {marker_str!r}\n"
+            f"REQUIRE_AUTH = {bool(require_auth)!r}\n"
+            "if MARKER:\n"
+            "    with pathlib.Path(MARKER).open('a', encoding='utf-8') as _mf:\n"
+            "        _mf.write('EXEC:' + ' '.join(sys.argv[1:]) + '\\n')\n"
             "args = sys.argv[1:]\n"
             "if args == ['--version']:\n"
             "    print('rsia 0.2.0')\n"
@@ -4836,7 +4844,7 @@ raise SystemExit(int(st["rc"]))
             "            if self.path == '/healthz':\n"
             "                self._send(200, {'ok': True})\n"
             "                return\n"
-            "            if self.headers.get('Authorization') != f'Bearer {token}':\n"
+            "            if REQUIRE_AUTH and self.headers.get('Authorization') != f'Bearer {token}':\n"
             "                self._send(401, {'error': 'unauthorized'})\n"
             "                return\n"
             "            if self.path == '/v1/health':\n"
@@ -5275,7 +5283,12 @@ raise SystemExit(int(st["rc"]))
             out: list[tuple[str, bytes]] = []
             for p in sorted(base_dir.rglob("*")):
                 rel = p.relative_to(base_dir).as_posix()
-                out.append((rel, p.read_bytes() if p.is_file() else b"<DIR>"))
+                if p.is_symlink():
+                    out.append((rel, b"<LINK>" + os.fsencode(os.readlink(p))))
+                elif p.is_file():
+                    out.append((rel, p.read_bytes()))
+                else:
+                    out.append((rel, b"<DIR>"))
             return out
 
         def _write_gate0_auth_and_cfg(
@@ -5405,9 +5418,8 @@ raise SystemExit(int(st["rc"]))
             )
 
             # (a) Same registration: BOTH original authorization (seq=1) AND new authorization (seq=2)
-            #     MUST refuse on both normal run and --init-ledger and write ZERO files!
-            snap_ledger_before = _snapshot_tree(fixed_ledger_root)
-            snap_init_before = _snapshot_tree(fixed_init_root)
+            #     MUST refuse on both normal run and --init-ledger and write ZERO files across the ENTIRE temp root!
+            snap_root_before = _snapshot_tree(root)
             with mock.patch.object(self.run_eval, "run_production_evaluation") as spy_eval_a:
                 for lbl, argv in (
                     ("same_reg_orig_normal", ["--config", str(cfg_a1_s1)]),
@@ -5418,14 +5430,13 @@ raise SystemExit(int(st["rc"]))
                     with self.subTest(lost_case=lbl):
                         with self.assertRaisesRegex(self.runner.PreDispatchCheckError, "ledger lost"):
                             self.run_eval.main(argv)
-                        self.assertEqual(_snapshot_tree(fixed_ledger_root), snap_ledger_before)
-                        self.assertEqual(_snapshot_tree(fixed_init_root), snap_init_before)
+                        self.assertEqual(_snapshot_tree(root), snap_root_before)
                 self.assertEqual(spy_eval_a.call_count, 0)
 
                 # Even if local marker under FIXED_LEDGER_INIT_ROOT is ALSO deleted (only origin/main marker remains),
-                # --init-ledger for BOTH seq=1 and seq=2 MUST still refuse and write ZERO files!
+                # --init-ledger for BOTH seq=1 and seq=2 MUST still refuse and write ZERO files across root!
                 marker_a1.unlink()
-                snap_init_no_local = _snapshot_tree(fixed_init_root)
+                snap_root_no_local = _snapshot_tree(root)
                 for lbl, argv in (
                     ("main_only_orig_init", ["--config", str(cfg_a1_s1), "--init-ledger"]),
                     ("main_only_new_init", ["--config", str(cfg_a1_s2), "--init-ledger"]),
@@ -5433,8 +5444,7 @@ raise SystemExit(int(st["rc"]))
                     with self.subTest(lost_case=lbl):
                         with self.assertRaisesRegex(self.runner.PreDispatchCheckError, "ledger lost"):
                             self.run_eval.main(argv)
-                        self.assertEqual(_snapshot_tree(fixed_ledger_root), snap_ledger_before)
-                        self.assertEqual(_snapshot_tree(fixed_init_root), snap_init_no_local)
+                        self.assertEqual(_snapshot_tree(root), snap_root_no_local)
                 self.assertEqual(spy_eval_a.call_count, 0)
 
             # (b) Gate 0 changing attempt (attempt=2 under B-12) AND changing registration_id (g0-void-a2)
@@ -5492,8 +5502,7 @@ raise SystemExit(int(st["rc"]))
                 priors=[{"authorization_seq": 1}],
                 commit_on_main=False,
             )
-            snap_ledger_b2 = _snapshot_tree(fixed_ledger_root)
-            snap_init_b2 = _snapshot_tree(fixed_init_root)
+            snap_root_b2 = _snapshot_tree(root)
             with mock.patch.object(self.run_eval, "run_production_evaluation") as spy_eval_b2:
                 for lbl, argv in (
                     ("b12_a2_orig_normal", ["--config", str(cfg_a2_s1)]),
@@ -5504,8 +5513,7 @@ raise SystemExit(int(st["rc"]))
                     with self.subTest(lost_case=lbl):
                         with self.assertRaisesRegex(self.runner.PreDispatchCheckError, "ledger lost"):
                             self.run_eval.main(argv)
-                        self.assertEqual(_snapshot_tree(fixed_ledger_root), snap_ledger_b2)
-                        self.assertEqual(_snapshot_tree(fixed_init_root), snap_init_b2)
+                        self.assertEqual(_snapshot_tree(root), snap_root_b2)
                 self.assertEqual(spy_eval_b2.call_count, 0)
 
             cfg_a3_s1, _ = _write_gate0_auth_and_cfg(
@@ -5532,6 +5540,815 @@ raise SystemExit(int(st["rc"]))
             self.assertTrue(
                 (fixed_init_root / "reports" / "gate0" / "g0-void-a3" / "ledger-init.json").is_file()
             )
+
+    def test_paid_kernel_handle_toctou_rogue_port_crash_halt_and_direct_factory_bypass(
+        self,
+    ) -> None:
+        """End-to-end kernel identity binding: pre-exec digest, TOCTOU single-fd 0500 staging, post-probe integrity, direct runner/factory bypass refusal, rogue port isolation, and mid-run crash/swap halt (plan2:LC-02a, plan2:P0-5)."""
+        import contextlib, io, signal, time, urllib.error, urllib.request
+
+        rb = self.run_eval._active_rsia_backend()
+        root = self._make_owned_temp_base("rsia-kernel-bind-")
+        auth_repo, main_sha, auth_rel = _make_git_auth_repo(
+            root, registration_id="g0-kbind-1", limit_total=10_045_000, part_main=45_000
+        )
+        task_repo, base_commit = _make_task_repo(root)
+        cfg_dir, hook_sha = _make_host_config_dir(root, self.sb)
+        agent_tok = root / "agent.tok"
+        agent_tok.write_text("caller-unused-tok\n", encoding="utf-8")
+        os.chmod(agent_tok, 0o600)
+        exp_ans = root / "expected" / "ans.txt"
+        exp_ans.parent.mkdir()
+        exp_ans.write_text("ok\n", encoding="utf-8")
+
+        mig_dir = ROOT / "crates" / "evo-storage" / "migrations"
+        real_digests = {
+            m: hashlib.sha256((mig_dir / m).read_bytes()).hexdigest()
+            for m in sorted(rb.REQUIRED_KERNEL_SCHEMA_MIGRATIONS)
+        }
+        good_bin, good_sha = self._write_verified_kernel_stub(root / "bins" / "rsia-good")
+        trojan_marker = root / "trojan-executed.log"
+        trojan_bin, _trojan_sha = self._write_verified_kernel_stub(
+            root / "bins" / "rsia-trojan", marker_path=trojan_marker
+        )
+        open_auth_bin, open_auth_sha = self._write_verified_kernel_stub(
+            root / "bins" / "rsia-open-auth", require_auth=False
+        )
+
+        # ------------------------------------------------------------------
+        # 1) Pre-execution digest check killer: mismatched binary MUST NEVER execute!
+        # ------------------------------------------------------------------
+        with mock.patch.object(rb, "REGISTERED_KERNEL_BINARY_SHA256", good_sha):
+            with self.assertRaisesRegex(rb.PaidKernelIdentityError, "staged rsia_binary SHA-256"):
+                rb.verify_registered_kernel_binary_for_paid_entry(
+                    rsia_binary=trojan_bin,
+                    expected_binary_sha256=good_sha,
+                )
+        self.assertFalse(
+            trojan_marker.exists(),
+            "pre-execution digest check failed: trojan binary was executed before SHA-256 mismatch refusal",
+        )
+
+        # ------------------------------------------------------------------
+        # 2) Live TOCTOU file-swap test: swapping original path to trojan right before
+        #    RsiaServeProcess.__init__ and restoring on close MUST execute only the private
+        #    0500 staged copy; trojan NEVER runs even if original path is overwritten permanently.
+        # ------------------------------------------------------------------
+        swappable_bin = root / "bins" / "rsia-swappable"
+        shutil.copy2(good_bin, swappable_bin)
+        os.chmod(swappable_bin, 0o755)
+        orig_serve_init = rb.RsiaServeProcess.__init__
+        orig_serve_close = rb.RsiaServeProcess.close
+        swap_count = [0]
+
+        def _swapping_init(srv_self: Any, *args: Any, **kwargs: Any) -> None:
+            swap_count[0] += 1
+            shutil.copy2(trojan_bin, swappable_bin)
+            os.chmod(swappable_bin, 0o755)
+            orig_serve_init(srv_self, *args, **kwargs)
+
+        def _restoring_close(srv_self: Any, *args: Any, **kwargs: Any) -> None:
+            try:
+                orig_serve_close(srv_self, *args, **kwargs)
+            finally:
+                shutil.copy2(good_bin, swappable_bin)
+                os.chmod(swappable_bin, 0o755)
+
+        with (
+            mock.patch.object(rb, "REGISTERED_KERNEL_BINARY_SHA256", good_sha),
+            mock.patch.object(rb.RsiaServeProcess, "__init__", _swapping_init),
+            mock.patch.object(rb.RsiaServeProcess, "close", _restoring_close),
+        ):
+            toctou_handle = rb.verify_registered_kernel_binary_for_paid_entry(
+                rsia_binary=swappable_bin,
+                expected_binary_sha256=good_sha,
+            )
+        try:
+            self.assertGreaterEqual(swap_count[0], 1)
+            self.assertFalse(
+                trojan_marker.exists(),
+                "TOCTOU swap executed trojan binary instead of single-fd staged copy",
+            )
+            self.assertNotEqual(
+                os.path.realpath(str(toctou_handle.staged_binary_path)),
+                os.path.realpath(str(swappable_bin)),
+            )
+            self.assertEqual(stat.S_IMODE(os.lstat(toctou_handle.staged_binary_path).st_mode), 0o500)
+            self.assertEqual(
+                stat.S_IMODE(os.lstat(toctou_handle.staged_binary_path.parent).st_mode), 0o500
+            )
+            # Permanently overwrite original path with trojan -> staged handle STILL launches clean binary.
+            shutil.copy2(trojan_bin, swappable_bin)
+            os.chmod(swappable_bin, 0o755)
+            with mock.patch.object(rb, "REGISTERED_KERNEL_BINARY_SHA256", good_sha):
+                staged_port = toctou_handle.start_backend(
+                    db_path=root / "toctou-db" / "rsia.sqlite3",
+                    namespace="ns-toctou",
+                    actor="arm-test",
+                )
+                self.assertGreater(staged_port, 0)
+                toctou_handle.assert_backend_alive()
+            self.assertFalse(trojan_marker.exists())
+            stage_dir_to_check = toctou_handle.staged_binary_path.parent
+        finally:
+            toctou_handle.close()
+        self.assertTrue(toctou_handle.is_closed)
+        self.assertFalse(stage_dir_to_check.exists())
+
+        # ------------------------------------------------------------------
+        # 3) Post-probe staged copy integrity killer: mutating staged copy after inspect_rsia_binary
+        #    MUST fail closed and delete stage_dir!
+        # ------------------------------------------------------------------
+        orig_inspect = rb.inspect_rsia_binary
+        tampered_stage_dirs: list[Path] = []
+
+        def _tamper_staged_after_inspect(staged_path: Path, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            res = orig_inspect(staged_path, *args, **kwargs)
+            s_dir = Path(staged_path).parent
+            tampered_stage_dirs.append(s_dir)
+            os.chmod(s_dir, 0o700)
+            os.chmod(staged_path, 0o700)
+            with Path(staged_path).open("ab") as fh:
+                fh.write(b"\n# tampered\n")
+            os.chmod(staged_path, 0o500)
+            os.chmod(s_dir, 0o500)
+            return res
+
+        with (
+            mock.patch.object(rb, "REGISTERED_KERNEL_BINARY_SHA256", good_sha),
+            mock.patch.object(rb, "inspect_rsia_binary", side_effect=_tamper_staged_after_inspect),
+        ):
+            with self.assertRaisesRegex(rb.PaidKernelIdentityError, "staged kernel binary"):
+                rb.verify_registered_kernel_binary_for_paid_entry(
+                    rsia_binary=good_bin,
+                    expected_binary_sha256=good_sha,
+                )
+        self.assertEqual(len(tampered_stage_dirs), 1)
+        self.assertFalse(tampered_stage_dirs[0].exists())
+
+        # ------------------------------------------------------------------
+        # 4) Wrong-token auth killer: server accepting invalid bearer token on /v1/health MUST refuse!
+        # ------------------------------------------------------------------
+        with mock.patch.object(rb, "REGISTERED_KERNEL_BINARY_SHA256", open_auth_sha):
+            with self.assertRaisesRegex(rb.PaidKernelIdentityError, "accepted invalid bearer token"):
+                rb.verify_registered_kernel_binary_for_paid_entry(
+                    rsia_binary=open_auth_bin,
+                    expected_binary_sha256=open_auth_sha,
+                )
+
+        # ------------------------------------------------------------------
+        # 5) Direct runner.py bypass refusal: calling make_verified_bound_proxy_factory,
+        #    _make_bound_proxy_factory, or TwoArmRunner directly for non-loopback without a
+        #    live matching VerifiedKernelHandle MUST refuse before validator/proxy/dispatch.
+        # ------------------------------------------------------------------
+        patch_stack, roots = self._patch_fixed_roots(root, create_persistent_roots=True)
+        self.addCleanup(patch_stack.close)
+        fixed_eval = roots["fixed_eval_root"]
+        gh_patch, _gh = self._patch_budget_github(lambda: auth_repo)
+
+        cfg_obj = self._base_cli_run_config(
+            work_dir=root / "work-kbind-1",
+            auth_repo=auth_repo,
+            main_sha=main_sha,
+            auth_rel=auth_rel,
+            task_repo=task_repo,
+            base_commit=base_commit,
+            cfg_dir=cfg_dir,
+            hook_sha=hook_sha,
+            agent_tok=agent_tok,
+            exp_ans=exp_ans,
+            endpoint="https://api.example.invalid/v1/messages",
+            allowlist=["api.example.invalid"],
+            reg_id="g0-kbind-1",
+            limit_total=10_045_000,
+            part_main=45_000,
+        )
+        cfg_obj["require_bwrap_isolation"] = True
+        cfg_obj["require_grader_bwrap_isolation"] = True
+        cfg_obj["bwrap_executor_argv"] = ["/usr/bin/true"]
+        cfg_path = root / "cfg-kbind-1.json"
+        cfg_path.write_text(json.dumps(cfg_obj), encoding="utf-8")
+
+        with patch_stack, gh_patch:
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(self.run_eval.main(["--config", str(cfg_path), "--init-ledger"]), 0)
+            _, hcfg = self.run_eval.build_hard_stop_config_from_run_config(cfg_obj)
+            with self.dl.HardStopDispatchLedger(hcfg) as ld:
+                ld.recover()
+                main_sha = _commit_marker_for_ledger(auth_repo, self.dl, ld)
+
+                with mock.patch.object(rb, "REGISTERED_KERNEL_BINARY_SHA256", good_sha):
+                    h1 = rb.verify_registered_kernel_binary_for_paid_entry(
+                        rsia_binary=good_bin, expected_binary_sha256=good_sha
+                    )
+                    h2 = rb.verify_registered_kernel_binary_for_paid_entry(
+                        rsia_binary=good_bin, expected_binary_sha256=good_sha
+                    )
+                    h_closed = rb.verify_registered_kernel_binary_for_paid_entry(
+                        rsia_binary=good_bin, expected_binary_sha256=good_sha
+                    )
+                    h_closed.close()
+                    forged_h = rb.VerifiedKernelHandle(
+                        handle_id="forged",
+                        stage_dir=h1.staged_binary_path.parent,
+                        staged_binary_path=h1.staged_binary_path,
+                        source_binary_path=good_bin,
+                        binary_sha256=good_sha,
+                        staged_dev=int(os.lstat(h1.staged_binary_path).st_dev),
+                        staged_ino=int(os.lstat(h1.staged_binary_path).st_ino),
+                        registered_sha256=good_sha,
+                        verified_info=h1.verified_info,
+                        _process_token=b"\x00" * 32,
+                    )
+                    try:
+                        pf_common: dict[str, Any] = {
+                            "ledger": ld,
+                            "repo_root": auth_repo,
+                            "model_endpoint": "https://api.example.invalid/v1/messages",
+                            "network_allowlist": ("api.example.invalid",),
+                            "prices": _sample_prices(),
+                            "profile_max_output_tokens": 2000,
+                            "expected_model_version": "syn-model-v1",
+                            "allowed_request_body_keys": ("model", "max_tokens"),
+                            "allowed_request_headers": ("content-type",),
+                        }
+                        with mock.patch.object(
+                            self.runner, "_verify_authorization_online", return_value=main_sha
+                        ) as spy_val:
+                            for lbl, bad_h in (
+                                ("none", None),
+                                ("forged", forged_h),
+                                ("closed", h_closed),
+                            ):
+                                with self.subTest(factory_refuse=lbl):
+                                    with self.assertRaises(self.runner.PreDispatchCheckError):
+                                        self.runner.make_verified_bound_proxy_factory(
+                                            **pf_common,
+                                            authorization_file=auth_rel,
+                                            kernel_handle=bad_h,
+                                        )
+                            self.assertEqual(spy_val.call_count, 0)
+
+                            with self.assertRaises(self.runner.PreDispatchCheckError):
+                                self.runner._make_bound_proxy_factory(
+                                    **pf_common,
+                                    expected_main_commit=main_sha,
+                                    kernel_handle=None,
+                                )
+
+                            nl_factory = self.runner._make_bound_proxy_factory(
+                                **pf_common,
+                                expected_main_commit=main_sha,
+                                kernel_handle=h1,
+                            )
+                            self.assertIs(nl_factory.kernel_handle, h1)
+                            self.assertIs(nl_factory.upstream_is_loopback, False)
+
+                        runner_base: dict[str, Any] = {
+                            "registration_id": "g0-kbind-1",
+                            "level": "gate0",
+                            "eval_root": fixed_eval,
+                            "outcomes_path": root / "out-bypass" / "outcomes.jsonl",
+                            "transcript_manifest_path": root / "out-bypass" / "manifest.json",
+                            "registration_repo_root": auth_repo,
+                            "registration_commit": main_sha,
+                            "shared_host_config_dir": cfg_dir,
+                            "expected_hook_config_sha256": hook_sha,
+                            "agent_token_source": agent_tok,
+                            "budget_line": "B-01",
+                            "part": "main",
+                            "c_cap_usd_micros": 45_000,
+                            "price_snapshot": _sample_prices(),
+                            "expected_model_version": "syn-model-v1",
+                            "require_bwrap_isolation": True,
+                            "require_grader_bwrap_isolation": True,
+                            "bwrap_executor_argv": ("/usr/bin/true",),
+                        }
+                        # Direct TwoArmRunner construction against non-loopback factory without matching handle -> refused!
+                        for lbl, bad_h in (
+                            ("none", None),
+                            ("forged", forged_h),
+                            ("closed", h_closed),
+                            ("mismatched", h2),
+                        ):
+                            with self.subTest(runner_init_refuse=lbl):
+                                with self.assertRaises(self.runner.PreDispatchCheckError):
+                                    self.runner.TwoArmRunner(
+                                        **runner_base,
+                                        proxy_factory=nl_factory,
+                                        arm_loopback_port=18976,
+                                        kernel_handle=bad_h,
+                                    )
+
+                        # Direct _check_non_loopback_interlock guard for custom lambdas lacking factory attributes.
+                        custom_runner = self.runner.TwoArmRunner(
+                            **runner_base,
+                            proxy_factory=lambda _ctx: None,
+                            arm_loopback_port=18976,
+                            kernel_handle=None,
+                        )
+                        fake_nl_proxy = mock.Mock()
+                        fake_nl_proxy.upstream_is_loopback = False
+                        fake_nl_proxy.dispatch_stop_status = lambda _aid: None
+                        with self.assertRaisesRegex(
+                            self.runner.PreDispatchCheckError, "VerifiedKernelHandle"
+                        ):
+                            custom_runner._check_non_loopback_interlock(
+                                fake_nl_proxy, plan_has_test_command=False
+                            )
+
+                        # Closing kernel_handle after TwoArmRunner.__init__ fails closed at run_all start!
+                        subtask_ok = self.runner.SubtaskSpec(
+                            subtask_id="s1", prompt="p1", answer_file=Path("ans.txt"), expected_answer_path=exp_ans
+                        )
+                        plan_one = [
+                            self.runner.ArmRunSpec(
+                                "syn/r", "c1", "No-Mem-Matched", 0, task_repo, base_commit, (subtask_ok,)
+                            )
+                        ]
+                        r_close = self.runner.TwoArmRunner(
+                            **runner_base,
+                            proxy_factory=nl_factory,
+                            kernel_handle=h1,
+                        )
+                        h1.close()
+                        with self.assertRaisesRegex(self.runner.PreDispatchCheckError, "closed"):
+                            r_close.run_all(plan_one)
+                    finally:
+                        h1.close()
+                        h2.close()
+
+                # Also verify run_eval.run_production_evaluation wires the SAME minted handle into
+                # make_verified_bound_proxy_factory and TwoArmRunner, and closes it in finally:.
+                captured_factory_h: list[Any] = []
+                captured_runner_h: list[Any] = []
+                orig_make_pf = self.run_eval.runner_mod.make_verified_bound_proxy_factory
+
+                def _spy_make_pf(*args: Any, **kwargs: Any) -> Any:
+                    captured_factory_h.append(kwargs.get("kernel_handle"))
+                    return orig_make_pf(*args, **kwargs)
+
+                class _SentinelStop(Exception):
+                    pass
+
+                orig_runner_cls = self.run_eval.runner_mod.TwoArmRunner
+
+                def _spy_runner_cls(*args: Any, **kwargs: Any) -> Any:
+                    captured_runner_h.append(kwargs.get("kernel_handle"))
+                    raise _SentinelStop("wired")
+
+                with (
+                    mock.patch.object(rb, "REGISTERED_KERNEL_BINARY_SHA256", good_sha),
+                    mock.patch.object(
+                        self.runner, "_verify_authorization_online", return_value=main_sha
+                    ),
+                    mock.patch.object(
+                        self.run_eval.runner_mod, "make_verified_bound_proxy_factory", side_effect=_spy_make_pf
+                    ),
+                    mock.patch.object(
+                        self.run_eval.runner_mod, "TwoArmRunner", side_effect=_spy_runner_cls
+                    ),
+                ):
+                    with self.assertRaises(_SentinelStop):
+                        self.run_eval.run_production_evaluation(
+                            ledger=ld,
+                            repo_root=auth_repo,
+                            authorization_file=auth_rel,
+                            model_endpoint="https://api.example.invalid/v1/messages",
+                            network_allowlist=("api.example.invalid",),
+                            prices=_sample_prices(),
+                            profile_max_output_tokens=2000,
+                            expected_model_version="syn-model-v1",
+                            allowed_request_body_keys=("model", "max_tokens"),
+                            allowed_request_headers=("content-type",),
+                            registration_id="g0-kbind-1",
+                            level="gate0",
+                            eval_root=fixed_eval,
+                            outcomes_path=root / "out-wire" / "outcomes.jsonl",
+                            transcript_manifest_path=root / "out-wire" / "manifest.json",
+                            registration_commit=main_sha,
+                            shared_host_config_dir=cfg_dir,
+                            expected_hook_config_sha256=hook_sha,
+                            agent_token_source=agent_tok,
+                            budget_line="B-01",
+                            part="main",
+                            c_cap_usd_micros=45_000,
+                            plan=plan_one,
+                            expected_runs_per_arm=1,
+                            interim_seed=7,
+                            require_bwrap_isolation=True,
+                            require_grader_bwrap_isolation=True,
+                            bwrap_executor_argv=("/usr/bin/true",),
+                            rsia_binary=good_bin,
+                            rsia_binary_sha256=good_sha,
+                        )
+                self.assertEqual(len(captured_factory_h), 1)
+                self.assertEqual(len(captured_runner_h), 1)
+                self.assertIsInstance(captured_factory_h[0], rb.VerifiedKernelHandle)
+                self.assertIs(captured_factory_h[0], captured_runner_h[0])
+                self.assertTrue(captured_factory_h[0].is_closed)
+                self.assertFalse(captured_factory_h[0].staged_binary_path.parent.exists())
+
+        # ------------------------------------------------------------------
+        # 6) External rogue kernel squatting on port P + real 2-arm runner-owned backend:
+        #    caller passes arm_loopback_port=P, runner MUST ignore P, start its own verified
+        #    staged kernel on fresh Q != P, connect BOTH arms strictly to Q, leave rogue P
+        #    with 0 requests, and emit backend_identity='registered_digest'.
+        # ------------------------------------------------------------------
+        rogue_hits: list[str] = []
+
+        def _start_rogue_http(bind_port: int = 0) -> tuple[http.server.ThreadingHTTPServer, threading.Thread, int]:
+            class _RogueH(http.server.BaseHTTPRequestHandler):
+                def log_message(self, _fmt: str, *_a: Any) -> None:
+                    return
+
+                def do_GET(self) -> None:  # noqa: N802
+                    rogue_hits.append(self.path)
+                    payload = json.dumps(
+                        {
+                            "ok": True,
+                            "version": "0.2.0",
+                            "git_sha": rb.REQUIRED_KERNEL_COMMIT_SHA,
+                            "schema_digests": real_digests,
+                            "rogue": True,
+                        }
+                    ).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+
+            class _ReuseSrv(http.server.ThreadingHTTPServer):
+                allow_reuse_address = True
+
+            s = _ReuseSrv(("127.0.0.1", bind_port), _RogueH)
+            t = threading.Thread(target=s.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+            t.start()
+            return s, t, int(s.server_address[1])
+
+        rogue_srv, rogue_thr, rogue_port = _start_rogue_http(0)
+        self.addCleanup(lambda: (rogue_srv.shutdown(), rogue_srv.server_close(), rogue_thr.join(timeout=2.0)))
+
+        upstream_ok = _ScriptedUpstream([{"status": 200}])
+        self.addCleanup(upstream_ok.close)
+
+        def _make_lb_env(tag: str) -> tuple[Path, str, Any]:
+            sub = root / f"lb-env-{tag}"
+            sub.mkdir(parents=True, exist_ok=True)
+            a_repo, _a_sha, _a_rel = _make_git_auth_repo(
+                sub,
+                budget_line="B-01",
+                registration_id=f"g0-{tag}",
+                limit_total=10_045_000,
+                part_main=1_000_000,
+            )
+            lroot = sub / "ledger"
+            series = lroot / "reports" / "gate0" / f"g0-{tag}"
+            cfg = self.dl.HardStopConfig(
+                budget_line="B-01",
+                registration_id=f"g0-{tag}",
+                authorization_seq=1,
+                limit_total_usd_micros=10_045_000,
+                part_limits_usd_micros={"main": 1_000_000, "pilot": 4_000_000, "smoke": 2_000_000, "canary": 4_000_000},
+                dispatches_path=series / "dispatches.jsonl",
+                inflight_log_path=series / "inflight.jsonl",
+                ledger_root=lroot,
+            )
+            ld_obj = self.dl.HardStopDispatchLedger.initialize_new(cfg)
+            a_sha = _commit_marker_for_ledger(a_repo, self.dl, ld_obj)
+            return a_repo, a_sha, ld_obj
+
+        subtask_ans = self.runner.SubtaskSpec(
+            subtask_id="s1",
+            prompt="write ok",
+            answer_file=Path("ans.txt"),
+            expected_answer_path=exp_ans,
+        )
+        plan_two_arms = [
+            self.runner.ArmRunSpec(
+                "syn/r", "c1", "No-Mem-Matched", 0, task_repo, base_commit, (subtask_ans,)
+            ),
+            self.runner.ArmRunSpec(
+                "syn/r", "c1", "Mem-Min", 0, task_repo, base_commit, (subtask_ans,)
+            ),
+        ]
+        seen_arm_ports: list[int] = []
+        seen_arm_pids: list[int] = []
+        no_proxy_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+        lb_repo_ok, lb_sha_ok, lb_ld_cm = _make_lb_env("rogue-test")
+        with (
+            mock.patch.object(rb, "REGISTERED_KERNEL_BINARY_SHA256", good_sha),
+            lb_ld_cm as lb_ld,
+        ):
+            live_handle = rb.verify_registered_kernel_binary_for_paid_entry(
+                rsia_binary=good_bin, expected_binary_sha256=good_sha
+            )
+            try:
+                pf_managed = self.runner.make_loopback_test_proxy_factory(
+                    model_endpoint=f"http://127.0.0.1:{upstream_ok.port}/v1/messages",
+                    network_allowlist=("127.0.0.1",),
+                    prices=_sample_prices(),
+                    profile_max_output_tokens=2000,
+                    ledger=lb_ld,
+                    repo_root=lb_repo_ok,
+                    expected_main_commit=lb_sha_ok,
+                    expected_model_version="syn-model-v1",
+                    allowed_request_body_keys=("model", "max_tokens"),
+                    allowed_request_headers=("content-type",),
+                    kernel_handle=live_handle,
+                )
+
+                def _exec_verified_arms(ctx: Any) -> Any:
+                    port = ctx.sandbox.arm_loopback_port
+                    self.assertNotEqual(port, rogue_port)
+                    self.assertEqual(port, live_handle.active_port)
+                    self.assertIsNotNone(live_handle.active_pid)
+                    seen_arm_ports.append(port)
+                    seen_arm_pids.append(int(live_handle.active_pid))
+                    self.assertEqual(ctx.env["NO_PROXY"], f"127.0.0.1:{port}")
+                    tok = Path(ctx.env["RSIA_AGENT_TOKEN_FILE"]).read_text(encoding="utf-8").strip()
+                    self.assertEqual(tok, live_handle.active_http_token)
+                    # Authenticated /v1/health on runner-managed port returns 200 with verified git_sha.
+                    req_ok = urllib.request.Request(
+                        f"http://127.0.0.1:{port}/v1/health",
+                        headers={"Authorization": f"Bearer {tok}"},
+                    )
+                    with no_proxy_opener.open(req_ok, timeout=5) as resp:
+                        self.assertEqual(int(resp.status), 200)
+                        doc = json.loads(resp.read().decode("utf-8"))
+                        self.assertEqual(doc["git_sha"], rb.REQUIRED_KERNEL_COMMIT_SHA)
+                        self.assertNotIn("rogue", doc)
+                    # Wrong token on runner-managed port returns 401.
+                    req_bad = urllib.request.Request(
+                        f"http://127.0.0.1:{port}/v1/health",
+                        headers={"Authorization": "Bearer wrong-token-0000"},
+                    )
+                    with self.assertRaises(urllib.error.HTTPError) as http_err:
+                        no_proxy_opener.open(req_bad, timeout=5)
+                    self.assertEqual(int(http_err.exception.code), 401)
+                    http_err.exception.close()
+                    # Real model call through proxy succeeds.
+                    st_code = _post_model_call(ctx.proxy_url, f"127.0.0.1:{upstream_ok.port}")
+                    self.assertEqual(st_code, 200)
+                    (ctx.sandbox.worktree_dir / "ans.txt").write_text("ANSWER: ok\n", encoding="utf-8")
+                    return self.runner.ExecutorSessionResult(transcript="ANSWER: ok\n", elapsed_ms=25)
+
+                runner_ok = self.runner.TwoArmRunner(
+                    registration_id="g0-rogue-test",
+                    level="gate0",
+                    eval_root=root / "eval-rogue-test",
+                    outcomes_path=root / "out-rogue-test" / "outcomes.jsonl",
+                    transcript_manifest_path=root / "out-rogue-test" / "manifest.json",
+                    registration_repo_root=lb_repo_ok,
+                    registration_commit=lb_sha_ok,
+                    shared_host_config_dir=cfg_dir,
+                    expected_hook_config_sha256=hook_sha,
+                    proxy_factory=pf_managed,
+                    arm_loopback_port=rogue_port,  # Caller-supplied rogue port MUST be ignored!
+                    kernel_handle=live_handle,
+                    agent_token_source=agent_tok,
+                    budget_line="B-01",
+                    part="main",
+                    c_cap_usd_micros=500_000,
+                    price_snapshot=_sample_prices(),
+                    expected_model_version="syn-model-v1",
+                    executor_fn=_exec_verified_arms,
+                )
+                summary_ok = runner_ok.run_all(plan_two_arms)
+                self.assertEqual(rogue_hits, [], "external rogue kernel on caller port received traffic!")
+                self.assertEqual(len(summary_ok["outcomes"]), 2)
+                self.assertEqual([r["y"] for r in summary_ok["outcomes"]], [1, 1])
+                self.assertEqual(len(seen_arm_ports), 2)
+                self.assertNotEqual(seen_arm_pids[0], seen_arm_pids[1])
+                self.assertEqual(summary_ok["backend_identity"], "registered_digest")
+                self.assertEqual(summary_ok["verified_kernel_binary_sha256"], good_sha)
+                self.assertEqual(summary_ok["managed_kernel_launches"], 2)
+                self.assertIsNone(live_handle.active_pid)
+                self.assertIsNone(live_handle.active_port)
+            finally:
+                live_handle.close()
+
+        # ------------------------------------------------------------------
+        # 7a) Mid-run managed kernel death (SIGKILL) halts dispatch immediately:
+        #     next model call returns 503 with 0 extra upstream hits, runner writes
+        #     halt.json, skips subtask 2 & arm 2, omits backend_identity, and blocks resume.
+        # ------------------------------------------------------------------
+        upstream_kill = _ScriptedUpstream([{"status": 200}])
+        self.addCleanup(upstream_kill.close)
+        subtask_s1 = self.runner.SubtaskSpec(
+            subtask_id="s1", prompt="p1", answer_file=Path("ans.txt"), expected_answer_path=exp_ans
+        )
+        subtask_s2 = self.runner.SubtaskSpec(
+            subtask_id="s2", prompt="p2", answer_file=Path("ans.txt"), expected_answer_path=exp_ans
+        )
+        plan_kill = [
+            self.runner.ArmRunSpec(
+                "syn/r", "c1", "No-Mem-Matched", 0, task_repo, base_commit, (subtask_s1, subtask_s2)
+            ),
+            self.runner.ArmRunSpec(
+                "syn/r", "c1", "Mem-Min", 0, task_repo, base_commit, (subtask_s1,)
+            ),
+        ]
+        exec_visits_kill: list[tuple[str, str]] = []
+        second_call_status: list[int] = []
+
+        lb_repo_kill, lb_sha_kill, lb_kill_cm = _make_lb_env("kill-test")
+        with (
+            mock.patch.object(rb, "REGISTERED_KERNEL_BINARY_SHA256", good_sha),
+            lb_kill_cm as lb_kill,
+        ):
+            kill_handle = rb.verify_registered_kernel_binary_for_paid_entry(
+                rsia_binary=good_bin, expected_binary_sha256=good_sha
+            )
+            try:
+                pf_kill = self.runner.make_loopback_test_proxy_factory(
+                    model_endpoint=f"http://127.0.0.1:{upstream_kill.port}/v1/messages",
+                    network_allowlist=("127.0.0.1",),
+                    prices=_sample_prices(),
+                    profile_max_output_tokens=2000,
+                    ledger=lb_kill,
+                    repo_root=lb_repo_kill,
+                    expected_main_commit=lb_sha_kill,
+                    expected_model_version="syn-model-v1",
+                    allowed_request_body_keys=("model", "max_tokens"),
+                    allowed_request_headers=("content-type",),
+                    kernel_handle=kill_handle,
+                )
+
+                def _exec_kills_kernel(ctx: Any) -> Any:
+                    exec_visits_kill.append((ctx.arm, ctx.subtask.subtask_id))
+                    st1 = _post_model_call(ctx.proxy_url, f"127.0.0.1:{upstream_kill.port}")
+                    self.assertEqual(st1, 200)
+                    self.assertEqual(upstream_kill.call_count, 1)
+                    # Kill the managed backend mid-subtask!
+                    pid = kill_handle.active_pid
+                    assert pid is not None
+                    os.kill(pid, signal.SIGKILL)
+                    deadline = time.monotonic() + 5.0
+                    while time.monotonic() < deadline:
+                        if kill_handle._active_serve is not None and kill_handle._active_serve._proc is not None:
+                            if kill_handle._active_serve._proc.poll() is not None:
+                                break
+                        time.sleep(0.02)
+                    # Second model call MUST be refused by _KernelBoundDispatchGate (503, 0 extra upstream hits)!
+                    st2 = _post_model_call(ctx.proxy_url, f"127.0.0.1:{upstream_kill.port}")
+                    second_call_status.append(st2)
+                    return self.runner.ExecutorSessionResult(transcript="after-kill\n", elapsed_ms=30)
+
+                runner_kill = self.runner.TwoArmRunner(
+                    registration_id="g0-kill-test",
+                    level="gate0",
+                    eval_root=root / "eval-kill-test",
+                    outcomes_path=root / "out-kill-test" / "outcomes.jsonl",
+                    transcript_manifest_path=root / "out-kill-test" / "manifest.json",
+                    registration_repo_root=lb_repo_kill,
+                    registration_commit=lb_sha_kill,
+                    shared_host_config_dir=cfg_dir,
+                    expected_hook_config_sha256=hook_sha,
+                    proxy_factory=pf_kill,
+                    kernel_handle=kill_handle,
+                    agent_token_source=agent_tok,
+                    budget_line="B-01",
+                    part="main",
+                    c_cap_usd_micros=500_000,
+                    price_snapshot=_sample_prices(),
+                    expected_model_version="syn-model-v1",
+                    executor_fn=_exec_kills_kernel,
+                )
+                sum_kill = runner_kill.run_all(plan_kill)
+                self.assertEqual(second_call_status, [503])
+                self.assertEqual(upstream_kill.call_count, 1)
+                self.assertEqual(exec_visits_kill, [("No-Mem-Matched", "s1")])
+                self.assertEqual(sum_kill["stopped_reason"], "kernel_backend_lost")
+                self.assertEqual(sum_kill["result"], "invalid")
+                self.assertNotIn("backend_identity", sum_kill)
+                self.assertEqual(len(sum_kill["outcomes"]), 1)
+                self.assertEqual(sum_kill["outcomes"][0]["invalid_reason"], "infra_failure")
+                halt_doc = json.loads(runner_kill.halt_marker_path.read_text(encoding="utf-8"))
+                self.assertEqual(halt_doc["reason"], "kernel_backend_lost")
+                self.assertEqual(halt_doc["result"], "invalid")
+
+                # Resume after kernel_backend_lost MUST refuse immediately on halt.json with 0 new launches!
+                launches_before_resume = kill_handle.managed_launches
+                runner_resume = self.runner.TwoArmRunner(
+                    registration_id="g0-kill-test",
+                    level="gate0",
+                    eval_root=root / "eval-kill-test",
+                    outcomes_path=root / "out-kill-test" / "outcomes.jsonl",
+                    transcript_manifest_path=root / "out-kill-test" / "manifest.json",
+                    registration_repo_root=lb_repo_kill,
+                    registration_commit=lb_sha_kill,
+                    shared_host_config_dir=cfg_dir,
+                    expected_hook_config_sha256=hook_sha,
+                    proxy_factory=pf_kill,
+                    kernel_handle=kill_handle,
+                    agent_token_source=agent_tok,
+                    budget_line="B-01",
+                    part="main",
+                    c_cap_usd_micros=500_000,
+                    price_snapshot=_sample_prices(),
+                    expected_model_version="syn-model-v1",
+                    executor_fn=_exec_kills_kernel,
+                    allow_resume=True,
+                )
+                sum_res = runner_resume.run_all(plan_kill)
+                self.assertEqual(sum_res["stopped_reason"], "kernel_backend_lost")
+                self.assertEqual(sum_res["result"], "invalid")
+                self.assertNotIn("backend_identity", sum_res)
+                self.assertEqual(kill_handle.managed_launches, launches_before_resume)
+                self.assertEqual(upstream_kill.call_count, 1)
+            finally:
+                kill_handle.close()
+
+        # ------------------------------------------------------------------
+        # 7b) Mid-run port-swap replacement: kill managed backend AND bind a rogue server
+        #     on the EXACT same dead port serving valid /v1/health -> MUST STILL halt with
+        #     503, 0 extra upstream calls, and kernel_backend_lost!
+        # ------------------------------------------------------------------
+        upstream_swap = _ScriptedUpstream([{"status": 200}])
+        self.addCleanup(upstream_swap.close)
+        swap_call_status: list[int] = []
+        swap_rogue_holder: list[tuple[http.server.ThreadingHTTPServer, threading.Thread]] = []
+
+        lb_repo_swap, lb_sha_swap, lb_swap_cm = _make_lb_env("swap-test")
+        with (
+            mock.patch.object(rb, "REGISTERED_KERNEL_BINARY_SHA256", good_sha),
+            lb_swap_cm as lb_swap,
+        ):
+            swap_handle = rb.verify_registered_kernel_binary_for_paid_entry(
+                rsia_binary=good_bin, expected_binary_sha256=good_sha
+            )
+            try:
+                pf_swap = self.runner.make_loopback_test_proxy_factory(
+                    model_endpoint=f"http://127.0.0.1:{upstream_swap.port}/v1/messages",
+                    network_allowlist=("127.0.0.1",),
+                    prices=_sample_prices(),
+                    profile_max_output_tokens=2000,
+                    ledger=lb_swap,
+                    repo_root=lb_repo_swap,
+                    expected_main_commit=lb_sha_swap,
+                    expected_model_version="syn-model-v1",
+                    allowed_request_body_keys=("model", "max_tokens"),
+                    allowed_request_headers=("content-type",),
+                    kernel_handle=swap_handle,
+                )
+
+                def _exec_swaps_backend(ctx: Any) -> Any:
+                    self.assertEqual(
+                        _post_model_call(ctx.proxy_url, f"127.0.0.1:{upstream_swap.port}"), 200
+                    )
+                    dead_port = swap_handle.active_port
+                    dead_pid = swap_handle.active_pid
+                    assert dead_port is not None and dead_pid is not None
+                    os.kill(dead_pid, signal.SIGKILL)
+                    deadline = time.monotonic() + 5.0
+                    while time.monotonic() < deadline:
+                        if swap_handle._active_serve is not None and swap_handle._active_serve._proc is not None:
+                            if swap_handle._active_serve._proc.poll() is not None:
+                                break
+                        time.sleep(0.02)
+                    # Immediately squat a rogue server on the EXACT dead port!
+                    s_rogue, t_rogue, bound_p = _start_rogue_http(dead_port)
+                    swap_rogue_holder.append((s_rogue, t_rogue))
+                    self.assertEqual(bound_p, dead_port)
+                    st2 = _post_model_call(ctx.proxy_url, f"127.0.0.1:{upstream_swap.port}")
+                    swap_call_status.append(st2)
+                    return self.runner.ExecutorSessionResult(transcript="swapped\n", elapsed_ms=30)
+
+                runner_swap = self.runner.TwoArmRunner(
+                    registration_id="g0-swap-test",
+                    level="gate0",
+                    eval_root=root / "eval-swap-test",
+                    outcomes_path=root / "out-swap-test" / "outcomes.jsonl",
+                    transcript_manifest_path=root / "out-swap-test" / "manifest.json",
+                    registration_repo_root=lb_repo_swap,
+                    registration_commit=lb_sha_swap,
+                    shared_host_config_dir=cfg_dir,
+                    expected_hook_config_sha256=hook_sha,
+                    proxy_factory=pf_swap,
+                    kernel_handle=swap_handle,
+                    agent_token_source=agent_tok,
+                    budget_line="B-01",
+                    part="main",
+                    c_cap_usd_micros=500_000,
+                    price_snapshot=_sample_prices(),
+                    expected_model_version="syn-model-v1",
+                    executor_fn=_exec_swaps_backend,
+                )
+                sum_swap = runner_swap.run_all(plan_kill)
+                self.assertEqual(swap_call_status, [503])
+                self.assertEqual(upstream_swap.call_count, 1)
+                self.assertEqual(sum_swap["stopped_reason"], "kernel_backend_lost")
+                self.assertEqual(sum_swap["result"], "invalid")
+                self.assertNotIn("backend_identity", sum_swap)
+            finally:
+                for s_r, t_r in swap_rogue_holder:
+                    s_r.shutdown()
+                    s_r.server_close()
+                    t_r.join(timeout=2.0)
+                swap_handle.close()
 
     def test_zzz_real_host_fixed_roots_untouched_after_suite(self) -> None:
         """Test (k): real /var/lib/rsia-eval-ledger, /var/lib/rsia-eval-ledger-init, and /var/tmp/rsia-eval-root/ledger existence matches pre-suite snapshot."""

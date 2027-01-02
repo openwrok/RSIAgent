@@ -642,12 +642,12 @@ def run_production_evaluation(
     registration_commit: str,
     shared_host_config_dir: Path,
     expected_hook_config_sha256: str,
-    arm_loopback_port: int,
     agent_token_source: Path,
     budget_line: str,
     part: str | None,
     c_cap_usd_micros: int | None,
     plan: Sequence[Any],
+    arm_loopback_port: int | None = None,
     allowed_tool_types: Sequence[str] | frozenset[str] = (),
     credential_file: Path | None = None,
     credential_header: str = "x-api-key",
@@ -738,11 +738,11 @@ def run_production_evaluation(
             )
     _validate_eval_root_for_endpoint(eval_root=eval_root, is_loopback=is_loopback)
 
-    verified_kernel_info: dict[str, Any] | None = None
+    kernel_handle: Any | None = None
     if not is_loopback:
         rb_mod = _active_rsia_backend()
         try:
-            verified_kernel_info = rb_mod.verify_registered_kernel_binary_for_paid_entry(
+            kernel_handle = rb_mod.verify_registered_kernel_binary_for_paid_entry(
                 rsia_binary=rsia_binary,
                 expected_binary_sha256=rsia_binary_sha256,
                 backend_binary_info=backend_binary_info,
@@ -750,114 +750,117 @@ def run_production_evaluation(
         except rb_mod.PaidKernelIdentityError as exc:
             raise runner_mod.PreDispatchCheckError(str(exc)) from exc
 
-    effective_on_arm_complete = on_arm_complete
-    if level == "gate0" and part == "main":
-        if on_arm_complete is not None:
-            raise runner_mod.PreDispatchCheckError(
-                "gate0 main automatically wires InterimStopMonitor; external on_arm_complete is forbidden"
+    try:
+        effective_on_arm_complete = on_arm_complete
+        if level == "gate0" and part == "main":
+            if on_arm_complete is not None:
+                raise runner_mod.PreDispatchCheckError(
+                    "gate0 main automatically wires InterimStopMonitor; external on_arm_complete is forbidden"
+                )
+            if type(expected_runs_per_arm) is not int or expected_runs_per_arm < 1:
+                raise runner_mod.PreDispatchCheckError(
+                    "gate0 main requires integer expected_runs_per_arm >= 1"
+                )
+            if type(interim_seed) is not int:
+                raise runner_mod.PreDispatchCheckError(
+                    "gate0 main requires integer interim_seed"
+                )
+            if type(interim_valid_clusters) is not int or interim_valid_clusters < 1:
+                raise runner_mod.PreDispatchCheckError(
+                    "gate0 main requires integer interim_valid_clusters >= 1"
+                )
+            cluster_order: list[str] = []
+            seen_clusters: set[str] = set()
+            for spec in plan:
+                cid = str(spec.cluster_id)
+                if cid not in seen_clusters:
+                    seen_clusters.add(cid)
+                    cluster_order.append(cid)
+            if not cluster_order:
+                raise runner_mod.PreDispatchCheckError("gate0 main requires a non-empty plan")
+            eff_treat, eff_ctrl = _resolve_gate0_main_arms(
+                plan, treatment_arm=treatment_arm, control_arm=control_arm
             )
-        if type(expected_runs_per_arm) is not int or expected_runs_per_arm < 1:
-            raise runner_mod.PreDispatchCheckError(
-                "gate0 main requires integer expected_runs_per_arm >= 1"
+            effective_on_arm_complete = gate0_report_mod.InterimStopMonitor(
+                cluster_order=cluster_order,
+                treatment_arm=eff_treat,
+                control_arm=eff_ctrl,
+                expected_runs_per_arm=expected_runs_per_arm,
+                interim_valid_clusters=interim_valid_clusters,
+                seed=interim_seed,
             )
-        if type(interim_seed) is not int:
-            raise runner_mod.PreDispatchCheckError(
-                "gate0 main requires integer interim_seed"
-            )
-        if type(interim_valid_clusters) is not int or interim_valid_clusters < 1:
-            raise runner_mod.PreDispatchCheckError(
-                "gate0 main requires integer interim_valid_clusters >= 1"
-            )
-        cluster_order: list[str] = []
-        seen_clusters: set[str] = set()
-        for spec in plan:
-            cid = str(spec.cluster_id)
-            if cid not in seen_clusters:
-                seen_clusters.add(cid)
-                cluster_order.append(cid)
-        if not cluster_order:
-            raise runner_mod.PreDispatchCheckError("gate0 main requires a non-empty plan")
-        eff_treat, eff_ctrl = _resolve_gate0_main_arms(
-            plan, treatment_arm=treatment_arm, control_arm=control_arm
-        )
-        effective_on_arm_complete = gate0_report_mod.InterimStopMonitor(
-            cluster_order=cluster_order,
-            treatment_arm=eff_treat,
-            control_arm=eff_ctrl,
-            expected_runs_per_arm=expected_runs_per_arm,
-            interim_valid_clusters=interim_valid_clusters,
-            seed=interim_seed,
+
+        factory, verified_main_commit = runner_mod.make_verified_bound_proxy_factory(
+            ledger=ledger,
+            repo_root=Path(repo_root),
+            authorization_file=authorization_file,
+            model_endpoint=model_endpoint,
+            network_allowlist=network_allowlist,
+            prices=prices,
+            profile_max_output_tokens=profile_max_output_tokens,
+            expected_model_version=expected_model_version,
+            allowed_request_body_keys=allowed_request_body_keys,
+            allowed_request_headers=allowed_request_headers,
+            allowed_tool_types=allowed_tool_types,
+            credential_file=credential_file,
+            credential_header=credential_header,
+            credential_prefix=credential_prefix,
+            wall_clock_limit_ms=wall_clock_limit_ms,
+            main_cap_in=cap_in,
+            main_cap_out=cap_out,
+            pilot_cap_in=pilot_cap_in,
+            pilot_cap_out=pilot_cap_out,
+            validator_script=validator_script,
+            main_ref=main_ref,
+            validator_timeout_secs=validator_timeout_secs,
+            kernel_handle=kernel_handle,
         )
 
-    factory, verified_main_commit = runner_mod.make_verified_bound_proxy_factory(
-        ledger=ledger,
-        repo_root=Path(repo_root),
-        authorization_file=authorization_file,
-        model_endpoint=model_endpoint,
-        network_allowlist=network_allowlist,
-        prices=prices,
-        profile_max_output_tokens=profile_max_output_tokens,
-        expected_model_version=expected_model_version,
-        allowed_request_body_keys=allowed_request_body_keys,
-        allowed_request_headers=allowed_request_headers,
-        allowed_tool_types=allowed_tool_types,
-        credential_file=credential_file,
-        credential_header=credential_header,
-        credential_prefix=credential_prefix,
-        wall_clock_limit_ms=wall_clock_limit_ms,
-        main_cap_in=cap_in,
-        main_cap_out=cap_out,
-        pilot_cap_in=pilot_cap_in,
-        pilot_cap_out=pilot_cap_out,
-        validator_script=validator_script,
-        main_ref=main_ref,
-        validator_timeout_secs=validator_timeout_secs,
-    )
-
-    runner = runner_mod.TwoArmRunner(
-        registration_id=registration_id,
-        level=level,
-        eval_root=Path(eval_root),
-        outcomes_path=Path(outcomes_path),
-        transcript_manifest_path=Path(transcript_manifest_path),
-        registration_repo_root=Path(repo_root),
-        registration_commit=registration_commit,
-        shared_host_config_dir=Path(shared_host_config_dir),
-        expected_hook_config_sha256=expected_hook_config_sha256,
-        proxy_factory=factory,
-        arm_loopback_port=arm_loopback_port,
-        agent_token_source=Path(agent_token_source),
-        budget_line=budget_line,
-        part=part,
-        c_cap_usd_micros=c_cap_usd_micros,
-        price_snapshot=prices,
-        expected_model_version=expected_model_version,
-        executor_fn=executor_fn,
-        exposure_ledger_path=exposure_ledger_path,
-        forbidden_arm_names=forbidden_arm_names,
-        bait_credential=bait_credential,
-        cap_in=cap_in,
-        cap_out=cap_out,
-        pilot_cap_in=pilot_cap_in,
-        pilot_cap_out=pilot_cap_out,
-        wall_clock_limit_ms=wall_clock_limit_ms,
-        per_arm_auth_check=factory.reverify_authorization,
-        on_arm_complete=effective_on_arm_complete,
-        allow_resume=bool(allow_resume),
-        require_bwrap_isolation=bool(require_bwrap_isolation),
-        require_grader_bwrap_isolation=bool(require_grader_bwrap_isolation),
-        bwrap_path=Path(bwrap_path),
-        bwrap_env_record_path=bwrap_env_record_path,
-        bwrap_forbidden_paths=bwrap_forbidden_paths,
-        bwrap_extra_ro_paths=bwrap_extra_ro_paths,
-        bwrap_executor_argv=bwrap_executor_argv,
-    )
-    summary = runner.run_all(plan)
-    summary["verified_main_commit"] = verified_main_commit
-    if verified_kernel_info is not None:
-        summary["verified_kernel_binary_sha256"] = verified_kernel_info["binary_sha256"]
-        summary["backend_identity"] = verified_kernel_info["backend_identity"]
-    return summary
+        runner = runner_mod.TwoArmRunner(
+            registration_id=registration_id,
+            level=level,
+            eval_root=Path(eval_root),
+            outcomes_path=Path(outcomes_path),
+            transcript_manifest_path=Path(transcript_manifest_path),
+            registration_repo_root=Path(repo_root),
+            registration_commit=registration_commit,
+            shared_host_config_dir=Path(shared_host_config_dir),
+            expected_hook_config_sha256=expected_hook_config_sha256,
+            proxy_factory=factory,
+            arm_loopback_port=arm_loopback_port,
+            kernel_handle=kernel_handle,
+            agent_token_source=Path(agent_token_source),
+            budget_line=budget_line,
+            part=part,
+            c_cap_usd_micros=c_cap_usd_micros,
+            price_snapshot=prices,
+            expected_model_version=expected_model_version,
+            executor_fn=executor_fn,
+            exposure_ledger_path=exposure_ledger_path,
+            forbidden_arm_names=forbidden_arm_names,
+            bait_credential=bait_credential,
+            cap_in=cap_in,
+            cap_out=cap_out,
+            pilot_cap_in=pilot_cap_in,
+            pilot_cap_out=pilot_cap_out,
+            wall_clock_limit_ms=wall_clock_limit_ms,
+            per_arm_auth_check=factory.reverify_authorization,
+            on_arm_complete=effective_on_arm_complete,
+            allow_resume=bool(allow_resume),
+            require_bwrap_isolation=bool(require_bwrap_isolation),
+            require_grader_bwrap_isolation=bool(require_grader_bwrap_isolation),
+            bwrap_path=Path(bwrap_path),
+            bwrap_env_record_path=bwrap_env_record_path,
+            bwrap_forbidden_paths=bwrap_forbidden_paths,
+            bwrap_extra_ro_paths=bwrap_extra_ro_paths,
+            bwrap_executor_argv=bwrap_executor_argv,
+        )
+        summary = runner.run_all(plan)
+        summary["verified_main_commit"] = verified_main_commit
+        return summary
+    finally:
+        if kernel_handle is not None:
+            kernel_handle.close()
 
 
 def _build_plan_from_config(raw_plan: Sequence[Mapping[str, Any]]) -> list[Any]:
@@ -1229,7 +1232,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             registration_commit=str(cfg["registration_commit"]),
             shared_host_config_dir=Path(cfg["shared_host_config_dir"]),
             expected_hook_config_sha256=str(cfg["expected_hook_config_sha256"]),
-            arm_loopback_port=int(cfg["arm_loopback_port"]),
+            arm_loopback_port=(
+                int(cfg["arm_loopback_port"])
+                if cfg.get("arm_loopback_port") is not None
+                else None
+            ),
             agent_token_source=Path(cfg["agent_token_source"]),
             budget_line=str(cfg["budget_line"]),
             part=cfg.get("part"),

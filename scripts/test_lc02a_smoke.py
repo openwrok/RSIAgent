@@ -3629,10 +3629,14 @@ class Lc02aLoopbackSmokeTests(unittest.TestCase):
             for key in ("CC", "CXX", "AR"):
                 self.assertNotIn(key, cleaned)
 
-            # 2) Exact rustup toolchain name matching: 1.98.1-aaa MUST NEVER shadow 1.98.1-<host_triple> or 1.98.1.
+            # 2) Exact official host-triple rustup toolchain name matching:
+            #    neither 1.98.1-aaa NOR bare 1.98.1 may shadow or substitute for 1.98.1-<host_triple>.
             host_triples = rsia_backend._expected_rustup_host_triples()
             self.assertTrue(host_triples, "current platform must have an expected rustup host triple")
             host_triple = host_triples[0]
+            exact_names = rsia_backend._exact_toolchain_dir_names("1.98.1")
+            self.assertIn(f"1.98.1-{host_triple}", exact_names)
+            self.assertNotIn("1.98.1", exact_names)
 
             fake_rustup = base / "fake-rustup"
             tc_root = fake_rustup / "toolchains"
@@ -3650,6 +3654,7 @@ class Lc02aLoopbackSmokeTests(unittest.TestCase):
 
             _make_tc("1.98.1-aaa")
             _make_tc("1.98.10-x86_64-unknown-linux-gnu")
+            _make_tc("1.98.1")
             good_c, good_r = _make_tc(f"1.98.1-{host_triple}")
             empty_bin_dir = base / "empty-path-bin"
             empty_bin_dir.mkdir()
@@ -3667,16 +3672,11 @@ class Lc02aLoopbackSmokeTests(unittest.TestCase):
                 self.assertEqual(Path(found_c), good_c)
                 self.assertEqual(Path(found_r), good_r)
 
-                # Removing exact host toolchain leaves only 1.98.1-aaa -> MUST fail closed, never pick 1.98.1-aaa.
+                # Removing official 1.98.1-<host_triple> leaves BOTH bare "1.98.1" and "1.98.1-aaa"
+                # -> MUST fail closed and never pick either shadowed directory.
                 shutil.rmtree(tc_root / f"1.98.1-{host_triple}")
                 with self.assertRaises(rsia_backend.TagBuildVerificationError):
                     rsia_backend._find_cargo_and_rustc(preferred_channel="1.98.1")
-
-                # Adding exact bare "1.98.1" alongside "1.98.1-aaa" selects exact "1.98.1".
-                exact_c, exact_r = _make_tc("1.98.1")
-                found_c2, found_r2 = rsia_backend._find_cargo_and_rustc(preferred_channel="1.98.1")
-                self.assertEqual(Path(found_c2), exact_c)
-                self.assertEqual(Path(found_r2), exact_r)
 
             # 3) Live CC/CXX/AR stripping AND includeIf / include filter refusal + checkout-time filter suppression.
             with self._synthetic_v101_repo_context(
