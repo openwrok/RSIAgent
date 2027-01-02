@@ -336,15 +336,29 @@ async fn unused_id_boundary(missing: bool) {
             .unwrap()
             .is_none()
     );
+    let expected_state = if missing {
+        CleanupState::Complete
+    } else {
+        CleanupState::Failed
+    };
     assert_eq!(
-        terminal.state,
-        CleanupState::Complete,
+        terminal.state, expected_state,
         "missing={missing}: {terminal:?}"
     );
+    if missing {
+        assert_eq!(terminal.last_error, None);
+    } else {
+        // Explicit `rsia.budget_call_ref.v1` schema classification fails closed on
+        // the legacy binding check (never `e16_budget_ref_binding`, plan2:D-124).
+        assert_eq!(
+            terminal.last_error.as_deref(),
+            Some("blocked_unknown_scope:budget_call_ref_binding")
+        );
+    }
     let persisted = LifecycleStore::cleanup_status(&admin(), &store, &status.job_id)
         .await
         .unwrap();
-    assert_eq!(persisted.state, CleanupState::Complete);
+    assert_eq!(persisted.state, expected_state);
     let mut s = store.session().await.unwrap();
     let body: Option<Value> = s.get(&admin(), "artifact", &id).await.unwrap();
     assert_eq!(
