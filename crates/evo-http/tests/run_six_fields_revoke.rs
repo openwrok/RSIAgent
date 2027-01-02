@@ -325,27 +325,48 @@ fn run_v1_single_identity_bytes_lenient_deser_and_release_canary_actors_deprecat
 
 #[test]
 fn mt21_item2_lifecycle_cleanup_has_zero_service_run_key_count_checks() {
-    let source = fs::read_to_string(repo_root().join("crates/evo-storage/src/lifecycle.rs"))
-        .expect("read lifecycle.rs");
-    let prod = source.split("\n#[cfg(test)]").next().unwrap_or(&source);
-    assert!(
-        prod.contains("crate::revocation::service_run_body(value).is_some()")
-            || prod.contains("crate::revocation::service_run_body(&value).is_some()"),
-        "lifecycle cleanup must recognize service runs via service_run_body"
-    );
-    assert!(
-        !prod.contains("m.len() == 9"),
-        "lifecycle cleanup must contain zero 9-key count checks for service runs"
-    );
-    for (idx, line) in prod.lines().enumerate() {
-        if line.contains(".len() ==") {
+    for rel in [
+        "crates/evo-storage/src/lifecycle.rs",
+        "crates/evo-storage/src/revocation.rs",
+    ] {
+        let source = fs::read_to_string(repo_root().join(rel)).expect(rel);
+        let prod = source.split("\n#[cfg(test)]").next().unwrap_or(&source);
+        if rel.ends_with("lifecycle.rs") {
             assert!(
-                !line.contains("trusted_host_snapshot")
-                    && !line.contains("improver_version")
-                    && !line.contains("snapshot_id"),
-                "lifecycle.rs:{} must not classify service runs by key count: {line}",
+                prod.contains("crate::revocation::service_run_body(value).is_some()")
+                    || prod.contains("crate::revocation::service_run_body(&value).is_some()"),
+                "lifecycle cleanup must recognize service runs via service_run_body"
+            );
+            assert!(
+                !prod.contains("m.len() == 9"),
+                "lifecycle cleanup must contain zero 9-key count checks for service runs"
+            );
+        }
+        // MT-21(2): ZERO statements in cleanup code may classify any object
+        // kind by JSON map key count (including service runs, preserved
+        // evaluations, SourceSelection artifacts, feedback, or candidates).
+        for (idx, line) in prod.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("//") {
+                continue;
+            }
+            assert!(
+                !trimmed.contains("m.len() ==")
+                    && !trimmed.contains(".as_object().is_some_and(|m|"),
+                "{rel}:{} must not classify objects by key count: {line}",
                 idx + 1
             );
+            if trimmed.contains(".len() ==") {
+                assert!(
+                    !trimmed.contains("trusted_host_snapshot")
+                        && !trimmed.contains("improver_version")
+                        && !trimmed.contains("snapshot_id")
+                        && !trimmed.contains("allow_model_excerpts")
+                        && !trimmed.contains("\"score\""),
+                    "{rel}:{} must not classify objects by key count: {line}",
+                    idx + 1
+                );
+            }
         }
     }
 }

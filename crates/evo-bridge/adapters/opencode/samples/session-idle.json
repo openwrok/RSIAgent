@@ -1,0 +1,5 @@
+{
+  "sessionID": "oc-sample-session-001",
+  "cwd": "/tmp/sample-repo",
+  "event": "session.idle"
+}

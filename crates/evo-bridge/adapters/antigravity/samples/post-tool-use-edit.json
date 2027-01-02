@@ -1,0 +1,19 @@
+{
+  "conversationId": "agy-sample-conv-001",
+  "workspacePaths": [
+    "/tmp/sample-repo"
+  ],
+  "modelName": "auto",
+  "hookEventName": "PostToolUse",
+  "cwd": "/tmp/sample-repo",
+  "stepIdx": 4,
+  "toolCall": {
+    "id": "toolu_agy_02",
+    "name": "edit_file",
+    "args": {
+      "Path": "/tmp/sample-repo/src/lib.rs"
+    }
+  },
+  "result": "Made 1 replacement in /tmp/sample-repo/src/lib.rs.",
+  "error": ""
+}

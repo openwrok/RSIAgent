@@ -10,6 +10,7 @@ pub mod clock;
 pub mod contract;
 pub mod curriculum;
 pub mod direction_hint;
+pub mod echo;
 pub mod error_codes;
 pub mod evaluation;
 pub mod evidence;
@@ -30,6 +31,7 @@ pub mod search_tokens;
 pub mod sequential;
 pub mod skill_edit;
 pub mod strategy;
+pub mod tripwire;
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("invalid input: {0}")]

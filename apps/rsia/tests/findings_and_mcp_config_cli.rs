@@ -751,6 +751,263 @@ fn mcp_config_cli_matches_claude_code_and_generic_conformance_vectors_byte_for_b
     );
 }
 
+fn tree_sha256(root: &Path) -> String {
+    fn visit(base: &Path, dir: &Path, entries: &mut Vec<String>) {
+        let mut children: Vec<PathBuf> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        children.sort();
+        for path in children {
+            let rel = path.strip_prefix(base).unwrap().to_string_lossy();
+            let meta = fs::symlink_metadata(&path).unwrap();
+            #[cfg(unix)]
+            let mode = meta.permissions().mode() & 0o777;
+            #[cfg(not(unix))]
+            let mode = 0u32;
+            if meta.is_dir() {
+                entries.push(format!("D:{rel}:{mode:o}"));
+                visit(base, &path, entries);
+            } else {
+                let bytes = fs::read(&path).unwrap();
+                entries.push(format!("F:{rel}:{mode:o}:{}", evo_core::hash(&bytes)));
+            }
+        }
+    }
+    let mut entries = Vec::new();
+    visit(root, root, &mut entries);
+    evo_core::hash(entries.join("\n").as_bytes())
+}
+
+#[test]
+fn mt18_item1_mcp_config_leaves_controlled_home_and_cwd_tree_hash_invariant() {
+    let scratch = Scratch::new("mcp-config-home-tree");
+    let controlled_home = scratch.root.join("controlled-home");
+    let xdg_config = controlled_home.join(".config");
+    fs::create_dir_all(&xdg_config).unwrap();
+    fs::write(controlled_home.join("sentinel.txt"), b"home-sentinel-v1").unwrap();
+    fs::write(xdg_config.join("existing.json"), b"{\"untouched\":true}\n").unwrap();
+
+    // Load host config path entries dynamically from `governance/host-config-paths.txt`
+    // so the test exercises real host-config directory/file locations inside both
+    // controlled `$HOME` and `cwd` without embedding denylisted literals in source (plan2:MT-17).
+    let denylist = fs::read_to_string(repo_root().join("governance/host-config-paths.txt"))
+        .expect("read host-config-paths.txt");
+    let mut seeded = 0usize;
+    for raw_line in denylist.lines() {
+        let entry = raw_line.trim();
+        if entry.is_empty() || entry.starts_with('#') {
+            continue;
+        }
+        seeded += 1;
+        for base in [&controlled_home, &scratch.work_dir] {
+            if let Some(dir_name) = entry.strip_suffix('/') {
+                let dir_path = base.join(dir_name);
+                fs::create_dir_all(&dir_path).unwrap();
+                fs::write(dir_path.join("settings.json"), b"{\"preserved\":true}\n").unwrap();
+            } else {
+                fs::write(base.join(entry), b"{\"preserved\":true}\n").unwrap();
+            }
+        }
+    }
+    assert!(
+        seeded >= 8,
+        "expected >= 8 entries in host-config-paths.txt"
+    );
+
+    let home_hash_before = tree_sha256(&controlled_home);
+    let cwd_hash_before = tree_sha256(&scratch.work_dir);
+
+    let cases: Vec<(Vec<&str>, i32)> = vec![
+        (
+            vec![
+                "mcp-config",
+                "--tool",
+                "claude-code",
+                "--part",
+                "mcp",
+                "--endpoint",
+                "http://127.0.0.1:7788",
+                "--token-file",
+                "/tmp/fake-agent.token",
+            ],
+            0,
+        ),
+        (
+            vec![
+                "mcp-config",
+                "--tool",
+                "codex",
+                "--part",
+                "mcp",
+                "--endpoint",
+                "http://127.0.0.1:7788",
+                "--token-file",
+                "/tmp/fake-agent.token",
+            ],
+            0,
+        ),
+        (
+            vec![
+                "mcp-config",
+                "--tool",
+                "gemini-cli",
+                "--part",
+                "mcp",
+                "--endpoint",
+                "http://127.0.0.1:7788",
+                "--token-file",
+                "/tmp/fake-agent.token",
+            ],
+            0,
+        ),
+        (
+            vec![
+                "mcp-config",
+                "--tool",
+                "antigravity",
+                "--part",
+                "mcp",
+                "--endpoint",
+                "http://127.0.0.1:7788",
+                "--token-file",
+                "/tmp/fake-agent.token",
+            ],
+            0,
+        ),
+        (
+            vec![
+                "mcp-config",
+                "--tool",
+                "cursor",
+                "--part",
+                "mcp",
+                "--endpoint",
+                "http://127.0.0.1:7788",
+                "--token-file",
+                "/tmp/fake-agent.token",
+            ],
+            0,
+        ),
+        (
+            vec![
+                "mcp-config",
+                "--tool",
+                "opencode",
+                "--part",
+                "mcp",
+                "--opencode-generation",
+                "v1",
+                "--endpoint",
+                "http://127.0.0.1:7788",
+                "--token-file",
+                "/tmp/fake-agent.token",
+            ],
+            0,
+        ),
+        (
+            vec![
+                "mcp-config",
+                "--tool",
+                "opencode",
+                "--part",
+                "mcp",
+                "--opencode-generation",
+                "v2",
+                "--endpoint",
+                "http://127.0.0.1:7788",
+                "--token-file",
+                "/tmp/fake-agent.token",
+            ],
+            0,
+        ),
+        (
+            vec![
+                "mcp-config",
+                "--tool",
+                "pi",
+                "--part",
+                "mcp",
+                "--endpoint",
+                "http://127.0.0.1:7788",
+                "--token-file",
+                "/tmp/fake-agent.token",
+            ],
+            0,
+        ),
+        (
+            vec![
+                "mcp-config",
+                "--tool",
+                "generic",
+                "--part",
+                "mcp",
+                "--endpoint",
+                "http://127.0.0.1:7788",
+                "--token-file",
+                "/tmp/fake-agent.token",
+            ],
+            0,
+        ),
+        (
+            vec![
+                "mcp-config",
+                "--tool",
+                "claude-code",
+                "--part",
+                "hooks",
+                "--endpoint",
+                "http://127.0.0.1:7788",
+                "--token-file",
+                "/tmp/fake-agent.token",
+                "--state-dir",
+                "/tmp/fake-state",
+            ],
+            1,
+        ),
+        (
+            vec![
+                "mcp-config",
+                "--tool",
+                "unknown-tool",
+                "--part",
+                "mcp",
+                "--endpoint",
+                "http://127.0.0.1:7788",
+                "--token-file",
+                "/tmp/fake-agent.token",
+            ],
+            2,
+        ),
+    ];
+
+    for (args, expected_exit) in cases {
+        let out = rsia_cmd(&scratch)
+            .env("HOME", &controlled_home)
+            .env("XDG_CONFIG_HOME", &xdg_config)
+            .args(&args)
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(expected_exit),
+            "args={args:?} stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    assert_eq!(
+        tree_sha256(&controlled_home),
+        home_hash_before,
+        "MT-18(1): controlled $HOME tree hash must remain invariant after rsia mcp-config"
+    );
+    assert_eq!(
+        tree_sha256(&scratch.work_dir),
+        cwd_hash_before,
+        "MT-18(1): cwd tree hash must remain invariant after rsia mcp-config"
+    );
+}
+
 #[test]
 fn mcp_config_cli_unavailable_and_reject_exit_codes_with_empty_stdout() {
     let scratch = Scratch::new("mcp-config-reject");
@@ -797,6 +1054,38 @@ fn mcp_config_cli_unavailable_and_reject_exit_codes_with_empty_stdout() {
             String::from_utf8_lossy(&hooks_out.stderr)
         );
     }
+
+    // Multiple scopes with write hooks (`--host-token-file` + `--part hooks`) are valid flags
+    // (capture omits `--scope` and emits a stderr notice once hooks activate); while
+    // `HOOKS_AVAILABLE == false`, public CLI exits 1 with `hooks_not_available_before_v2`.
+    let multi_scope_hooks = rsia_cmd(&scratch)
+        .args([
+            "mcp-config",
+            "--tool",
+            "claude-code",
+            "--part",
+            "hooks",
+            "--endpoint",
+            "http://127.0.0.1:7788",
+            "--token-file",
+            "/tmp/t",
+            "--host-token-file",
+            "/tmp/h",
+            "--state-dir",
+            "/tmp/s",
+            "--scope",
+            "team:a",
+            "--scope",
+            "team:b",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(multi_scope_hooks.status.code(), Some(1));
+    assert!(multi_scope_hooks.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&multi_scope_hooks.stderr)
+            .contains("hooks_not_available_before_v2")
+    );
 
     // Exit 2 (invalid flags / endpoints / combinations), stdout always empty.
     let exit2_cases: Vec<Vec<&str>> = vec![
@@ -899,26 +1188,6 @@ fn mcp_config_cli_unavailable_and_reject_exit_codes_with_empty_stdout() {
             "/tmp/t",
             "--opencode-generation",
             "v3",
-        ],
-        // Multiple scopes with write hooks (`--host-token-file` + `--part hooks`) must exit 2 before exit 1.
-        vec![
-            "mcp-config",
-            "--tool",
-            "claude-code",
-            "--part",
-            "hooks",
-            "--endpoint",
-            "http://127.0.0.1:7788",
-            "--token-file",
-            "/tmp/t",
-            "--host-token-file",
-            "/tmp/h",
-            "--state-dir",
-            "/tmp/s",
-            "--scope",
-            "team:a",
-            "--scope",
-            "team:b",
         ],
         // Reserved `sess:` scope prefix.
         vec![
@@ -1348,4 +1617,247 @@ fn findings_and_mcp_config_help_exit_zero_and_never_echo_env_secrets() {
         assert_no_secret_echo(&out);
     }
     assert_eq!(scratch.snapshot_work_dir(), before);
+}
+
+#[test]
+fn mt18_item2_cli_codex_toml_and_six_tool_mcp_vectors_match_byte_for_byte_and_toml_ast() {
+    let scratch = Scratch::new("mcp-config-vectors-toml");
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("workspace root");
+    let vec_dir = repo_root.join("conformance-vectors/mcp-config");
+    let args_doc: Value =
+        serde_json::from_slice(&fs::read(vec_dir.join("args.json")).unwrap()).unwrap();
+    let endpoint = args_doc["values"]["endpoint"].as_str().unwrap();
+    let token_file = args_doc["values"]["token-file"].as_str().unwrap();
+
+    let vector_cases: &[(&str, &[&str])] = &[
+        ("claude-code.mcp.json", &["--tool", "claude-code"]),
+        ("codex.mcp.toml", &["--tool", "codex"]),
+        ("gemini-cli.mcp.json", &["--tool", "gemini-cli"]),
+        ("antigravity.mcp.json", &["--tool", "antigravity"]),
+        ("cursor.mcp.json", &["--tool", "cursor"]),
+        ("opencode.mcp.json", &["--tool", "opencode"]),
+        (
+            "opencode.v2.mcp.json",
+            &["--tool", "opencode", "--opencode-generation", "v2"],
+        ),
+        ("pi.mcp.json", &["--tool", "pi"]),
+    ];
+
+    for (file_name, tool_flags) in vector_cases {
+        let mut cli_args = vec!["mcp-config"];
+        cli_args.extend_from_slice(tool_flags);
+        cli_args.extend_from_slice(&[
+            "--part",
+            "mcp",
+            "--endpoint",
+            endpoint,
+            "--token-file",
+            token_file,
+        ]);
+        let out = rsia_cmd(&scratch).args(&cli_args).output().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{file_name} stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.stderr.is_empty(), "{file_name} unexpected stderr");
+        let expected_bytes = fs::read(vec_dir.join(file_name)).unwrap();
+        assert_eq!(
+            out.stdout, expected_bytes,
+            "rsia mcp-config CLI stdout must match conformance-vectors/mcp-config/{file_name} byte-for-byte"
+        );
+    }
+
+    // Parse codex CLI output with the real `toml` crate and compare full TOML table structure.
+    let codex_out = rsia_cmd(&scratch)
+        .args([
+            "mcp-config",
+            "--tool",
+            "codex",
+            "--part",
+            "mcp",
+            "--endpoint",
+            endpoint,
+            "--token-file",
+            token_file,
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(codex_out.status.code(), Some(0));
+    let parsed: toml::Value = toml::from_str(std::str::from_utf8(&codex_out.stdout).unwrap())
+        .expect("MT-18(2): codex CLI stdout must parse via real TOML parser");
+
+    let mut expected_server = toml::map::Map::new();
+    expected_server.insert("command".into(), toml::Value::String("rsia".into()));
+    expected_server.insert(
+        "args".into(),
+        toml::Value::Array(
+            [
+                "mcp-bridge",
+                "--tool",
+                "codex",
+                "--endpoint",
+                endpoint,
+                "--token-file",
+                token_file,
+            ]
+            .into_iter()
+            .map(|s| toml::Value::String(s.into()))
+            .collect(),
+        ),
+    );
+    let mut expected_servers = toml::map::Map::new();
+    expected_servers.insert("rsiagent".into(), toml::Value::Table(expected_server));
+    let mut expected_root = toml::map::Map::new();
+    expected_root.insert("mcp_servers".into(), toml::Value::Table(expected_servers));
+    assert_eq!(parsed, toml::Value::Table(expected_root));
+}
+
+#[test]
+fn p2_8_item2_host_adapter_conformance_runner_verifies_real_rsia_samples_and_six_counterexamples() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("workspace root");
+    let runner_script = repo_root.join("scripts/run_host_adapter_conformance.py");
+    let manifests_dir = repo_root.join("conformance-vectors/host-adapter/manifests");
+    let ce_dir = repo_root.join("crates/evo-bridge/tests/fixtures/host-adapters/counterexamples");
+    let rsia_bin = Path::new(env!("CARGO_BIN_EXE_rsia"));
+    let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
+
+    // 1. Both executable sample manifests must pass and match expected-results.json.
+    let expected_doc: Value =
+        serde_json::from_slice(&fs::read(manifests_dir.join("expected-results.json")).unwrap())
+            .unwrap();
+    for entry in expected_doc["results"].as_array().unwrap() {
+        let manifest_name = entry["manifest"].as_str().unwrap();
+        let out = Command::new(&python)
+            .arg(&runner_script)
+            .arg("--manifest")
+            .arg(manifests_dir.join(manifest_name))
+            .arg("--rsia-bin")
+            .arg(rsia_bin)
+            .current_dir(repo_root)
+            .output()
+            .expect("invoke scripts/run_host_adapter_conformance.py");
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "sample {manifest_name} failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["passed"], Value::Bool(true), "{report}");
+        assert_eq!(
+            report["server_mode"],
+            Value::String("stand_in_mock".to_owned()),
+            "{report}"
+        );
+        assert_eq!(
+            report["eligible_for_adapter_registration"],
+            Value::Bool(false),
+            "{report}"
+        );
+        assert_eq!(report["vectors"], entry["vectors"], "{manifest_name}");
+    }
+
+    // 2. All 6 counterexample manifests must exit 1 and fail exclusively on their target vector.
+    let ce_cases: &[(&str, &str, bool)] = &[
+        (
+            "manifest-ce-01-bridge-handshake.json",
+            "host-adapter-01-bridge-handshake",
+            true,
+        ),
+        (
+            "manifest-ce-02-tampered-watermark.json",
+            "host-adapter-02-memory-recall",
+            false,
+        ),
+        (
+            "manifest-ce-03-drop-capture.json",
+            "host-adapter-03-trace-ingest",
+            false,
+        ),
+        (
+            "manifest-ce-03b-fake-committed.json",
+            "host-adapter-03-trace-ingest",
+            false,
+        ),
+        (
+            "manifest-ce-04-unreachable-exit1.json",
+            "host-adapter-04-serve-unreachable",
+            false,
+        ),
+        (
+            "manifest-ce-04b-unreachable-stdout.json",
+            "host-adapter-04-serve-unreachable",
+            false,
+        ),
+        (
+            "manifest-ce-05-accepts-unknown-key.json",
+            "host-adapter-05-invalid-input",
+            false,
+        ),
+        (
+            "manifest-ce-06-exits-2.json",
+            "host-adapter-06-never-exit-2",
+            false,
+        ),
+    ];
+    for (manifest_name, target_vector, use_bad_rsia) in ce_cases {
+        let mut cmd = Command::new(&python);
+        cmd.arg(&runner_script)
+            .arg("--manifest")
+            .arg(ce_dir.join(manifest_name))
+            .current_dir(repo_root);
+        if *use_bad_rsia {
+            cmd.arg("--rsia-bin")
+                .arg(ce_dir.join("ce-01-bad-rsia-bin"))
+                .env("RSIA_REAL_BINARY", rsia_bin);
+        } else {
+            cmd.arg("--rsia-bin").arg(rsia_bin);
+        }
+        let out = cmd
+            .output()
+            .expect("invoke conformance runner on counterexample");
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "counterexample {manifest_name} must exit 1: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["passed"], Value::Bool(false), "{report}");
+        assert_eq!(
+            report["server_mode"],
+            Value::String("stand_in_mock".to_owned()),
+            "{report}"
+        );
+        assert_eq!(
+            report["eligible_for_adapter_registration"],
+            Value::Bool(false),
+            "{report}"
+        );
+        let vectors = report["vectors"].as_object().unwrap();
+        assert_eq!(
+            vectors.get(*target_vector).and_then(Value::as_str),
+            Some("fail"),
+            "counterexample {manifest_name} must fail {target_vector}: {report}"
+        );
+        for (vid, outcome) in vectors {
+            if vid != target_vector {
+                assert_eq!(
+                    outcome.as_str(),
+                    Some("pass"),
+                    "counterexample {manifest_name} unexpectedly failed {vid}: {report}"
+                );
+            }
+        }
+    }
 }

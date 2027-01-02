@@ -26,10 +26,14 @@ pub use buffer::{
 pub use convert::{
     BufferEvent, CaptureError, ConvertedHookPayload, EventKind, GenericEventKind,
     GenericHookEventV1, GenericToolPayload, HOOK_EVENT_SCHEMA, MAX_HOOK_INPUT_BYTES, Outcome,
-    ToolClass, TraceEvent, claude_tool_class, convert_claude_code_hook, convert_generic_hook_event,
-    parse_claude_first_line_exit_code, parse_generic_hook_event,
+    ToolClass, TraceEvent, antigravity_tool_class, claude_tool_class, codex_tool_class,
+    convert_antigravity_hook, convert_claude_code_hook, convert_codex_hook,
+    convert_generic_hook_event, convert_opencode_hook, convert_pi_hook_event, opencode_tool_class,
+    parse_claude_first_line_exit_code, parse_generic_hook_event, pi_tool_class,
 };
-pub use echo::{contains_forbidden_echo_tag, nfkc_casefold, strip_echo_field};
+pub use echo::{
+    contains_forbidden_echo_tag, nfkc_casefold, strip_echo_field, strip_echo_field_with_ranges,
+};
 pub use lifecycle::{
     CAPTURE_PHASE_TIMEOUT, CHECKPOINT_TIMEOUT, CaptureArgError, CaptureCliOptions,
     CaptureRunResult, CaptureRuntimeConfig, CaptureSessionState, HOOK_CAPTURE_STATE_SCHEMA,
@@ -43,13 +47,13 @@ pub use normalize::{
     DEFAULT_EVENT_CONTENT_MAX_BYTES, normalize_worktree_paths, redact_and_truncate_event,
     truncate_error_preserving_head_tail, truncate_utf8_bytes,
 };
-pub use tripwire::{DEFAULT_TRIPWIRE_PATH, TripwireError, TripwireRule, TripwireSet};
+pub use tripwire::TripwireSet;
 pub use trusted_trace::{
     CAPTURE_PARENT_FAMILY, CAPTURE_SOURCE_HEADER_SCHEMA, HOOK_TRACE_QUOTA_SCHEMA,
     TRACE_QUOTA_LOCK_TIMEOUT, TRUSTED_TRACE_BODY_MAX_BYTES, TRUSTED_TRACE_DAILY_LIMIT,
     TRUSTED_TRACE_REQUEST_MAX_BYTES, TRUSTED_TRACE_SCHEMA, TraceOutcome, TraceQuotaOutcome,
     TraceQuotaState, TrustedTraceBuild, TrustedTraceBuildError, assemble_trusted_trace_from_lines,
-    build_trusted_trace_submission, classify_trace_outcome, format_source_header,
-    select_tail_event_lines, strip_and_redact_trace_event, try_consume_trace_quota,
-    utc_today_string,
+    build_trusted_trace_submission, build_trusted_trace_submission_with_stats,
+    classify_trace_outcome, format_source_header, select_tail_event_lines,
+    strip_and_redact_trace_event, try_consume_trace_quota, utc_today_string,
 };

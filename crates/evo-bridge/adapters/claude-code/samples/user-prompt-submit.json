@@ -1,0 +1,7 @@
+{
+  "session_id": "cc-sample-session-001",
+  "hook_event_name": "UserPromptSubmit",
+  "cwd": "/tmp/sample-repo",
+  "prompt": "Fix the failing unit test in src/lib.rs",
+  "model": "model-fixture-v1"
+}

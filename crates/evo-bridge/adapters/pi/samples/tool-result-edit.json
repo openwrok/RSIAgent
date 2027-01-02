@@ -1,0 +1,18 @@
+{
+  "event": "tool_result",
+  "sessionId": "pi-sample-session-001",
+  "cwd": "/tmp/sample-repo",
+  "toolName": "edit",
+  "toolCallId": "call_pi_02",
+  "input": {
+    "path": "/tmp/sample-repo/src/lib.rs"
+  },
+  "content": [
+    {
+      "type": "text",
+      "text": "edited /tmp/sample-repo/src/lib.rs"
+    }
+  ],
+  "details": {},
+  "isError": false
+}

@@ -1,0 +1,19 @@
+{
+  "conversationId": "agy-sample-conv-001",
+  "workspacePaths": [
+    "/tmp/sample-repo"
+  ],
+  "modelName": "auto",
+  "hookEventName": "PostToolUse",
+  "cwd": "/tmp/sample-repo",
+  "stepIdx": 6,
+  "toolCall": {
+    "id": "toolu_agy_04",
+    "name": "run_command",
+    "args": {
+      "CommandLine": "cargo test --lib"
+    }
+  },
+  "result": "Tool is running as a background task",
+  "error": ""
+}

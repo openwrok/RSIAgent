@@ -60,7 +60,7 @@ fn write_mode_0600(path: &Path, bytes: &[u8]) {
 }
 
 fn empty_tripwire() -> TripwireSet {
-    TripwireSet::from_rules(Vec::new())
+    TripwireSet::compiled()
 }
 
 fn locate_rsia_bin() -> PathBuf {

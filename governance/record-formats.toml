@@ -521,6 +521,24 @@ capacity = "skills"
 counted_as = "rsia.release_candidate.v3"
 cleanup = "redact"
 occurrence_time = ""
+[format.named_only]
+reason = "the V4 credential type, parent-version branching, and replay checks exist; nothing writes or reads a stored record yet"
+anchor = "plan2:D-81"
+pattern = 'rsia\.authenticated_bundle\.v4|\bAUTHENTICATED_BUNDLE_SCHEMA_V4\b|\bAuthenticatedBundleRecordV4\b'
+[format.named_only.sites]
+"crates/evo-engine/src/compiler.rs::compile_authenticated_bundle_v4_from_material" = 3
+"crates/evo-engine/src/compiler.rs::const AUTHENTICATED_BUNDLE_SCHEMA_V4" = 1
+"crates/evo-engine/src/compiler.rs::const CANDIDATE_SUFFIX_HEX_LEN" = 1
+"crates/evo-engine/src/compiler.rs::deserialize" = 1
+"crates/evo-engine/src/compiler.rs::impl AuthenticatedBundleRecordV4" = 2
+"crates/evo-engine/src/compiler.rs::impl Deserialize" = 1
+"crates/evo-engine/src/compiler.rs::struct AuthenticatedBundleRecordV4" = 1
+"crates/evo-engine/src/compiler.rs::validate_and_replay" = 1
+"crates/evo-engine/src/compiler.rs::validate_binding_closure_v4" = 1
+"crates/evo-engine/src/compiler.rs::validate_self_contained" = 2
+"crates/evo-engine/src/formal_authority.rs::build_authenticated_bundle_v4_in_session" = 4
+"crates/evo-engine/src/formal_authority.rs::replay_current_record_material" = 1
+"crates/evo-engine/src/formal_authority.rs::replay_v4_record_material_in_session" = 1
 
 [[format]]
 schema = "rsia.dev_authenticated_bundle.v1"
@@ -970,8 +988,10 @@ pattern = '''ResolvedBundleV3\b|AuthenticatedBundleRecordV3\b|BUNDLE_COMPILER_VE
 "crates/evo-core/src/contract.rs::validate_current_bundle_content_v3" = 2
 "crates/evo-engine/src/compiler.rs::compile_current_in_session" = 1
 "crates/evo-engine/src/compiler.rs::const AUTHENTICATED_BUNDLE_SCHEMA_V3" = 1
+"crates/evo-engine/src/compiler.rs::const CANDIDATE_SUFFIX_HEX_LEN" = 1
 "crates/evo-engine/src/compiler.rs::current" = 1
-"crates/evo-engine/src/compiler.rs::deserialize" = 1
+"crates/evo-engine/src/compiler.rs::deserialize" = 2
+"crates/evo-engine/src/compiler.rs::enum ApprovedReleaseParentBundle" = 1
 "crates/evo-engine/src/compiler.rs::enum AuthenticatedBundleOriginal" = 1
 "crates/evo-engine/src/compiler.rs::enum ReadBundleWire" = 1
 "crates/evo-engine/src/compiler.rs::from" = 1
@@ -985,7 +1005,8 @@ pattern = '''ResolvedBundleV3\b|AuthenticatedBundleRecordV3\b|BUNDLE_COMPILER_VE
 "crates/evo-engine/src/compiler.rs::struct AuthenticatedBundleRecordV3" = 2
 "crates/evo-engine/src/compiler.rs::struct AuthenticatedBundleView" = 1
 "crates/evo-engine/src/compiler.rs::struct CurrentAuthenticatedBundleRecord" = 1
-"crates/evo-engine/src/compiler.rs::v3" = 1
+"crates/evo-engine/src/compiler.rs::v3" = 2
+"crates/evo-engine/src/compiler.rs::validate_v3_parent_bundle" = 2
 "crates/evo-engine/src/compiler.rs::verify_current_bundle_in_session_inner" = 1
 "crates/evo-engine/src/exploration.rs::current_candidate_material" = 1
 "crates/evo-engine/src/formal_authority.rs::compile" = 2

@@ -517,6 +517,14 @@ async fn mt10_missing_host_ingress_pointer_never_falls_back_to_base_or_other_poi
             .iter()
             .any(|v| v == "no_active_release_zero_skill_baseline")
     );
+    assert!(
+        resp_hcb_http["limitations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "uncertified_host"),
+        "MT-07: unregistered host_class must carry uncertified_host marker: {resp_hcb_http}"
+    );
     let snap_hcb_http = load_snapshot_json(
         &store,
         &admin,
@@ -542,6 +550,14 @@ async fn mt10_missing_host_ingress_pointer_never_falls_back_to_base_or_other_poi
             .unwrap()
             .iter()
             .any(|v| v == "no_active_release_zero_skill_baseline")
+    );
+    assert!(
+        resp_hca_mcp["limitations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "uncertified_host"),
+        "MT-07: unregistered host_class over mcp_bridge must carry uncertified_host marker: {resp_hca_mcp}"
     );
     let snap_hca_mcp = load_snapshot_json(
         &store,

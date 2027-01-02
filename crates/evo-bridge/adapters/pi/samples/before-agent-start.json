@@ -1,0 +1,8 @@
+{
+  "event": "before_agent_start",
+  "sessionId": "pi-sample-session-001",
+  "cwd": "/tmp/sample-repo",
+  "prompt": "Fix the failing unit test",
+  "model": "model-fixture-v1",
+  "host_version": "1.11.0"
+}

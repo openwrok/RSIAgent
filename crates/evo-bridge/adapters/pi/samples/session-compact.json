@@ -1,0 +1,6 @@
+{
+  "event": "session_compact",
+  "sessionId": "pi-sample-session-001",
+  "cwd": "/tmp/sample-repo",
+  "reason": "threshold"
+}

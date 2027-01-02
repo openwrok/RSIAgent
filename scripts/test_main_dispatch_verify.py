@@ -331,7 +331,7 @@ class MainDispatchVerifyTests(unittest.TestCase):
     def _write_cred_file(self, path: Path) -> Path:
         fd = os.open(os.fsencode(str(path)), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         try:
-            os.write(fd, b"sk-test-guard")
+            os.write(fd, b"rsia-loopback-placeholder-guard")
         finally:
             os.close(fd)
         return path

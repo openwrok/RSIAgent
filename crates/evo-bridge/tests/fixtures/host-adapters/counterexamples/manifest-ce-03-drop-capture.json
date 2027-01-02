@@ -1,0 +1,13 @@
+{
+  "schema": "rsia.host_adapter_manifest.v1",
+  "adapter_name": "ce-03-drop-capture",
+  "recall_command": [
+    "ce-03-drop-capture",
+    "recall"
+  ],
+  "capture_command": [
+    "ce-03-drop-capture",
+    "capture"
+  ],
+  "mcp_client": true
+}

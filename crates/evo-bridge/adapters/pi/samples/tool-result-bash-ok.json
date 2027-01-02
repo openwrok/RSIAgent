@@ -1,0 +1,20 @@
+{
+  "event": "tool_result",
+  "sessionId": "pi-sample-session-001",
+  "cwd": "/tmp/sample-repo",
+  "toolName": "bash",
+  "toolCallId": "call_pi_03",
+  "input": {
+    "command": "cargo test --lib"
+  },
+  "content": [
+    {
+      "type": "text",
+      "text": "test result: ok. 1 passed"
+    }
+  ],
+  "details": {
+    "exitCode": 0
+  },
+  "isError": false
+}

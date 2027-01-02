@@ -11,7 +11,7 @@ use axum::body::Bytes;
 use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use evo_bridge::capture::{TripwireRule, TripwireSet};
+use evo_bridge::capture::TripwireSet;
 use evo_bridge::mcp_config::Tool;
 use evo_bridge::recall::{
     NoticeItem, RECALL_TOTAL_TIMEOUT, RecallPart, RecallRequestOptions, RecallRunResult,
@@ -55,9 +55,11 @@ fn write_token_file(dir: &Path, name: &str, token: &str) -> PathBuf {
 }
 
 fn test_tripwire() -> TripwireSet {
-    TripwireSet::from_rules(vec![
-        TripwireRule::new("secret_key", "TOP_SECRET_PROMPT_VALUE").unwrap(),
-    ])
+    TripwireSet::compiled()
+}
+
+fn test_github_secret() -> String {
+    format!("ghp_{}", "aB3dE5fG7hJ9kL1mN2pQ4rS6tU8vW0xYz123")
 }
 
 #[test]
@@ -66,7 +68,7 @@ fn recall_keys_match_all_8_norm_vectors_and_redact_before_truncating() {
     let cases = vec_json["cases"].as_array().unwrap();
     assert_eq!(cases.len(), 8);
 
-    let empty_rules = TripwireSet::from_rules(vec![]);
+    let empty_rules = TripwireSet::compiled();
     for case in cases {
         let name = case["name"].as_str().unwrap();
         let sid = case["session_id"].as_str().unwrap();
@@ -96,15 +98,33 @@ fn recall_keys_match_all_8_norm_vectors_and_redact_before_truncating() {
 
     // Secret straddling 4,096-byte boundary MUST be redacted BEFORE truncation.
     let rules = test_tripwire();
-    let straddling = format!("{}TOP_SECRET_PROMPT_VALUE", "a".repeat(4085));
+    let secret = test_github_secret();
+    let straddling = format!("{}{secret}", "a".repeat(4085));
     let derived =
         derive_recall_request_key("80e1389982d550e59904e270c13f226e", 0, &straddling, &rules);
     assert!(derived.sanitized_goal.len() <= 4096);
     assert!(
-        !derived.sanitized_goal.contains("TOP_SECRET"),
+        !derived.sanitized_goal.contains(&secret[..12]),
         "partial secret leaked across truncation boundary"
     );
     assert!(derived.sanitized_goal.contains("[REDACTED:"));
+
+    // Also verify a boundary-straddling secret whose replacement fits inside 4,096 bytes preserves
+    // the exact compiled rule_id placeholder.
+    let straddling_full_tag = format!("{}{secret}", "a".repeat(4070));
+    let derived_full_tag = derive_recall_request_key(
+        "80e1389982d550e59904e270c13f226e",
+        0,
+        &straddling_full_tag,
+        &rules,
+    );
+    assert!(derived_full_tag.sanitized_goal.len() <= 4096);
+    assert!(!derived_full_tag.sanitized_goal.contains(&secret[..12]));
+    assert!(
+        derived_full_tag
+            .sanitized_goal
+            .contains("[REDACTED:github_token]")
+    );
 }
 
 #[test]
@@ -418,10 +438,11 @@ async fn recall_end_to_end_delivers_three_segments_persists_state_handles_compac
 
     // 1. Generic user_prompt with single active bank -> outputs notices + skills + memory in exact order,
     //    redacts goal secret, persists 0600 state WITHOUT prompt text, emits generic status=delivered!
+    let secret = test_github_secret();
     let generic_in = json!({
         "schema": "rsia.hook_input.v1",
         "session_id": "sess-e2e-1",
-        "prompt": "fix bug TOP_SECRET_PROMPT_VALUE",
+        "prompt": format!("fix bug {secret}"),
         "event": "user_prompt",
         "cwd": dir.path().to_str().unwrap(),
         "host_model": "host-m",
@@ -467,17 +488,12 @@ async fn recall_end_to_end_delivers_three_segments_persists_state_handles_compac
         assert_eq!(sent["capabilities"], json!(["fs_read"]));
         assert_eq!(sent["memory"]["bank_id"], "bank-one");
         assert_eq!(sent["memory"]["mode"], "relevance");
-        assert!(
-            !sent["goal"]
-                .as_str()
-                .unwrap()
-                .contains("TOP_SECRET_PROMPT_VALUE")
-        );
+        assert!(!sent["goal"].as_str().unwrap().contains(&secret));
         assert!(
             sent["goal"]
                 .as_str()
                 .unwrap()
-                .contains("[REDACTED:secret_key]")
+                .contains("[REDACTED:github_token]")
         );
     }
 
@@ -779,7 +795,7 @@ fn compact_count_state_file_matches_state_counters_norm_vectors() {
         bank_id: None,
         scopes: vec![],
     };
-    let rules = TripwireSet::from_rules(vec![]);
+    let rules = TripwireSet::compiled();
     let compact_in = json!({
         "schema": "rsia.hook_input.v1",
         "session_id": "sess-compact-vec",
@@ -821,7 +837,7 @@ async fn recall_ignores_http_https_all_proxy_env_vars() {
         std::env::var(RECALL_PROXY_CHILD_TOKEN_FILE),
         std::env::var(RECALL_PROXY_CHILD_STATE_DIR),
     ) {
-        let rules = TripwireSet::from_rules(vec![]);
+        let rules = TripwireSet::compiled();
         let opts = RecallRequestOptions {
             endpoint: ep,
             token_file: PathBuf::from(tok_file),
@@ -984,7 +1000,7 @@ async fn recall_refuses_307_and_302_redirects_without_forwarding_token() {
     let tok = "tok_recall_redir_secret_0123456789abcdef";
     let dir = TempDir::new().unwrap();
     let tok_file = write_token_file(dir.path(), "agent.tok", &format!("{tok}\n"));
-    let rules = TripwireSet::from_rules(vec![]);
+    let rules = TripwireSet::compiled();
 
     let second_hits = Arc::new(AtomicUsize::new(0));
     let second_tok_hits = Arc::new(AtomicUsize::new(0));

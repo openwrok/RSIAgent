@@ -5,6 +5,7 @@ import hashlib
 import json
 import re
 import shlex
+import tomllib
 import unittest
 from pathlib import Path
 
@@ -18,15 +19,34 @@ PACKS = {
 }
 # No interface pack registers these files, so their digests are pinned here.
 MCP_CONFIG = f"{VECTORS}/mcp-config"
+FROZEN_CLAUDE_MCP_CONFIG_FILES = frozenset({
+    "args.json",
+    "claude-code.mcp.json",
+    "claude-code.hooks.json",
+    "claude-code.hooks.read-only.json",
+})
 MCP_CONFIG_SHA256 = {
     "args.json": "796400844a2d4afb2bda460b5d3e33027c777b173242fd3d2e182bd923e526a5",
     "claude-code.mcp.json": "2dcc4f0f943aaacd6a006c11120ef053b8719453f210404a4f6a5b20c37d0a43",
     "claude-code.hooks.json": "68a010889c2e6c9138427c20b0a93855955be803b5bfc3d5418e83c719bec0d1",
     "claude-code.hooks.read-only.json": "3d658878012863136c16ab5f4d1a67aeb88279f3d694160f1490f2dfcb6c4172",
+    "codex.mcp.toml": "acdb35d11b743067c1ba0384059be83714464c6bf79c4dfa18ea09ac2ea3cfa4",
+    "gemini-cli.mcp.json": "40da311aef5d379c36459af75b654e807b49bc500207f6acfe06fb53a4f298fa",
+    "antigravity.mcp.json": "b1d0ea5eff7864004ed33615229664d76ff8db90b8c77e0fba98ffa751720665",
+    "cursor.mcp.json": "55ec0399fb6d97a10cf4b2b33369382ef6131319bc3111c135413036aaf4edd0",
+    "opencode.mcp.json": "8a00393fbf60bcf534f99750921579ec86b9a444628da1e63be5ff26a2bc66df",
+    "opencode.v2.mcp.json": "debe17b7c519b66c184485ec53595235103349bdfac11250910b85b1b6f6b5b5",
+    "pi.mcp.json": "e1bc311f127d0cdbae988e2d0703bb390c6bd91c510589e8740000742981fad7",
 }
 COMPILER_DERIVATION = f"{VECTORS}/compiler-derivation"
 COMPILER_DERIVATION_SHA256 = {
     "formal-empty-root.json": "827f514c21d3d93eba544dc31a5c6424fd1f2a081209753e2810f766f2840992",
+}
+AUTHENTICATED_BUNDLE_V4 = f"{VECTORS}/authenticated-bundle-v4"
+AUTHENTICATED_BUNDLE_V4_SHA256 = {
+    "empty-root-zero-skill-v4.json": "a38912860b2130d1aa01b20491910c436ede96fbfefe9538e9b8ad14d3c5b5ee",
+    "v3-parent-v4-child-candidate.json": "050fb36eb777f9823550ec7ed3ee319e892daf7ed13e19cd84854744f1583528",
+    "v4-parent-v4-child-candidate.json": "b47ef56cf0f8e7f40ec2de61f8f076faf2869e4ee3d3acff41a5450b31c22946",
 }
 
 
@@ -43,11 +63,26 @@ def _command(values, *words):
     return " ".join(line)
 
 
+def _bridge_args(tool, values):
+    args = ["mcp-bridge", "--tool", tool]
+    for flag in ("endpoint", "token-file"):
+        args += [f"--{flag}", values[flag]]
+    return args
+
+
 def _mcp_fragment(values):
-    args = ["mcp-bridge", "--tool", "claude-code"]
-    for flag, value in values.items():
-        args += [f"--{flag}", value]
-    return {"mcpServers": {"rsiagent": {"command": "rsia", "args": args, "alwaysLoad": True}}}
+    return {"mcpServers": {"rsiagent": {"command": "rsia", "args": _bridge_args("claude-code", values), "alwaysLoad": True}}}
+
+
+def _standard_mcp_fragment(tool, values):
+    return {"mcpServers": {"rsiagent": {"command": "rsia", "args": _bridge_args(tool, values)}}}
+
+
+def _opencode_mcp_fragment(values, generation):
+    entry = {"rsiagent": {"type": "local", "command": ["rsia", *_bridge_args("opencode", values)]}}
+    if generation == "v1":
+        return {"mcp": entry}
+    return {"mcp": {"servers": entry}}
 
 
 def _hooks_fragment(values):
@@ -132,13 +167,43 @@ class McpConfigVectorTests(unittest.TestCase):
         arguments = json.loads(self._bytes("args.json"))
         self.assertEqual(self._bytes("args.json"), _canonical(arguments))
         listed = [vector["file"] for vector in arguments["vectors"]]
-        self.assertEqual(sorted(listed), sorted(set(MCP_CONFIG_SHA256) - {"args.json"}))
+        self.assertEqual(sorted(listed), sorted(FROZEN_CLAUDE_MCP_CONFIG_FILES - {"args.json"}))
         build = {"mcp": _mcp_fragment, "hooks": _hooks_fragment}
         for vector in arguments["vectors"]:
             with self.subTest(name=vector["file"]):
                 self.assertEqual(vector["tool"], "claude-code")
                 values = {flag: arguments["values"][flag] for flag in vector["flags"]}
                 self.assertEqual(self._bytes(vector["file"]), _canonical(build[vector["part"]](values)))
+
+    def test_six_tool_mcp_vectors_match_canonical_json_and_parsed_toml(self):
+        values = json.loads(self._bytes("args.json"))["values"]
+        json_vectors = {
+            "gemini-cli.mcp.json": _standard_mcp_fragment("gemini-cli", values),
+            "antigravity.mcp.json": _standard_mcp_fragment("antigravity", values),
+            "cursor.mcp.json": _standard_mcp_fragment("cursor", values),
+            "pi.mcp.json": _standard_mcp_fragment("pi", values),
+            "opencode.mcp.json": _opencode_mcp_fragment(values, "v1"),
+            "opencode.v2.mcp.json": _opencode_mcp_fragment(values, "v2"),
+        }
+        for fname, expected_doc in json_vectors.items():
+            with self.subTest(name=fname):
+                raw = self._bytes(fname)
+                self.assertEqual(raw, _canonical(expected_doc))
+                self.assertEqual(json.loads(raw.decode("utf-8")), expected_doc)
+
+        codex_raw = self._bytes("codex.mcp.toml").decode("utf-8")
+        parsed_codex = tomllib.loads(codex_raw)
+        self.assertEqual(
+            parsed_codex,
+            {
+                "mcp_servers": {
+                    "rsiagent": {
+                        "command": "rsia",
+                        "args": _bridge_args("codex", values),
+                    }
+                }
+            },
+        )
 
     def test_every_hook_command_splits_back_into_its_arguments(self):
         values = json.loads(self._bytes("args.json"))["values"]
@@ -396,6 +461,162 @@ class CompilerDerivationVectorTests(unittest.TestCase):
         self.assertEqual(expected["compiler"], compiler)
         self.assertEqual(expected["derived"], derived)
         self.assertEqual(expected["private_input_v2"], private_input_v2)
+
+
+class AuthenticatedBundleV4VectorTests(unittest.TestCase):
+    """Independent pure-Python verification for conformance-vectors/authenticated-bundle-v4/ (plan2:A1-18)."""
+
+    def _bytes(self, name):
+        return (ROOT / AUTHENTICATED_BUNDLE_V4 / name).read_bytes()
+
+    @staticmethod
+    def _compact(obj):
+        return json.dumps(obj, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+    @staticmethod
+    def _jcs(obj):
+        return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+    @staticmethod
+    def _sha256(data):
+        return hashlib.sha256(data).hexdigest()
+
+    @staticmethod
+    def _unsigned_bundle_digest(bundle):
+        unsigned = dict(bundle)
+        unsigned["digest"] = ""
+        return hashlib.sha256(
+            json.dumps(unsigned, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        ).hexdigest()
+
+    def test_the_directory_holds_exactly_the_pinned_files(self):
+        found = {path.name for path in (ROOT / AUTHENTICATED_BUNDLE_V4).iterdir()}
+        self.assertEqual(found, set(AUTHENTICATED_BUNDLE_V4_SHA256))
+        for name, digest in AUTHENTICATED_BUNDLE_V4_SHA256.items():
+            with self.subTest(name=name):
+                self.assertEqual(self._sha256(self._bytes(name)), digest)
+
+    def test_every_v4_credential_vector_recomputes_independently(self):
+        for name in sorted(AUTHENTICATED_BUNDLE_V4_SHA256):
+            with self.subTest(name=name):
+                raw = self._bytes(name)
+                vector = json.loads(raw)
+                self.assertEqual(raw, _canonical(vector))
+                self.assertEqual(vector["anchor"], "plan2:A1-18")
+
+                cred = vector["credential"]
+                expected = vector["expected"]
+                self.assertEqual(
+                    list(cred.keys()),
+                    [
+                        "id",
+                        "schema_version",
+                        "bundle",
+                        "input",
+                        "binding",
+                        "original_baseline",
+                        "original_parent",
+                    ],
+                )
+                self.assertEqual(cred["schema_version"], "rsia.authenticated_bundle.v4")
+
+                baseline = cred["original_baseline"]
+                self.assertEqual(baseline["schema_version"], "rsia.frozen_compiler_profile.v2")
+                baseline_digest = self._sha256(self._compact(baseline))
+                self.assertEqual(baseline_digest, expected["baseline_digest"])
+
+                parent = cred["original_parent"]
+                if parent["authority"] == "empty_root":
+                    root = parent["root"]
+                    self.assertEqual(root["schema_version"], "rsia.empty_root_authorization.v1")
+                    self.assertEqual(root["profile_digest"], baseline_digest)
+                    parent_digest = self._sha256(self._compact(root))
+                else:
+                    self.assertEqual(parent["authority"], "approved_release")
+                    parent_bundle = parent["bundle"]
+                    self.assertIn(
+                        parent_bundle["schema_version"],
+                        ("rsia.resolved_bundle.v3", "rsia.resolved_bundle.v4"),
+                    )
+                    expected_parent_origins = (
+                        8 if parent_bundle["schema_version"] == "rsia.resolved_bundle.v3" else 9
+                    )
+                    self.assertEqual(len(parent_bundle["origins"]), expected_parent_origins)
+                    recomputed_parent = self._unsigned_bundle_digest(parent_bundle)
+                    self.assertEqual(recomputed_parent, parent_bundle["digest"])
+                    parent_digest = parent_bundle["digest"]
+                self.assertEqual(parent_digest, expected["parent_digest"])
+
+                bundle = cred["bundle"]
+                self.assertEqual(
+                    list(bundle.keys()),
+                    [
+                        "schema_version",
+                        "compiler_version",
+                        "profile_id",
+                        "parent_digest",
+                        "baseline_digest",
+                        "skill",
+                        "improver",
+                        "memory_policy",
+                        "origins",
+                        "digest",
+                    ],
+                )
+                self.assertEqual(bundle["schema_version"], "rsia.resolved_bundle.v4")
+                self.assertEqual(bundle["compiler_version"], "rsia.bundle_compiler.v4")
+                self.assertEqual(bundle["baseline_digest"], baseline_digest)
+                self.assertEqual(bundle["parent_digest"], parent_digest)
+                self.assertEqual(len(bundle["origins"]), 9)
+                self.assertEqual(bundle["origins"][-1]["field"], "memory_policy")
+                if bundle["memory_policy"] is None:
+                    policy_digest = None
+                    ninth_value_digest = self._sha256(b"null")
+                else:
+                    policy_digest = self._sha256(self._jcs(bundle["memory_policy"]))
+                    ninth_value_digest = policy_digest
+                self.assertEqual(policy_digest, expected["memory_policy_digest"])
+                self.assertEqual(bundle["origins"][-1]["value_digest"], ninth_value_digest)
+
+                bundle_digest = self._unsigned_bundle_digest(bundle)
+                self.assertEqual(bundle_digest, bundle["digest"])
+                self.assertEqual(bundle_digest, expected["bundle_digest"])
+
+                candidate_id = vector["candidate_id"]
+                if candidate_id is None:
+                    expected_id = f"formal-bundle-{bundle_digest}"
+                else:
+                    suffix = self._sha256(candidate_id.encode("utf-8"))[:32]
+                    expected_id = f"formal-bundle-{bundle_digest}-{suffix}"
+                self.assertEqual(cred["id"], expected_id)
+                self.assertEqual(cred["id"], expected["credential_id"])
+                self.assertLessEqual(len(cred["id"]), 111)
+                self.assertRegex(
+                    cred["id"],
+                    r"^formal-bundle-[0-9a-f]{64}(-[0-9a-f]{32})?\Z",
+                )
+
+                binding = cred["binding"]
+                self.assertEqual(binding["schema_version"], "rsia.formal_compiler_input_binding.v3")
+                closure = binding["closure"]
+                closure_digest = self._sha256(self._compact([closure["nodes"], closure["edges"]]))
+                self.assertEqual(closure_digest, closure["digest"])
+                self.assertEqual(closure_digest, expected["closure_digest"])
+
+                unsigned_binding = dict(binding)
+                unsigned_binding["binding_digest"] = ""
+                binding_digest = self._sha256(self._compact(unsigned_binding))
+                self.assertEqual(binding_digest, binding["binding_digest"])
+                self.assertEqual(binding_digest, expected["binding_digest"])
+
+                comp_input = cred["input"]
+                self.assertEqual(comp_input["profile"]["id"], bundle["profile_id"])
+                self.assertEqual(comp_input["profile"]["baseline_digest"], baseline_digest)
+                self.assertEqual(comp_input["profile"]["parent_digest"], parent_digest)
+                self.assertEqual(comp_input["environment_digest"], baseline["environment_digest"])
+                self.assertEqual(comp_input["revoke_watermark"], binding["watermark"][0])
+                self.assertEqual(comp_input["search_parent"], bundle["skill"])
+                self.assertEqual(comp_input["search_parent_strategy"], bundle["improver"])
 
 
 if __name__ == "__main__":

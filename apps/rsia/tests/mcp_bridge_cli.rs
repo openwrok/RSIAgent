@@ -245,6 +245,8 @@ async fn mcp_bridge_cli_covers_exit_codes_0_and_2_to_7_without_data_dir_or_write
     assert!(!stderr_env.contains(BRIDGE_AGENT_TOKEN));
 
     // Exit 2: missing --tool, unknown --tool, bad token permissions.
+    // MT-06(7): capture process table before/after EVERY exit class (2..=7) to
+    // prove zero new `rsia serve` processes are ever spawned by `rsia mcp-bridge`.
     for args in [
         vec![
             "mcp-bridge".into(),
@@ -272,6 +274,7 @@ async fn mcp_bridge_cli_covers_exit_codes_0_and_2_to_7_without_data_dir_or_write
             bad_mode_tok.to_string_lossy().into_owned(),
         ],
     ] {
+        let before_serve_pids = snapshot_rsia_serve_pids();
         let out = Command::new(rsia_bin())
             .current_dir(work_dir.path())
             .args(&args)
@@ -280,6 +283,7 @@ async fn mcp_bridge_cli_covers_exit_codes_0_and_2_to_7_without_data_dir_or_write
             .expect("spawn exit 2 case");
         assert_eq!(out.status.code(), Some(2), "args {args:?} must exit 2");
         assert!(!String::from_utf8_lossy(&out.stderr).contains(BRIDGE_AGENT_TOKEN));
+        assert_no_new_rsia_serve_pids(&before_serve_pids, "exit 2");
     }
 
     // Exit 3: unreachable loopback port.
@@ -287,6 +291,7 @@ async fn mcp_bridge_cli_covers_exit_codes_0_and_2_to_7_without_data_dir_or_write
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         l.local_addr().unwrap().port()
     };
+    let before_serve_pids = snapshot_rsia_serve_pids();
     let out_3 = Command::new(rsia_bin())
         .current_dir(work_dir.path())
         .args([
@@ -303,11 +308,13 @@ async fn mcp_bridge_cli_covers_exit_codes_0_and_2_to_7_without_data_dir_or_write
         .expect("spawn exit 3 case");
     assert_eq!(out_3.status.code(), Some(3));
     assert!(!String::from_utf8_lossy(&out_3.stderr).contains(BRIDGE_AGENT_TOKEN));
+    assert_no_new_rsia_serve_pids(&before_serve_pids, "exit 3");
 
     // Exit 4: version mismatch on /v2/health.
     let mut bad_cfg = HealthServerConfig::matching();
     bad_cfg.version = "0.0.0-mismatch".into();
     let (ep_bad_ver, h_bad_ver) = spawn_health_server(bad_cfg).await;
+    let before_serve_pids = snapshot_rsia_serve_pids();
     let out_4 = Command::new(rsia_bin())
         .current_dir(work_dir.path())
         .args([
@@ -324,9 +331,11 @@ async fn mcp_bridge_cli_covers_exit_codes_0_and_2_to_7_without_data_dir_or_write
         .expect("spawn exit 4 case");
     h_bad_ver.abort();
     assert_eq!(out_4.status.code(), Some(4));
+    assert_no_new_rsia_serve_pids(&before_serve_pids, "exit 4");
 
     // Exit 5: localhost endpoint rejected BEFORE reading missing token file.
     let missing_tok = tok_dir.path().join("absent.tok");
+    let before_serve_pids = snapshot_rsia_serve_pids();
     let out_5 = Command::new(rsia_bin())
         .current_dir(work_dir.path())
         .args([
@@ -342,9 +351,11 @@ async fn mcp_bridge_cli_covers_exit_codes_0_and_2_to_7_without_data_dir_or_write
         .output()
         .expect("spawn exit 5 case");
     assert_eq!(out_5.status.code(), Some(5));
+    assert_no_new_rsia_serve_pids(&before_serve_pids, "exit 5");
 
     // Exit 6: rejected bearer token and non-mcp_bridge ingress agent.
     for (tok_file, secret) in [(&wrong_tok, WRONG_TOKEN), (&http_tok, HTTP_AGENT_TOKEN)] {
+        let before_serve_pids = snapshot_rsia_serve_pids();
         let out_6 = Command::new(rsia_bin())
             .current_dir(work_dir.path())
             .args([
@@ -361,9 +372,11 @@ async fn mcp_bridge_cli_covers_exit_codes_0_and_2_to_7_without_data_dir_or_write
             .expect("spawn exit 6 case");
         assert_eq!(out_6.status.code(), Some(6));
         assert!(!String::from_utf8_lossy(&out_6.stderr).contains(secret));
+        assert_no_new_rsia_serve_pids(&before_serve_pids, "exit 6");
     }
 
     // Exit 7: --bank-id with memory_banks == null (pre-A-1) -> exit 7.
+    let before_serve_pids = snapshot_rsia_serve_pids();
     let out_7 = Command::new(rsia_bin())
         .current_dir(work_dir.path())
         .args([
@@ -381,6 +394,7 @@ async fn mcp_bridge_cli_covers_exit_codes_0_and_2_to_7_without_data_dir_or_write
         .output()
         .expect("spawn exit 7 case");
     assert_eq!(out_7.status.code(), Some(7));
+    assert_no_new_rsia_serve_pids(&before_serve_pids, "exit 7");
 
     // Zero files created or modified in work_dir or tok_dir (MT-05).
     assert_eq!(dir_snapshot(work_dir.path()), before_work);
@@ -629,4 +643,93 @@ async fn mcp_bridge_cli_keeps_zero_data_dir_or_token_fds_open_and_rejects_token_
     assert_eq!(status.code(), Some(0));
     assert_eq!(dir_snapshot(tok_dir.path()), before_tok);
     handle.abort();
+}
+
+/// Returns `true` when an argv command line launches the `rsia` binary in
+/// `serve` mode (used by MT-06(7) to assert zero newly spawned `rsia serve`
+/// processes across all 6 bridge startup failure exit codes).
+fn is_rsia_serve_cmdline(args: &str) -> bool {
+    let mut parts = args.split_whitespace();
+    let Some(argv0) = parts.next() else {
+        return false;
+    };
+    let basename = Path::new(argv0)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(argv0);
+    if basename != "rsia" {
+        return false;
+    }
+    matches!(parts.next(), Some("serve"))
+}
+
+fn snapshot_rsia_serve_pids() -> std::collections::BTreeSet<u32> {
+    let mut pids = std::collections::BTreeSet::new();
+    #[cfg(target_os = "linux")]
+    if let Ok(entries) = fs::read_dir("/proc") {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(pid) = name.to_str().and_then(|s| s.parse::<u32>().ok()) else {
+                continue;
+            };
+            if let Ok(raw) = fs::read(entry.path().join("cmdline")) {
+                let joined = raw
+                    .split(|b| *b == 0)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| String::from_utf8_lossy(s))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if is_rsia_serve_cmdline(&joined) {
+                    pids.insert(pid);
+                }
+            }
+        }
+        return pids;
+    }
+    let out = Command::new("ps")
+        .args(["-axo", "pid=,args="])
+        .stdin(Stdio::null())
+        .output()
+        .expect("ps process table snapshot for MT-06(7)");
+    assert!(
+        out.status.success(),
+        "ps failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let trimmed = line.trim();
+        let Some((pid_str, args)) = trimmed.split_once(char::is_whitespace) else {
+            continue;
+        };
+        if let Ok(pid) = pid_str.trim().parse::<u32>()
+            && is_rsia_serve_cmdline(args.trim())
+        {
+            pids.insert(pid);
+        }
+    }
+    pids
+}
+
+fn assert_no_new_rsia_serve_pids(before: &std::collections::BTreeSet<u32>, label: &str) {
+    let after = snapshot_rsia_serve_pids();
+    let spawned: Vec<u32> = after.difference(before).copied().collect();
+    assert!(
+        spawned.is_empty(),
+        "MT-06(7) ({label}): rsia mcp-bridge must never spawn rsia serve, found new PIDs: {spawned:?}"
+    );
+}
+
+#[test]
+fn mt06_item7_process_table_scanner_detects_rsia_serve_and_ignores_mcp_bridge() {
+    assert!(is_rsia_serve_cmdline(
+        "/workspace/target/debug/rsia serve --bind 127.0.0.1:0 --data /tmp/db"
+    ));
+    assert!(is_rsia_serve_cmdline("rsia serve --bind 127.0.0.1:7788"));
+    assert!(!is_rsia_serve_cmdline(
+        "/workspace/target/debug/rsia mcp-bridge --tool claude-code --endpoint http://127.0.0.1:7788"
+    ));
+    assert!(!is_rsia_serve_cmdline(
+        "cargo test --test mcp_bridge_cli rsia serve"
+    ));
+    assert!(!is_rsia_serve_cmdline(""));
 }

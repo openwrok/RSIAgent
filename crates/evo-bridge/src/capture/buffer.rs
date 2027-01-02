@@ -4,8 +4,9 @@
 //! plan2:RV-80).
 
 use crate::capture::convert::{
-    BufferEvent, CaptureError, Outcome, TraceEvent, convert_claude_code_hook,
-    convert_generic_hook_event,
+    BufferEvent, CaptureError, Outcome, TraceEvent, convert_antigravity_hook,
+    convert_claude_code_hook, convert_codex_hook, convert_generic_hook_event,
+    convert_opencode_hook, convert_pi_hook_event,
 };
 use crate::capture::normalize::{
     DEFAULT_EVENT_CONTENT_MAX_BYTES, redact_and_truncate_event, truncate_utf8_bytes,
@@ -678,8 +679,18 @@ pub fn run_event_phase(
 ) -> Result<EventAppendOutcome, CaptureError> {
     let converted = match tool {
         Tool::ClaudeCode => convert_claude_code_hook(raw_stdin)?,
-        Tool::Generic | Tool::Pi => convert_generic_hook_event(raw_stdin)?.1,
-        _ => return Err(CaptureError::PayloadSchemaChanged),
+        Tool::Codex => convert_codex_hook(raw_stdin)?,
+        Tool::Antigravity => convert_antigravity_hook(raw_stdin)?,
+        Tool::OpenCode => convert_opencode_hook(raw_stdin)?,
+        Tool::Pi => {
+            let (phase, payload) = convert_pi_hook_event(raw_stdin)?;
+            if phase != CapturePhase::Event {
+                return Err(CaptureError::PayloadSchemaChanged);
+            }
+            payload
+        }
+        Tool::Generic => convert_generic_hook_event(raw_stdin)?.1,
+        Tool::GeminiCli | Tool::Cursor => return Err(CaptureError::PayloadSchemaChanged),
     };
     let sid = scope::derive_session_id(tool, &converted.host_session_id)
         .map_err(|_| CaptureError::InvalidArgument("invalid_session_id"))?;
