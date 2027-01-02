@@ -13,8 +13,8 @@
 //! snapshot directory and its empty `rsia.revoke_delta.v1` file.
 
 use crate::lifecycle::{
-    BACKUP_SCHEMA, BackupFileEntry, BackupManifest, BackupMigrationEntry, BackupWatermarkEntry,
-    backup_identity, check_backup_ancestors, create_backup_dir, file_entry, hex,
+    BackupFileEntry, BackupManifest, BackupMigrationEntry, BackupWatermarkEntry, backup_identity,
+    backup_schema_for_migrations, check_backup_ancestors, create_backup_dir, file_entry, hex,
     is_unopened_wal_database, publish_backup_directory, sync_directory, sync_file,
     verify_backup_members, write_backup_member,
 };
@@ -521,7 +521,7 @@ async fn run_upgrade_snapshot_inner(
     blobs.sort_by(|left, right| left.path.cmp(&right.path));
 
     let manifest = BackupManifest {
-        schema_version: BACKUP_SCHEMA.into(),
+        schema_version: backup_schema_for_migrations(&migrations).into(),
         complete: true,
         database,
         blobs,

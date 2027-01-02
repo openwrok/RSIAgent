@@ -12,7 +12,8 @@ use evo_engine::broker::{BrokerConfig, ModelTransport, PersistentModelBroker};
 use evo_engine::model::{FormalTaskRequest, ModelExecutionProvenance, ModelPort, ModelResponse};
 use evo_engine::routed_transport::RoutedServiceTransport;
 use evo_engine::service_registration::{
-    ServiceRegisterRequest, parse_service_register_request, registration_record,
+    BoundedChatSmokeTransport, ServiceRegisterRequest, SmokeOutcome, SmokeRequestSpec,
+    SmokeTransport, parse_service_register_request, registration_record, smoke_request_spec,
     transport_code_digest,
 };
 use evo_engine::streaming_evaluator::{BrokerTaskView, ExecutionSide};
@@ -44,7 +45,11 @@ struct Fixture {
 
 impl Fixture {
     fn new(reply: Reply) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        Self::new_on("127.0.0.1:0", reply).unwrap()
+    }
+
+    fn new_on(bind_addr: &str, reply: Reply) -> std::io::Result<Self> {
+        let listener = TcpListener::bind(bind_addr)?;
         let endpoint = format!(
             "http://{}/v1/chat/completions",
             listener.local_addr().unwrap()
@@ -93,7 +98,7 @@ impl Fixture {
                 );
             }
         });
-        Self { endpoint, requests }
+        Ok(Self { endpoint, requests })
     }
 
     fn count(&self) -> usize {
@@ -683,4 +688,286 @@ async fn empty_null_and_missing_content_remain_refused_for_routed_transport() {
     let calls = calls(&store).await;
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].actual_cost_micros, Some(10));
+}
+
+struct FakeProxy {
+    url: String,
+    requests: Arc<Mutex<Vec<String>>>,
+}
+
+impl FakeProxy {
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else {
+                    break;
+                };
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                let mut bytes = Vec::new();
+                let mut buffer = [0; 4096];
+                loop {
+                    match stream.read(&mut buffer) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            bytes.extend_from_slice(&buffer[..n]);
+                            if bytes.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let first_line = String::from_utf8_lossy(&bytes)
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_owned();
+                seen.lock().unwrap().push(first_line);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+                let _ = stream.flush();
+            }
+        });
+        Self { url, requests }
+    }
+
+    fn requests(&self) -> Vec<String> {
+        self.requests.lock().unwrap().clone()
+    }
+}
+
+fn smoke_spec_for(endpoint: &str) -> SmokeRequestSpec {
+    let payload = json!({
+        "request_key": "register-proxy-test",
+        "service_id": "service-proxy",
+        "protocol": "chat_completions_nonstream_v1",
+        "endpoint": "https://provider.example.invalid/v1/chat/completions",
+        "model": "fixture-model",
+        "credential_kind": "console_api_key",
+        "credential_environment_key": "EXAMPLE_API_KEY",
+        "credential_principal": "fixture-account",
+        "max_output_tokens": 64,
+        "timeout_ms": 5_000,
+        "price": {
+            "currency": "USD",
+            "input_micros_per_mtok": 1_500_000,
+            "output_micros_per_mtok": 2_000_000,
+        },
+        "sampling_support": ["temperature_zero_v1", "vendor_default_v1"],
+        "declared_default_effort": null,
+        "parent_billing_scope": "parent-1",
+    });
+    let parsed = parse_service_register_request(&payload).unwrap();
+    let mut spec = smoke_request_spec("ns-a", &parsed).unwrap();
+    spec.endpoint = endpoint.to_owned();
+    spec
+}
+
+#[tokio::test]
+async fn loopback_requests_bypass_configured_proxies_and_deliver_zero_proxy_requests() {
+    const CHILD_V4_ENV: &str = "RSIA_TEST_BOUNDED_CHAT_LOOPBACK_NO_PROXY_V4";
+    const CHILD_V6_ENV: &str = "RSIA_TEST_BOUNDED_CHAT_LOOPBACK_NO_PROXY_V6";
+
+    if let Ok(v4_endpoint) = std::env::var(CHILD_V4_ENV) {
+        let transport_v4 = transport(&registration(&v4_endpoint)).unwrap();
+        let req_v4 = request(transport_v4.model_digest());
+        let (_dir_v4, _store_v4, broker_v4) = broker(transport_v4, 10 * CAP).await;
+        let resp_v4 = broker_v4.dispatch(req_v4).await.unwrap();
+        assert!(
+            matches!(resp_v4, ModelResponse::Completed { ref output, .. } if output == "fixture output"),
+            "127.0.0.1 routed dispatch must bypass HTTP_PROXY: {resp_v4:?}"
+        );
+
+        if let Ok(v6_endpoint) = std::env::var(CHILD_V6_ENV) {
+            let transport_v6 = transport(&registration(&v6_endpoint)).unwrap();
+            let req_v6 = request(transport_v6.model_digest());
+            let (_dir_v6, _store_v6, broker_v6) = broker(transport_v6, 10 * CAP).await;
+            let resp_v6 = broker_v6.dispatch(req_v6).await.unwrap();
+            assert!(
+                matches!(resp_v6, ModelResponse::Completed { ref output, .. } if output == "fixture output"),
+                "[::1] routed dispatch must bypass HTTP_PROXY: {resp_v6:?}"
+            );
+        }
+
+        let smoke =
+            BoundedChatSmokeTransport::with_credential_lookup(|_| Some("smoke-secret".into()));
+        let shorthand_endpoint = v4_endpoint.replace("127.0.0.1", "127.1");
+        let shorthand_outcome = smoke.send(&smoke_spec_for(&shorthand_endpoint)).await;
+        assert!(
+            matches!(shorthand_outcome, SmokeOutcome::Passed(_)),
+            "127.1 normalized loopback bounded chat call must bypass HTTP_PROXY: {shorthand_outcome:?}"
+        );
+
+        let closed_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_port = closed_listener.local_addr().unwrap().port();
+        drop(closed_listener);
+        let https_loopback = format!("https://127.0.0.1:{closed_port}/v1/chat/completions");
+        let https_outcome = smoke.send(&smoke_spec_for(&https_loopback)).await;
+        assert!(
+            matches!(https_outcome, SmokeOutcome::Uncertain),
+            "closed https loopback port must fail directly without proxy: {https_outcome:?}"
+        );
+        return;
+    }
+
+    let proxy = FakeProxy::start();
+    let fixture_v4 = Fixture::new(Reply::Json(answer("fixture-model", "stop")));
+    let fixture_v6 = Fixture::new_on("[::1]:0", Reply::Json(answer("fixture-model", "stop"))).ok();
+
+    let proxy_url = proxy.url.clone();
+    let v4_endpoint = fixture_v4.endpoint.clone();
+    let v6_endpoint = fixture_v6.as_ref().map(|f| f.endpoint.clone());
+    let output = tokio::task::spawn_blocking(move || {
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "--exact",
+            "loopback_requests_bypass_configured_proxies_and_deliver_zero_proxy_requests",
+            "--nocapture",
+        ])
+        .env_remove("NO_PROXY")
+        .env_remove("no_proxy")
+        .env("HTTP_PROXY", &proxy_url)
+        .env("HTTPS_PROXY", &proxy_url)
+        .env("ALL_PROXY", &proxy_url)
+        .env("http_proxy", &proxy_url)
+        .env("https_proxy", &proxy_url)
+        .env("all_proxy", &proxy_url)
+        .env(CHILD_V4_ENV, &v4_endpoint);
+        if let Some(ep) = v6_endpoint {
+            cmd.env(CHILD_V6_ENV, ep);
+        }
+        cmd.output().expect("spawn loopback no-proxy child test")
+    })
+    .await
+    .unwrap();
+
+    assert!(
+        output.status.success(),
+        "loopback child failed under proxy env vars:\nstdout:\n{}\nstderr:\n{}\nproxy_requests:\n{:?}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+        proxy.requests()
+    );
+    assert_eq!(fixture_v4.count(), 2);
+    if let Some(fixture_v6) = fixture_v6 {
+        assert_eq!(fixture_v6.count(), 1);
+    }
+    assert!(
+        proxy.requests().is_empty(),
+        "fake proxy must receive 0 requests for loopback endpoints, saw: {:?}",
+        proxy.requests()
+    );
+}
+
+#[tokio::test]
+async fn external_endpoints_continue_using_configured_proxies() {
+    const CHILD_ENV: &str = "RSIA_TEST_BOUNDED_CHAT_EXTERNAL_PROXY_CHILD";
+
+    if std::env::var_os(CHILD_ENV).is_some() {
+        let smoke =
+            BoundedChatSmokeTransport::with_credential_lookup(|_| Some("smoke-secret".into()));
+        let http_outcome = smoke
+            .send(&smoke_spec_for(
+                "http://198.51.100.1:18080/v1/chat/completions",
+            ))
+            .await;
+        assert!(
+            matches!(http_outcome, SmokeOutcome::Uncertain),
+            "proxied external HTTP 502 must resolve as Uncertain: {http_outcome:?}"
+        );
+        let https_outcome = smoke
+            .send(&smoke_spec_for(
+                "https://provider.example.invalid:8443/v1/chat/completions",
+            ))
+            .await;
+        assert!(
+            matches!(https_outcome, SmokeOutcome::Uncertain),
+            "proxied external HTTPS 502 must resolve as Uncertain: {https_outcome:?}"
+        );
+        for non_loopback in [
+            "http://0.0.0.0:1/v1/chat/completions",
+            "http://[::]:1/v1/chat/completions",
+            "http://localhost:18080/v1/chat/completions",
+            "http://model.localhost:18080/v1/chat/completions",
+        ] {
+            let outcome = smoke.send(&smoke_spec_for(non_loopback)).await;
+            assert!(
+                matches!(outcome, SmokeOutcome::Uncertain),
+                "proxied non-loopback endpoint {non_loopback} must resolve as Uncertain: {outcome:?}"
+            );
+        }
+        return;
+    }
+
+    let proxy = FakeProxy::start();
+    let proxy_url = proxy.url.clone();
+    let output = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "external_endpoints_continue_using_configured_proxies",
+                "--nocapture",
+            ])
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy")
+            .env("HTTP_PROXY", &proxy_url)
+            .env("HTTPS_PROXY", &proxy_url)
+            .env("ALL_PROXY", &proxy_url)
+            .env("http_proxy", &proxy_url)
+            .env("https_proxy", &proxy_url)
+            .env("all_proxy", &proxy_url)
+            .env(CHILD_ENV, "1")
+            .output()
+            .expect("spawn external proxy child test")
+    })
+    .await
+    .unwrap();
+
+    assert!(
+        output.status.success(),
+        "external proxy child failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let seen = proxy.requests();
+    assert_eq!(
+        seen.len(),
+        6,
+        "external, unspecified, and localhost endpoints must continue honoring configured proxies, saw: {seen:?}"
+    );
+    assert!(
+        seen[0].starts_with("POST http://198.51.100.1:18080/v1/chat/completions "),
+        "unexpected external HTTP proxy request line: {:?}",
+        seen[0]
+    );
+    assert!(
+        seen[1].starts_with("CONNECT provider.example.invalid:8443 "),
+        "unexpected external HTTPS proxy request line: {:?}",
+        seen[1]
+    );
+    assert!(
+        seen[2].starts_with("POST http://0.0.0.0:1/v1/chat/completions "),
+        "unexpected 0.0.0.0 proxy request line: {:?}",
+        seen[2]
+    );
+    assert!(
+        seen[3].starts_with("POST http://[::]:1/v1/chat/completions "),
+        "unexpected [::] proxy request line: {:?}",
+        seen[3]
+    );
+    assert!(
+        seen[4].starts_with("POST http://localhost:18080/v1/chat/completions "),
+        "unexpected localhost proxy request line: {:?}",
+        seen[4]
+    );
+    assert!(
+        seen[5].starts_with("POST http://model.localhost:18080/v1/chat/completions "),
+        "unexpected model.localhost proxy request line: {:?}",
+        seen[5]
+    );
 }
