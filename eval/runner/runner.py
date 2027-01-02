@@ -3823,6 +3823,81 @@ class TwoArmRunner:
         assert isinstance(led_inst, str)
         return rec_fn, kb_fn, ids_fn, led_inst
 
+    @staticmethod
+    def _outcome_row_has_zero_spend_and_tokens(row: Mapping[str, Any] | None) -> bool:
+        """Return True iff `row` is a mapping whose cost and all token/usage counters are exact integer 0."""
+        if not isinstance(row, Mapping):
+            return False
+        for req_key in ("cost_usd_micros", "input_tokens", "output_tokens"):
+            val = row.get(req_key)
+            if type(val) is not int or val != 0:
+                return False
+        for opt_key in (
+            "usage_incomplete_requests",
+            "over_reserve_requests",
+            "unclassified_usage_requests",
+        ):
+            if opt_key in row and row[opt_key] is not None:
+                val = row[opt_key]
+                if type(val) is not int or val != 0:
+                    return False
+        if "usage_by_category" in row and row["usage_by_category"] is not None:
+            ubc = row["usage_by_category"]
+            if not isinstance(ubc, Mapping):
+                return False
+            for v in ubc.values():
+                if type(v) is not int or v != 0:
+                    return False
+        return True
+
+    def _verify_completed_arm_attempt_binding(
+        self,
+        *,
+        aid: str,
+        outcome_row: Mapping[str, Any] | None,
+        instances_parent: Path,
+        expected_ksha: str,
+        dispatch_recorded_ids: frozenset[str],
+        related_aids: Sequence[str] = (),
+    ) -> str:
+        """Unified completed-arm verification used across manifest recovery, outcome preflight, and manifest preflight.
+
+        - If `aid` has a recorded dispatch in `dispatch_recorded_ids`: verify
+          ledger binding and on-disk `kernel_attempt.json` as usual.
+        - If `aid` has ZERO dispatches (not even a WAL `begin`): allow ONLY when
+          the outcome row's cost and every token/usage counter are 0 (or, for an
+          exhausted `infra_failure` row, a related prior attempt has a recorded
+          dispatch) AND ledger binding + directory + `kernel_attempt.json` all
+          exist and match. Any non-zero cost/token or missing/mismatched binding,
+          directory, or record fails closed with `PreDispatchCheckError`.
+        """
+        has_dispatch = aid in dispatch_recorded_ids
+        verified_ksha = self._verify_prior_used_attempt_kernel_digest(
+            aid=aid,
+            instances_parent=instances_parent,
+            expected_ksha=expected_ksha,
+            has_dispatch=has_dispatch,
+            has_exposure_or_outcome=True,
+        )
+        if not has_dispatch:
+            if not isinstance(outcome_row, Mapping):
+                raise PreDispatchCheckError(
+                    f"resume refused: completed attempt {aid!r} has zero dispatches in dispatch ledger "
+                    "and no matching outcome row"
+                )
+            is_infra = str(outcome_row.get("invalid_reason") or "") == "infra_failure"
+            has_related_dispatch = is_infra and any(
+                a in dispatch_recorded_ids for a in related_aids
+            )
+            if not has_related_dispatch and not self._outcome_row_has_zero_spend_and_tokens(
+                outcome_row
+            ):
+                raise PreDispatchCheckError(
+                    f"resume refused: completed attempt {aid!r} has zero dispatches in dispatch ledger "
+                    "but non-zero spend or token counters in outcome row"
+                )
+        return verified_ksha
+
     def _verify_prior_used_attempt_kernel_digest(
         self,
         *,
@@ -3831,15 +3906,12 @@ class TwoArmRunner:
         expected_ksha: str,
         has_dispatch: bool = True,
         has_exposure_or_outcome: bool = False,
-        require_dispatch: bool = False,
     ) -> str:
         """Mutually verify `<instances_parent>/<aid>/kernel_attempt.json` AND dispatch ledger WAL against `expected_ksha`.
 
         Fails closed with `PreDispatchCheckError` whenever:
           - the dispatch ledger WAL lacks a matching `kernel_attempt` binding
             (`ledger_instance_id` and `kernel_binary_sha256`),
-          - `require_dispatch=True` (completed arm) and the ledger has no
-            recorded dispatch for `aid`,
           - `kernel_attempt.json` exists on disk (regardless of dispatch count)
             and is corrupt, a symlink, or disagrees with the ledger binding,
           - `instances/<aid>` is a symlink or non-directory, or
@@ -3876,10 +3948,6 @@ class TwoArmRunner:
                 f"resume refused: prior used attempt {aid!r} dispatch ledger kernel_binary_sha256 "
                 f"({b_ksha!r}) does not match current VerifiedKernelHandle ({expected_ksha!r})"
             )
-        if require_dispatch and not has_dispatch:
-            raise PreDispatchCheckError(
-                f"resume refused: completed attempt {aid!r} has no recorded dispatch in dispatch ledger"
-            )
         rb = _active_rsia_backend()
         inst_dir = instances_parent / aid
         if os.path.islink(inst_dir) or (os.path.lexists(inst_dir) and not os.path.isdir(inst_dir)):
@@ -3892,7 +3960,6 @@ class TwoArmRunner:
             not os.path.lexists(rec_path)
             and not has_dispatch
             and not has_exposure_or_outcome
-            and not require_dispatch
         ):
             _LOGGER.warning(
                 "resume: prior ledger-bound attempt %s has zero dispatches, exposure, or outcome "
@@ -4038,16 +4105,13 @@ class TwoArmRunner:
                     )
                     rec_entry["backend_pid"] = None
                 elif aid == final_aid and expected_ksha is not None:
-                    is_infra = str(row.get("invalid_reason") or "") == "infra_failure"
-                    rec_entry["kernel_binary_sha256"] = self._verify_prior_used_attempt_kernel_digest(
+                    rec_entry["kernel_binary_sha256"] = self._verify_completed_arm_attempt_binding(
                         aid=final_aid,
+                        outcome_row=row,
                         instances_parent=eff_instances_parent,
                         expected_ksha=expected_ksha,
-                        has_dispatch=(final_aid in eff_dispatch_ids),
-                        has_exposure_or_outcome=(
-                            (final_aid in existing_exposure_ids) if is_infra else True
-                        ),
-                        require_dispatch=(not is_infra),
+                        dispatch_recorded_ids=eff_dispatch_ids,
+                        related_aids=tuple(a for _att, a in matched_attempts),
                     )
                 elif aid == final_aid and "kernel_binary_sha256" in row:
                     rec_entry["kernel_binary_sha256"] = row.get("kernel_binary_sha256")
@@ -4188,18 +4252,12 @@ class TwoArmRunner:
                 plan_keys.add(key)
             existing_rows, existing_keys = self._load_existing_outcome_rows_strict()
             manifest_entries = self._load_existing_transcript_manifest_strict()
-            existing_outcome_aids = frozenset(
-                str(r.get("arm_run_id", ""))
+            existing_rows_by_aid: dict[str, Mapping[str, Any]] = {
+                str(r["arm_run_id"]): r
                 for r in existing_rows
                 if isinstance(r.get("arm_run_id"), str) and r.get("arm_run_id")
-            )
-            infra_outcome_aids = frozenset(
-                str(r.get("arm_run_id", ""))
-                for r in existing_rows
-                if isinstance(r.get("arm_run_id"), str)
-                and r.get("arm_run_id")
-                and str(r.get("invalid_reason") or "") == "infra_failure"
-            )
+            }
+            existing_outcome_aids = frozenset(existing_rows_by_aid)
             expected_ksha: str | None = (
                 _kernel_handle_prop(self.kernel_handle, "binary_sha256")
                 if self.kernel_handle is not None
@@ -4280,17 +4338,14 @@ class TwoArmRunner:
                             f"resume refused: prior outcomes.jsonl row[{idx}] arm_run_id "
                             f"({final_aid!r}) does not match any derived attempt for ({cid!r}, {arm!r}, {ridx})"
                         )
-                    is_infra = str(prior_row.get("invalid_reason") or "") == "infra_failure"
                     verified_prior_attempt_digests[final_aid] = (
-                        self._verify_prior_used_attempt_kernel_digest(
+                        self._verify_completed_arm_attempt_binding(
                             aid=final_aid,
+                            outcome_row=prior_row,
                             instances_parent=instances_parent,
                             expected_ksha=expected_ksha,
-                            has_dispatch=(final_aid in dispatch_recorded_ids),
-                            has_exposure_or_outcome=(
-                                (final_aid in existing_exposure_ids) if is_infra else True
-                            ),
-                            require_dispatch=(not is_infra),
+                            dispatch_recorded_ids=dispatch_recorded_ids,
+                            related_aids=tuple(valid_aids),
                         )
                     )
                     for other_aid in valid_aids:
@@ -4321,17 +4376,21 @@ class TwoArmRunner:
                             f"resume refused: prior transcript_manifest entry[{m_idx}] has invalid arm_run_id {m_aid!r}"
                         )
                     if m_aid not in verified_prior_attempt_digests:
-                        is_infra_m = m_aid in infra_outcome_aids
+                        m_att_aids = tuple(
+                            str(a.get("arm_run_id", ""))
+                            for a in (m_entry.get("attempts") or ())
+                            if isinstance(a, Mapping)
+                            and isinstance(a.get("arm_run_id"), str)
+                            and a.get("arm_run_id")
+                        )
                         verified_prior_attempt_digests[m_aid] = (
-                            self._verify_prior_used_attempt_kernel_digest(
+                            self._verify_completed_arm_attempt_binding(
                                 aid=m_aid,
+                                outcome_row=existing_rows_by_aid.get(m_aid),
                                 instances_parent=instances_parent,
                                 expected_ksha=expected_ksha,
-                                has_dispatch=(m_aid in dispatch_recorded_ids),
-                                has_exposure_or_outcome=(
-                                    (m_aid in existing_exposure_ids) if is_infra_m else True
-                                ),
-                                require_dispatch=(not is_infra_m),
+                                dispatch_recorded_ids=dispatch_recorded_ids,
+                                related_aids=m_att_aids,
                             )
                         )
                     m_atts = m_entry.get("attempts")

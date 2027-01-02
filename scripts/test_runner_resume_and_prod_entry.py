@@ -10658,6 +10658,433 @@ with (
             with self.assertRaisesRegex(self.dl.LedgerDamagedError, "duplicate WAL kernel_attempt"):
                 dled2.recover()
 
+    def test_r2_zero_dispatch_completed_arm_and_exposure_outcome_skip_guards(
+        self,
+    ) -> None:
+        """Zero-request completed arm resumes cleanly when cost and all token fields are 0 and binding/record match; non-zero spend/tokens with zero dispatches refuse before next arm; zero-dispatch attempts with exposure or outcome rows cannot skip when record/dir missing (plan2:LC-02a, plan2:P0-5, plan2:D-79)."""
+        rb = self.run_eval._active_rsia_backend()
+        root = self._make_owned_temp_base("rsia-r2-zdisp-")
+        task_repo, base_commit = _make_task_repo(root)
+        cfg_dir, hook_sha = _make_host_config_dir(root, self.sb)
+        agent_tok = root / "agent.tok"
+        agent_tok.write_text("unused\n", encoding="utf-8")
+        os.chmod(agent_tok, 0o600)
+        exp_ans = root / "expected" / "ans.txt"
+        exp_ans.parent.mkdir()
+        exp_ans.write_text("ok\n", encoding="utf-8")
+
+        bin_v1, sha_v1 = self._write_verified_kernel_stub(root / "bins" / "rsia-r2", salt="r2-zdisp")
+        subtask = self.runner.SubtaskSpec(
+            subtask_id="s1",
+            prompt="p1",
+            answer_file=Path("ans.txt"),
+            expected_answer_path=exp_ans,
+        )
+        upstream = _ScriptedUpstream([{"status": 200}] * 10)
+        self.addCleanup(upstream.close)
+
+        spec_c1 = self.runner.ArmRunSpec(
+            repo="repo-r2",
+            cluster_id="c1",
+            arm="No-Mem-Matched",
+            run_index=0,
+            repo_source=task_repo,
+            base_commit=base_commit,
+            subtasks=(subtask,),
+        )
+        spec_c2 = self.runner.ArmRunSpec(
+            repo="repo-r2",
+            cluster_id="c2",
+            arm="No-Mem-Matched",
+            run_index=0,
+            repo_source=task_repo,
+            base_commit=base_commit,
+            subtasks=(subtask,),
+        )
+
+        def _exec_zero_calls(_ctx: Any) -> Any:
+            # Executor returns cleanly without making any model request -> y=0, invalid_reason="", 0 dispatches.
+            return self.runner.ExecutorSessionResult(transcript="no answer\n", elapsed_ms=10)
+
+        def _exec_ok(ctx: Any) -> Any:
+            self.assertEqual(_post_model_call(ctx.proxy_url, f"127.0.0.1:{upstream.port}"), 200)
+            (ctx.sandbox.worktree_dir / "ans.txt").write_text("ANSWER: ok\n", encoding="utf-8")
+            return self.runner.ExecutorSessionResult(transcript="ANSWER: ok\n", elapsed_ms=10)
+
+        with self._linux_exec_fd_seam(rb), mock.patch.object(rb, "REGISTERED_KERNEL_BINARY_SHA256", sha_v1):
+            # --- Case 1 & 2 & 4b: Zero-request completed c1 -> resume runs c2; tamper spend/tokens or delete dir -> REFUSE ---
+            reg_id = "g0-r2-zero-req"
+            lb_repo, _, _ = _make_git_auth_repo(
+                root / "lb-zreq", registration_id=reg_id, limit_total=10_045_000, part_main=500_000
+            )
+            lb_led = root / "led-zreq"
+            lb_led.mkdir(mode=0o700)
+            sdir = lb_led / "reports" / "gate0" / reg_id
+            hcfg = self.dl.HardStopConfig(
+                budget_line="B-01",
+                registration_id=reg_id,
+                authorization_seq=1,
+                limit_total_usd_micros=10_045_000,
+                part_limits_usd_micros={"main": 500_000, "pilot": 4_000_000, "smoke": 2_000_000, "canary": 4_000_000},
+                dispatches_path=sdir / "dispatches.jsonl",
+                inflight_log_path=sdir / "inflight.jsonl",
+                ledger_root=lb_led,
+            )
+            eval_r = root / "eval-zreq"
+            out_p = root / "out-zreq" / "outcomes.jsonl"
+            man_p = root / "out-zreq" / "manifest.json"
+            with self.dl.HardStopDispatchLedger.initialize_new(hcfg) as led:
+                lb_sha = _commit_marker_for_ledger(lb_repo, self.dl, led)
+                h1 = rb.verify_registered_kernel_binary_for_paid_entry(
+                    rsia_binary=bin_v1, expected_binary_sha256=sha_v1
+                )
+                try:
+                    pf1 = self.runner.make_loopback_test_proxy_factory(
+                        model_endpoint=f"http://127.0.0.1:{upstream.port}/v1/messages",
+                        network_allowlist=("127.0.0.1",),
+                        prices=_sample_prices(),
+                        profile_max_output_tokens=2000,
+                        ledger=led,
+                        repo_root=lb_repo,
+                        expected_main_commit=lb_sha,
+                        expected_model_version="syn-model-v1",
+                        allowed_request_body_keys=("model", "max_tokens"),
+                        allowed_request_headers=("content-type",),
+                        kernel_handle=h1,
+                    )
+                    r1 = self.runner.TwoArmRunner(
+                        registration_id=reg_id,
+                        level="gate0",
+                        eval_root=eval_r,
+                        outcomes_path=out_p,
+                        transcript_manifest_path=man_p,
+                        registration_repo_root=lb_repo,
+                        registration_commit=lb_sha,
+                        shared_host_config_dir=cfg_dir,
+                        expected_hook_config_sha256=hook_sha,
+                        proxy_factory=pf1,
+                        kernel_handle=h1,
+                        agent_token_source=agent_tok,
+                        budget_line="B-01",
+                        part="main",
+                        c_cap_usd_micros=500_000,
+                        price_snapshot=_sample_prices(),
+                        expected_model_version="syn-model-v1",
+                        executor_fn=_exec_zero_calls,
+                        on_arm_complete=lambda _row: False,
+                        allow_resume=True,
+                    )
+                    s1 = r1.run_all([spec_c1, spec_c2])
+                    self.assertEqual(len(s1["outcomes"]), 1)
+                    row_c1 = s1["outcomes"][0]
+                    c1_aid = row_c1["arm_run_id"]
+                    self.assertEqual(row_c1["y"], 0)
+                    self.assertEqual(row_c1["invalid_reason"], "")
+                    self.assertEqual(row_c1["cost_usd_micros"], 0)
+                    self.assertEqual(row_c1["input_tokens"], 0)
+                    self.assertEqual(row_c1["output_tokens"], 0)
+                    self.assertEqual(upstream.call_count, 0)
+                    self.assertNotIn(c1_aid, pf1.recorded_arm_run_ids())
+                finally:
+                    rb.VerifiedKernelHandle.close(h1)
+
+                orig_out_text = out_p.read_text(encoding="utf-8")
+                orig_man_text = man_p.read_text(encoding="utf-8")
+                c1_inst = eval_r / reg_id / "instances" / c1_aid
+
+                h2 = rb.verify_registered_kernel_binary_for_paid_entry(
+                    rsia_binary=bin_v1, expected_binary_sha256=sha_v1
+                )
+                try:
+                    pf2 = self.runner.make_loopback_test_proxy_factory(
+                        model_endpoint=f"http://127.0.0.1:{upstream.port}/v1/messages",
+                        network_allowlist=("127.0.0.1",),
+                        prices=_sample_prices(),
+                        profile_max_output_tokens=2000,
+                        ledger=led,
+                        repo_root=lb_repo,
+                        expected_main_commit=lb_sha,
+                        expected_model_version="syn-model-v1",
+                        allowed_request_body_keys=("model", "max_tokens"),
+                        allowed_request_headers=("content-type",),
+                        kernel_handle=h2,
+                    )
+
+                    def _mk_r2() -> Any:
+                        return self.runner.TwoArmRunner(
+                            registration_id=reg_id,
+                            level="gate0",
+                            eval_root=eval_r,
+                            outcomes_path=out_p,
+                            transcript_manifest_path=man_p,
+                            registration_repo_root=lb_repo,
+                            registration_commit=lb_sha,
+                            shared_host_config_dir=cfg_dir,
+                            expected_hook_config_sha256=hook_sha,
+                            proxy_factory=pf2,
+                            kernel_handle=h2,
+                            agent_token_source=agent_tok,
+                            budget_line="B-01",
+                            part="main",
+                            c_cap_usd_micros=500_000,
+                            price_snapshot=_sample_prices(),
+                            expected_model_version="syn-model-v1",
+                            executor_fn=_exec_ok,
+                            allow_resume=True,
+                        )
+
+                    # Test 2: Zero dispatches in ledger, but outcome row has non-zero cost or token field -> MUST REFUSE BEFORE c2!
+                    base_row = json.loads(orig_out_text.strip())
+                    for field_label, patch in (
+                        ("cost_usd_micros", {"cost_usd_micros": 100}),
+                        ("input_tokens", {"input_tokens": 12}),
+                        ("output_tokens", {"output_tokens": 5}),
+                        ("usage_by_category", {"usage_by_category": {"cache_read_tokens": 3}}),
+                        ("usage_incomplete_requests", {"usage_incomplete_requests": 1}),
+                    ):
+                        tampered = dict(base_row)
+                        tampered.update(patch)
+                        out_p.write_text(json.dumps(tampered) + "\n", encoding="utf-8")
+                        man_p.write_text(orig_man_text, encoding="utf-8")
+                        with self.assertRaisesRegex(
+                            self.runner.PreDispatchCheckError,
+                            "zero dispatches.*non-zero spend or token counters",
+                            msg=f"expected refusal when {field_label} is non-zero with 0 dispatches",
+                        ):
+                            _mk_r2().run_all([spec_c1, spec_c2])
+                        self.assertEqual(h2.managed_launches, 0)
+                        self.assertEqual(upstream.call_count, 0)
+                        # Also test with manifest.json deleted (Site 1: _recover_missing_manifest_entries)!
+                        man_p.unlink()
+                        with self.assertRaisesRegex(
+                            self.runner.PreDispatchCheckError,
+                            "zero dispatches.*non-zero spend or token counters",
+                            msg=f"expected manifest-recovery refusal when {field_label} is non-zero with 0 dispatches",
+                        ):
+                            _mk_r2().run_all([spec_c1, spec_c2])
+                        self.assertFalse(man_p.exists())
+                        self.assertEqual(h2.managed_launches, 0)
+                        self.assertEqual(upstream.call_count, 0)
+
+                    # Restore authentic zero-cost/zero-token outcomes.jsonl & manifest.json.
+                    out_p.write_text(orig_out_text, encoding="utf-8")
+                    man_p.write_text(orig_man_text, encoding="utf-8")
+
+                    # Test 4b: Zero dispatches, BUT outcome row exists AND instance directory deleted -> MUST REFUSE (cannot skip!)
+                    c1_bak = root / "c1-zreq-bak"
+                    shutil.move(str(c1_inst), str(c1_bak))
+                    with self.assertRaisesRegex(
+                        self.runner.PreDispatchCheckError, "missing or invalid kernel digest record"
+                    ):
+                        _mk_r2().run_all([spec_c1, spec_c2])
+                    self.assertEqual(h2.managed_launches, 0)
+                    self.assertEqual(upstream.call_count, 0)
+                    # Same check with manifest.json deleted (Site 1 must ALSO refuse missing dir on zero-dispatch outcome row!)
+                    man_p.unlink()
+                    with self.assertRaisesRegex(
+                        self.runner.PreDispatchCheckError, "missing or invalid kernel digest record"
+                    ):
+                        _mk_r2().run_all([spec_c1, spec_c2])
+                    self.assertFalse(man_p.exists())
+                    self.assertEqual(h2.managed_launches, 0)
+                    self.assertEqual(upstream.call_count, 0)
+                    shutil.move(str(c1_bak), str(c1_inst))
+
+                    # Test 1: Authentic zero-request completed c1 (with manifest deleted -> recovers cleanly!) resumes and completes c2!
+                    s2 = _mk_r2().run_all([spec_c1, spec_c2])
+                    self.assertEqual(len(s2["outcomes"]), 2)
+                    self.assertEqual([r["y"] for r in s2["outcomes"]], [0, 1])
+                    self.assertEqual(h2.managed_launches, 1)
+                    self.assertEqual(upstream.call_count, 1)
+                    self.assertTrue(man_p.is_file())
+                    # Test 1b: Re-running resume with BOTH c1 (zero-dispatch) and c2 (dispatched, cost>0) intact
+                    # succeeds cleanly (0 extra launches/calls), exercising BOTH branches of the has_dispatch distinction!
+                    s3 = _mk_r2().run_all([spec_c1, spec_c2])
+                    self.assertEqual(len(s3["outcomes"]), 2)
+                    self.assertEqual(h2.managed_launches, 1)
+                    self.assertEqual(upstream.call_count, 1)
+                finally:
+                    rb.VerifiedKernelHandle.close(h2)
+
+            # --- Test 4a: Zero dispatches in ledger, BUT exposure ledger row exists for attempt 0 + missing record/dir -> MUST REFUSE (cannot skip!) ---
+            reg_exp = "g0-r2-exp-skip"
+            lb_repo_e, _, _ = _make_git_auth_repo(
+                root / "lb-exp", registration_id=reg_exp, limit_total=10_045_000, part_main=500_000
+            )
+            lb_led_e = root / "led-exp"
+            lb_led_e.mkdir(mode=0o700)
+            sdir_e = lb_led_e / "reports" / "gate0" / reg_exp
+            hcfg_e = self.dl.HardStopConfig(
+                budget_line="B-01",
+                registration_id=reg_exp,
+                authorization_seq=1,
+                limit_total_usd_micros=10_045_000,
+                part_limits_usd_micros={"main": 500_000, "pilot": 4_000_000, "smoke": 2_000_000, "canary": 4_000_000},
+                dispatches_path=sdir_e / "dispatches.jsonl",
+                inflight_log_path=sdir_e / "inflight.jsonl",
+                ledger_root=lb_led_e,
+            )
+            exp_ledger_p = root / "exposure-exp.jsonl"
+            exp_ledger = self.runner.ExposureLedger(exp_ledger_p)
+            spec_e = self.runner.ArmRunSpec(
+                repo="repo-r2",
+                cluster_id="c-exp",
+                arm="No-Mem-Matched",
+                run_index=0,
+                repo_source=task_repo,
+                base_commit=base_commit,
+                subtasks=(subtask,),
+            )
+            aid_e0 = self.dl.derive_arm_run_id(
+                registration_id=reg_exp,
+                cluster_id="c-exp",
+                arm="No-Mem-Matched",
+                candidate_id=None,
+                run_index=0,
+                attempt_no=0,
+            )
+            with self.dl.HardStopDispatchLedger.initialize_new(hcfg_e) as led_e:
+                lb_sha_e = _commit_marker_for_ledger(lb_repo_e, self.dl, led_e)
+                led_e.record_kernel_attempt(arm_run_id=aid_e0, kernel_binary_sha256=sha_v1)
+                # Write exposure row for aid_e0, zero dispatches in ledger, NO instances/<aid_e0> on disk!
+                exp_ledger.record_before_launch(
+                    cluster_id="c-exp",
+                    registration_id=reg_exp,
+                    level="gate0",
+                    arm="No-Mem-Matched",
+                    candidate_id=None,
+                    run_index=0,
+                    arm_run_id=aid_e0,
+                )
+                h_e = rb.verify_registered_kernel_binary_for_paid_entry(
+                    rsia_binary=bin_v1, expected_binary_sha256=sha_v1
+                )
+                try:
+                    pf_e = self.runner.make_loopback_test_proxy_factory(
+                        model_endpoint=f"http://127.0.0.1:{upstream.port}/v1/messages",
+                        network_allowlist=("127.0.0.1",),
+                        prices=_sample_prices(),
+                        profile_max_output_tokens=2000,
+                        ledger=led_e,
+                        repo_root=lb_repo_e,
+                        expected_main_commit=lb_sha_e,
+                        expected_model_version="syn-model-v1",
+                        allowed_request_body_keys=("model", "max_tokens"),
+                        allowed_request_headers=("content-type",),
+                        kernel_handle=h_e,
+                    )
+                    r_e = self.runner.TwoArmRunner(
+                        registration_id=reg_exp,
+                        level="gate0",
+                        eval_root=root / "eval-exp",
+                        outcomes_path=root / "out-exp" / "outcomes.jsonl",
+                        transcript_manifest_path=root / "out-exp" / "manifest.json",
+                        registration_repo_root=lb_repo_e,
+                        registration_commit=lb_sha_e,
+                        shared_host_config_dir=cfg_dir,
+                        expected_hook_config_sha256=hook_sha,
+                        proxy_factory=pf_e,
+                        kernel_handle=h_e,
+                        exposure_ledger_path=exp_ledger_p,
+                        agent_token_source=agent_tok,
+                        budget_line="B-01",
+                        part="main",
+                        c_cap_usd_micros=500_000,
+                        price_snapshot=_sample_prices(),
+                        expected_model_version="syn-model-v1",
+                        executor_fn=_exec_ok,
+                        allow_resume=True,
+                    )
+                    calls_before_e = upstream.call_count
+                    with self.assertRaisesRegex(
+                        self.runner.PreDispatchCheckError, "missing or invalid kernel digest record"
+                    ):
+                        r_e.run_all([spec_e])
+                    self.assertEqual(h_e.managed_launches, 0)
+                    self.assertEqual(upstream.call_count, calls_before_e)
+                finally:
+                    rb.VerifiedKernelHandle.close(h_e)
+
+            # --- Test 4c: Direct check on _verify_prior_used_attempt_kernel_digest when aid is in existing_outcome_aids (0 dispatches, 0 exposure, missing dir) -> MUST REFUSE! ---
+            reg_out = "g0-r2-out-skip"
+            lb_repo_o, _, _ = _make_git_auth_repo(
+                root / "lb-out", registration_id=reg_out, limit_total=10_045_000, part_main=500_000
+            )
+            lb_led_o = root / "led-out"
+            lb_led_o.mkdir(mode=0o700)
+            sdir_o = lb_led_o / "reports" / "gate0" / reg_out
+            hcfg_o = self.dl.HardStopConfig(
+                budget_line="B-01",
+                registration_id=reg_out,
+                authorization_seq=1,
+                limit_total_usd_micros=10_045_000,
+                part_limits_usd_micros={"main": 500_000, "pilot": 4_000_000, "smoke": 2_000_000, "canary": 4_000_000},
+                dispatches_path=sdir_o / "dispatches.jsonl",
+                inflight_log_path=sdir_o / "inflight.jsonl",
+                ledger_root=lb_led_o,
+            )
+            aid_o0 = self.dl.derive_arm_run_id(
+                registration_id=reg_out,
+                cluster_id="c-out",
+                arm="No-Mem-Matched",
+                candidate_id=None,
+                run_index=0,
+                attempt_no=0,
+            )
+            with self.dl.HardStopDispatchLedger.initialize_new(hcfg_o) as led_o:
+                lb_sha_o = _commit_marker_for_ledger(lb_repo_o, self.dl, led_o)
+                led_o.record_kernel_attempt(arm_run_id=aid_o0, kernel_binary_sha256=sha_v1)
+                h_o = rb.verify_registered_kernel_binary_for_paid_entry(
+                    rsia_binary=bin_v1, expected_binary_sha256=sha_v1
+                )
+                try:
+                    pf_o = self.runner.make_loopback_test_proxy_factory(
+                        model_endpoint=f"http://127.0.0.1:{upstream.port}/v1/messages",
+                        network_allowlist=("127.0.0.1",),
+                        prices=_sample_prices(),
+                        profile_max_output_tokens=2000,
+                        ledger=led_o,
+                        repo_root=lb_repo_o,
+                        expected_main_commit=lb_sha_o,
+                        expected_model_version="syn-model-v1",
+                        allowed_request_body_keys=("model", "max_tokens"),
+                        allowed_request_headers=("content-type",),
+                        kernel_handle=h_o,
+                    )
+                    r_o = self.runner.TwoArmRunner(
+                        registration_id=reg_out,
+                        level="gate0",
+                        eval_root=root / "eval-out",
+                        outcomes_path=root / "out-out" / "outcomes.jsonl",
+                        transcript_manifest_path=root / "out-out" / "manifest.json",
+                        registration_repo_root=lb_repo_o,
+                        registration_commit=lb_sha_o,
+                        shared_host_config_dir=cfg_dir,
+                        expected_hook_config_sha256=hook_sha,
+                        proxy_factory=pf_o,
+                        kernel_handle=h_o,
+                        agent_token_source=agent_tok,
+                        budget_line="B-01",
+                        part="main",
+                        c_cap_usd_micros=500_000,
+                        price_snapshot=_sample_prices(),
+                        expected_model_version="syn-model-v1",
+                        executor_fn=_exec_ok,
+                        allow_resume=True,
+                    )
+                    with self.assertRaisesRegex(
+                        self.runner.PreDispatchCheckError, "missing or invalid kernel digest record"
+                    ):
+                        r_o._verify_prior_used_attempt_kernel_digest(
+                            aid=aid_o0,
+                            instances_parent=root / "eval-out" / reg_out / "instances",
+                            expected_ksha=sha_v1,
+                            has_dispatch=False,
+                            has_exposure_or_outcome=True,
+                        )
+                finally:
+                    rb.VerifiedKernelHandle.close(h_o)
+
     def test_zzz_real_host_fixed_roots_untouched_after_suite(self) -> None:
         """Test (k): real /var/lib/rsia-eval-ledger, /var/lib/rsia-eval-ledger-init, and /var/tmp/rsia-eval-root/ledger existence matches pre-suite snapshot."""
         after = {p: os.path.lexists(p) for p in self._REAL_HOST_GUARDED_PATHS}
