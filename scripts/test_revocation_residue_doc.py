@@ -8,6 +8,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 HEADING = "## What a revocation leaves behind"
 SCRUB_HEADING = "## Physical erasure boundary of `rsia restore-scrub`"
+REOPEN_HEADING = "## Continuing reopened cleanup jobs"
 ARCHIVE_BACKUP_HEADING = "## Fresh backup after service-run archiving"
 
 # Each paragraph and every name it puts in backticks.
@@ -95,6 +96,7 @@ class RevocationResidueDoc(unittest.TestCase):
         doc = (ROOT / "docs/operations.md").read_text(encoding="utf-8")
         self.section = section(doc, HEADING)
         self.scrub_section = section(doc, SCRUB_HEADING)
+        self.reopen_section = section(doc, REOPEN_HEADING)
         self.archive_backup_section = section(doc, ARCHIVE_BACKUP_HEADING)
         self.known_limits = (ROOT / "docs/known-limits.md").read_text(encoding="utf-8")
 
@@ -205,6 +207,18 @@ class RevocationResidueDoc(unittest.TestCase):
                 text,
             )
             self.assertIn("fresh backup", text.lower())
+        self.assertIn(
+            "in a namespace that has no revocation watermark, restoring an older pre-archive backup brings the erased service-run bodies back.",
+            ops.lower(),
+        )
+        self.assertIn(
+            "older pre-archive backup files themselves still contain the original unarchived service-run text and must be deleted manually.",
+            ops.lower(),
+        )
+        self.assertIn(
+            "verify the machine clock before running service-run archiving, because a clock set forward will archive service runs prematurely.",
+            ops.lower(),
+        )
 
     def test_a_lost_or_foreign_name_is_seen(self):
         for old, new in [
@@ -248,9 +262,18 @@ class RevocationResidueDoc(unittest.TestCase):
         self.assertIn("`run_archive_after_days`", body)
         self.assertIn("irreversibly rewrites", body)
         self.assertIn("HTTP `410` `run_archived`", body)
+        self.assertIn("new `record_application` (`/v1/host/application`) calls", body)
+        self.assertIn("pre-archive `record_application` and `ingest_trace` identical replays still return `200`", body)
         self.assertIn("HTTP `409` `service_run_archive_capacity_exceeded`", body)
         self.assertIn("8.87 ms median and 46.28 ms max", body)
-        self.assertIn("0.96 ms P50, 20.67 ms P95, 20.67 ms P99, and 21.67 ms max", body)
+        self.assertIn(
+            "queue-wait (`write_session` acquisition) 0.30 ms P50, 45.07 ms P95, 129.08 ms P99, and 170.71 ms max",
+            body,
+        )
+        self.assertIn(
+            "lock-hold (`ingest_memory_trace` + `commit`) 0.91 ms P50, 3.04 ms P95, 6.89 ms P99, and 11.23 ms max",
+            body,
+        )
         self.assertIn(
             "Each receipt-cleanup page (up to 500 deleted rows) holds the single SQLite write transaction open across deleting the page from `memory_recall_receipts`, appending and `fsync`-ing `exports/cleanup-<job_id>.jsonl` and `exports/`, and committing SQLite",
             body,
@@ -263,6 +286,53 @@ class RevocationResidueDoc(unittest.TestCase):
             "slower rotational or network-backed storage increases per-page writer wait proportionally to `fsync` latency",
             body,
         )
+
+    def test_reopened_cleanup_jobs_resume_procedure_is_documented(self):
+        ops = " ".join(self.reopen_section.split())
+        self.assertIn("`CLEANUP_RULES_VERSION`", ops)
+        self.assertIn('"event":"cleanup_rules_reopen"', ops)
+        self.assertIn("up to 20 `reopened_job_ids`", ops)
+        self.assertIn("WHERE state <> 'complete'", ops)
+        self.assertIn("sqlite3 -readonly", ops)
+        self.assertIn("remaining in `pending`", ops)
+        self.assertIn("watchdog", ops)
+        self.assertIn("expected state", ops)
+        self.assertIn("do not** write wrapper scripts", ops.lower())
+        self.assertIn("Confirm first that you will not roll back to the earlier build", ops)
+        self.assertIn("Check remaining management-job capacity headroom before calling `cleanup.continue`.", ops)
+        self.assertIn("permanently consumes one management-job capacity slot", ops)
+        self.assertIn("Use a fresh `request_key` on every `cleanup.continue` call.", ops)
+        self.assertIn("`edge_page_limit` = `1000`", ops)
+        self.assertIn("cleanup_state: failed", ops)
+        self.assertIn("do not retry it repeatedly", ops)
+        self.assertIn("`Run`, `Event`, and `Skill` capacity bounds", ops)
+        self.assertIn("HTTP `409`", ops)
+        self.assertIn("`scripts/restore_backup.py --defer-scrub`", ops)
+        self.assertIn(
+            "does **not** reopen jobs that were already `complete` under an older `CLEANUP_RULES_VERSION`",
+            ops,
+        )
+        self.assertIn("`job_id`", ops)
+        self.assertIn("`last_error`", ops)
+        self.assertIn("`revoke_cleanup_events`", ops)
+
+        limits = " ".join((ROOT / "docs/known-limits.md").read_text(encoding="utf-8").split())
+        self.assertNotIn("They are not reopened", limits)
+        self.assertIn('"event":"cleanup_rules_reopen"', limits)
+        self.assertIn("reopened to `pending`", limits)
+        self.assertIn("without running automatically", limits)
+        self.assertIn("do not loop `cleanup.continue`", limits)
+        self.assertIn("`Run`, `Event`, and `Skill` capacity bounds", limits)
+        self.assertIn("`--defer-scrub`", limits)
+        self.assertIn("leaving older-version `complete` jobs in a backup for first startup", limits)
+        self.assertIn("operations.md#continuing-reopened-cleanup-jobs", limits)
+        self.assertGreaterEqual(limits.count("operations.md#continuing-reopened-cleanup-jobs"), 2)
+        feedback_bullet = next(
+            line
+            for line in (ROOT / "docs/known-limits.md").read_text(encoding="utf-8").splitlines()
+            if "Feedback or a skill proposal on a run, stopped by an earlier version" in line
+        )
+        self.assertIn("operations.md#continuing-reopened-cleanup-jobs", feedback_bullet)
 
 
 if __name__ == "__main__":

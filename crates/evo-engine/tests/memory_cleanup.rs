@@ -3856,6 +3856,267 @@ async fn archived_run_refuses_new_work_and_replays_old_ingest() {
     );
 }
 
+/// plan2:A1-17, plan2:AM-50, plan2:D-84, plan2:RV-61: a new `record_application`
+/// on an archived service run returns HTTP 410 `run_archived` with zero writes,
+/// and revoking the archived run takes 409 precedence over 410.
+#[tokio::test]
+async fn record_application_on_archived_service_run_returns_410_zero_writes_with_revocation_409_precedence()
+ {
+    let f = fixture().await;
+    let (service, host, agent, config) = test_host_service(&f.admin, f.store.clone()).await;
+    let sid = "80e1389982d550e59904e270c13f226e";
+    let tool_source = evo_core::contract::ToolSourceV1 {
+        schema_version: evo_core::contract::TOOL_SOURCE_SCHEMA.into(),
+        domain: "mcp_protocol".into(),
+        producer_id: "rmcp.ToolRouter.list_all".into(),
+        producer_version: "rmcp-3.3.0".into(),
+        definitions: serde_json::from_str(include_str!(
+            "fixtures/ag168-actual-mcp-descriptors.json"
+        ))
+        .unwrap(),
+    };
+    let complete_cfg = CompleteHostPrepareConfig::from_producer(&config, tool_source).unwrap();
+    let run_unapplied = service
+        .prepare_complete(
+            &agent,
+            Prepare {
+                request_key: "k-app-arch-410".into(),
+                goal: "SECRET_GOAL_APP_410".into(),
+                capabilities: vec!["fs_read".into()],
+            },
+            &complete_cfg,
+        )
+        .await
+        .unwrap();
+    set_run_host_meta(&f.path, &run_unapplied.run.id, "claude", Some(sid)).await;
+    let snap = service
+        .read_run_snapshot(&host, &run_unapplied.run.id)
+        .await
+        .unwrap();
+    let valid_evidence = TrustedHostExecutionEvidence {
+        actual_request_material: snap.request_material.clone(),
+        environment_digest: snap.environment_digest.clone(),
+        host_surface_digest: snap.host_surface_digest.clone(),
+        host_capabilities_digest: snap.host_capabilities_digest.clone(),
+        offered: vec![],
+        attached: vec![],
+        used: vec![],
+        execution_receipt_id: None,
+        truncated: false,
+    };
+    let matching_attr = HostAttribution {
+        actor_host: "host-claude".into(),
+        actor_host_class: "claude".into(),
+        source_ingress: Some(ServiceRunIngress::Http),
+    };
+
+    let now_secs = f.now_ms / 1000;
+    backdate_service_run(&f.path, &run_unapplied.run.id, now_secs - 31 * 86_400).await;
+    let (done, res) = run_cleanup(
+        &f,
+        json!({
+            "request_key": "cleanup-app-arch-410",
+            "bank_id": f.bank_id,
+            "receipt_retention_days": 30,
+            "run_archive_after_days": 30,
+        }),
+    )
+    .await;
+    assert_eq!(done.state, ManagementJobState::Succeeded, "{done:?}");
+    assert_eq!(res["runs_archived"], 1);
+
+    let before_410 = db_state(&f.path).await;
+    let err = service
+        .record_application(&host, &run_unapplied.run.id, valid_evidence.clone())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::Conflict(ref c) if c == "run_archived"),
+        "new record_application on archived run must return run_archived, got {err:?}"
+    );
+    let err = service
+        .record_application_with_attribution(
+            &host,
+            &run_unapplied.run.id,
+            valid_evidence.clone(),
+            Some(&matching_attr),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::Conflict(ref c) if c == "run_archived"),
+        "new record_application_with_attribution on archived run must return run_archived, got {err:?}"
+    );
+    assert_eq!(db_state(&f.path).await, before_410);
+
+    // Revocation takes 409 precedence over 410 run_archived, with zero writes.
+    LifecycleStore::begin_revoke(
+        &f.admin,
+        &f.store,
+        TypedObjectRef {
+            kind: "artifact".into(),
+            id: run_unapplied.run.id.clone(),
+        },
+        "revoke archived unapplied",
+        now_secs,
+    )
+    .await
+    .unwrap();
+    let after_revoke = db_state(&f.path).await;
+    let err = service
+        .record_application(&host, &run_unapplied.run.id, valid_evidence)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::Conflict(ref c) if c != "run_archived" && c.contains("revoked")),
+        "revoked archived run record_application must return 409 revoked before 410, got {err:?}"
+    );
+    assert_eq!(db_state(&f.path).await, after_revoke);
+}
+
+/// plan2:A1-17, plan2:AM-50, plan2:D-84, plan2:RV-61: a `record_application`
+/// recorded before archiving replays identically with zero writes after
+/// archiving, rejects differing evidence with 409, and yields to revocation
+/// 409 precedence once revoked.
+#[tokio::test]
+async fn record_application_pre_archive_identical_replay_succeeds_after_archiving_until_revoked() {
+    let f = fixture().await;
+    let (service, host, agent, config) = test_host_service(&f.admin, f.store.clone()).await;
+    let sid = "80e1389982d550e59904e270c13f226e";
+    let tool_source = evo_core::contract::ToolSourceV1 {
+        schema_version: evo_core::contract::TOOL_SOURCE_SCHEMA.into(),
+        domain: "mcp_protocol".into(),
+        producer_id: "rmcp.ToolRouter.list_all".into(),
+        producer_version: "rmcp-3.3.0".into(),
+        definitions: serde_json::from_str(include_str!(
+            "fixtures/ag168-actual-mcp-descriptors.json"
+        ))
+        .unwrap(),
+    };
+    let complete_cfg = CompleteHostPrepareConfig::from_producer(&config, tool_source).unwrap();
+    let run_applied = service
+        .prepare_complete(
+            &agent,
+            Prepare {
+                request_key: "k-app-arch-replay".into(),
+                goal: "SECRET_GOAL_APP_REPLAY".into(),
+                capabilities: vec!["fs_read".into()],
+            },
+            &complete_cfg,
+        )
+        .await
+        .unwrap();
+    set_run_host_meta(&f.path, &run_applied.run.id, "claude", Some(sid)).await;
+    let snap = service
+        .read_run_snapshot(&host, &run_applied.run.id)
+        .await
+        .unwrap();
+    let valid_evidence = TrustedHostExecutionEvidence {
+        actual_request_material: snap.request_material.clone(),
+        environment_digest: snap.environment_digest.clone(),
+        host_surface_digest: snap.host_surface_digest.clone(),
+        host_capabilities_digest: snap.host_capabilities_digest.clone(),
+        offered: vec![],
+        attached: vec![],
+        used: vec![],
+        execution_receipt_id: None,
+        truncated: false,
+    };
+    let matching_attr = HostAttribution {
+        actor_host: "host-claude".into(),
+        actor_host_class: "claude".into(),
+        source_ingress: Some(ServiceRunIngress::Http),
+    };
+    let first = service
+        .record_application_with_attribution(
+            &host,
+            &run_applied.run.id,
+            valid_evidence.clone(),
+            Some(&matching_attr),
+        )
+        .await
+        .unwrap();
+
+    let now_secs = f.now_ms / 1000;
+    backdate_service_run(&f.path, &run_applied.run.id, now_secs - 31 * 86_400).await;
+    let (done, res) = run_cleanup(
+        &f,
+        json!({
+            "request_key": "cleanup-app-arch-replay",
+            "bank_id": f.bank_id,
+            "receipt_retention_days": 30,
+            "run_archive_after_days": 30,
+        }),
+    )
+    .await;
+    assert_eq!(done.state, ManagementJobState::Succeeded, "{done:?}");
+    assert_eq!(res["runs_archived"], 1);
+
+    let before_replay = db_state(&f.path).await;
+    let replayed = service
+        .record_application_with_attribution(
+            &host,
+            &run_applied.run.id,
+            valid_evidence.clone(),
+            Some(&matching_attr),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        evo_core::fingerprint(&replayed).unwrap(),
+        evo_core::fingerprint(&first).unwrap()
+    );
+    assert_eq!(db_state(&f.path).await, before_replay);
+
+    let mut differing_evidence = valid_evidence.clone();
+    differing_evidence
+        .actual_request_material
+        .mandatory_context_digest = "b".repeat(64);
+    let err = service
+        .record_application_with_attribution(
+            &host,
+            &run_applied.run.id,
+            differing_evidence,
+            Some(&matching_attr),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::Conflict(ref c) if c != "run_archived"),
+        "differing evidence on pre-archive recorded application must return 409, got {err:?}"
+    );
+    assert_eq!(db_state(&f.path).await, before_replay);
+
+    // Revocation takes 409 precedence over pre-archive identical replay as well.
+    LifecycleStore::begin_revoke(
+        &f.admin,
+        &f.store,
+        TypedObjectRef {
+            kind: "artifact".into(),
+            id: run_applied.run.id.clone(),
+        },
+        "revoke archived replayed",
+        now_secs,
+    )
+    .await
+    .unwrap();
+    let after_revoke = db_state(&f.path).await;
+    let err = service
+        .record_application_with_attribution(
+            &host,
+            &run_applied.run.id,
+            valid_evidence,
+            Some(&matching_attr),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::Conflict(ref c) if c != "run_archived" && c.contains("revoked")),
+        "revoked archived run identical replay must return 409 revoked, got {err:?}"
+    );
+    assert_eq!(db_state(&f.path).await, after_revoke);
+}
+
 /// plan2:AM-50, plan2:A1-17: revoking an archived service run cleans its
 /// derived memory records and code-round patches while preserving the archived
 /// run record and dependency edges.
@@ -4414,11 +4675,22 @@ async fn service_run_archive_multipage_cancel_kill_progress_and_backup_restore()
     }
 }
 
-/// Measures concurrent `ingest_memory_trace` in-lock write latency (`P50`/`P95`/`P99`/`max`)
-/// while `memory.cleanup.run` archives 1,500 eligible service runs across 3 full pages
+/// Measures concurrent `ingest_memory_trace` queue-wait (`write_session`
+/// acquisition) and lock-hold (`ingest_memory_trace` + `commit`) latency
+/// (`P50`/`P95`/`P99`/`max`) separately across at least 1,000 samples collected
+/// while `memory.cleanup.run` is actively archiving multi-page service runs
 /// (`plan2:A1-17`, `plan2:D-84`).
+///
+/// CI asserts only split measurement and sample count (`>= 1,000`); the
+/// release-build latency benchmark is recorded in `docs/operations.md`.
 #[tokio::test]
 async fn service_run_archive_concurrent_ingest_in_lock_p99() {
+    const TARGET_SAMPLES: usize = 1_000;
+    const WRITER_SAMPLE_CAP: usize = 1_050;
+    const LIVE_RUNS: usize = 50;
+    const RUNS_PER_WAVE: usize = 5_000;
+    const MAX_WAVES: usize = 60;
+
     let f = fixture().await;
     let host = Context::new("ns-a", "host-1", Role::Host).unwrap();
     {
@@ -4439,42 +4711,45 @@ async fn service_run_archive_concurrent_ingest_in_lock_p99() {
     }
 
     let base_ts = f.now_ms / 1000 - 60 * 86_400;
-    seed_many_old_service_runs(&f.path, "p99-arch", 1_500, base_ts).await;
-    seed_old_service_run_direct(&f.path, "run-live-p99", f.now_ms / 1000 - 2 * 86_400).await;
-
-    let accepted = match f
-        .dispatcher
-        .execute(
-            &f.admin,
-            "memory.cleanup.run",
-            json!({
-                "request_key": "cleanup-run-arch-p99",
-                "bank_id": f.bank_id,
-                "receipt_retention_days": 30,
-                "run_archive_after_days": 30,
-            }),
-        )
-        .await
-        .unwrap()
-    {
-        ManagementOutcome::Job(view) => view,
-        ManagementOutcome::Command(_) => panic!("expected AsyncJob"),
-    };
+    let live_ts = f.now_ms / 1000 - 2 * 86_400;
+    seed_many_old_service_runs(&f.path, "run-live-p99", LIVE_RUNS, live_ts).await;
 
     let writer_store = f.store.clone();
     let bank_id = f.bank_id.clone();
     let bank_epoch_id = f.bank_epoch_id.clone();
+    let archiving_active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let active_samples = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let done_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let flag_clone = done_flag.clone();
+    let wake = std::sync::Arc::new(tokio::sync::Notify::new());
+
+    let active_clone = archiving_active.clone();
+    let samples_clone = active_samples.clone();
+    let done_clone = done_flag.clone();
+    let wake_clone = wake.clone();
     let writer_task = tokio::spawn(async move {
-        let mut waits_ms = Vec::new();
+        let mut queue_waits_ms = Vec::with_capacity(WRITER_SAMPLE_CAP);
+        let mut lock_holds_ms = Vec::with_capacity(WRITER_SAMPLE_CAP);
         let mut seq = 0u64;
-        while !flag_clone.load(std::sync::atomic::Ordering::Acquire) {
+        while !done_clone.load(std::sync::atomic::Ordering::Acquire) {
+            if !active_clone.load(std::sync::atomic::Ordering::Acquire)
+                || samples_clone.load(std::sync::atomic::Ordering::Acquire) >= WRITER_SAMPLE_CAP
+            {
+                let notified = wake_clone.notified();
+                if (!active_clone.load(std::sync::atomic::Ordering::Acquire)
+                    || samples_clone.load(std::sync::atomic::Ordering::Acquire)
+                        >= WRITER_SAMPLE_CAP)
+                    && !done_clone.load(std::sync::atomic::Ordering::Acquire)
+                {
+                    notified.await;
+                }
+                continue;
+            }
+            let live_idx = (seq as usize % LIVE_RUNS) + 1;
             let input = IngestInput {
                 bank_id: bank_id.clone(),
                 bank_epoch_id: bank_epoch_id.clone(),
                 ingest_id: format!("ing-p99-{seq}"),
-                run_id: "run-live-p99".into(),
+                run_id: format!("run-live-p99-{live_idx:04}"),
                 scope_id: "project".into(),
                 role_tag: "coder".into(),
                 payload_sha256: format!("{seq:064x}"),
@@ -4491,8 +4766,12 @@ async fn service_run_archive_concurrent_ingest_in_lock_p99() {
                 }],
                 code_round: None,
             };
-            let started = std::time::Instant::now();
-            let mut session = writer_store.session().await.unwrap();
+            let was_active = active_clone.load(std::sync::atomic::Ordering::Acquire);
+            let t_queue = std::time::Instant::now();
+            let mut session = writer_store.write_session().await.unwrap();
+            let queue_wait_ms = t_queue.elapsed().as_secs_f64() * 1000.0;
+
+            let t_hold = std::time::Instant::now();
             let resp = session
                 .ingest_memory_trace(
                     ExtractionPermit::test_only_bypass_kill_switch(),
@@ -4502,32 +4781,106 @@ async fn service_run_archive_concurrent_ingest_in_lock_p99() {
                 .await
                 .unwrap();
             session.commit().await.unwrap();
+            let lock_hold_ms = t_hold.elapsed().as_secs_f64() * 1000.0;
+
+            let still_active = active_clone.load(std::sync::atomic::Ordering::Acquire);
             assert_eq!(resp.status, IngestStatus::Committed);
-            waits_ms.push(started.elapsed().as_secs_f64() * 1000.0);
+            if was_active && still_active {
+                queue_waits_ms.push(queue_wait_ms);
+                lock_holds_ms.push(lock_hold_ms);
+                samples_clone.fetch_add(1, std::sync::atomic::Ordering::Release);
+            }
             seq += 1;
-            tokio::task::yield_now().await;
         }
-        waits_ms
+        (queue_waits_ms, lock_holds_ms)
     });
 
-    let done = wait_terminal(&f.dispatcher, &f.admin, &accepted.id).await;
-    done_flag.store(true, std::sync::atomic::Ordering::Release);
-    let mut waits_ms = writer_task.await.unwrap();
+    let mut waves = 0usize;
+    let mut total_archived = 0u64;
+    let mut retained_archived = 0u64;
+    while waves < MAX_WAVES
+        && active_samples.load(std::sync::atomic::Ordering::Acquire) < TARGET_SAMPLES
+    {
+        // Drain any in-flight writer session before seeding the next wave directly.
+        archiving_active.store(false, std::sync::atomic::Ordering::Release);
+        {
+            let drain = f.store.write_session().await.unwrap();
+            drop(drain);
+        }
+        if retained_archived + RUNS_PER_WAVE as u64 > 190_000 {
+            execute_sql(
+                &f.path,
+                "BEGIN;
+                 DELETE FROM objects WHERE namespace='ns-a' AND kind='artifact' AND id LIKE 'p99-w%';
+                 DELETE FROM dependencies WHERE namespace='ns-a' AND src_kind='artifact' AND src_id LIKE 'p99-w%';
+                 COMMIT;",
+            )
+            .await;
+            retained_archived = 0;
+        }
+        let prefix = format!("p99-w{waves:02}");
+        seed_many_old_service_runs(&f.path, &prefix, RUNS_PER_WAVE, base_ts).await;
 
-    assert_eq!(done.state, ManagementJobState::Succeeded, "{done:?}");
-    let res = serde_json::to_value(done.result.as_ref().unwrap()).unwrap();
-    assert_eq!(res["runs_archived"], 1_500);
+        archiving_active.store(true, std::sync::atomic::Ordering::Release);
+        wake.notify_one();
+        let accepted = match f
+            .dispatcher
+            .execute(
+                &f.admin,
+                "memory.cleanup.run",
+                json!({
+                    "request_key": format!("cleanup-run-arch-p99-w{waves:02}"),
+                    "bank_id": f.bank_id,
+                    "receipt_retention_days": 30,
+                    "run_archive_after_days": 30,
+                }),
+            )
+            .await
+            .unwrap()
+        {
+            ManagementOutcome::Job(view) => view,
+            ManagementOutcome::Command(_) => panic!("expected AsyncJob"),
+        };
+        let done = wait_terminal(&f.dispatcher, &f.admin, &accepted.id).await;
+        archiving_active.store(false, std::sync::atomic::Ordering::Release);
+
+        assert_eq!(done.state, ManagementJobState::Succeeded, "{done:?}");
+        let res = serde_json::to_value(done.result.as_ref().unwrap()).unwrap();
+        let archived = res["runs_archived"].as_u64().unwrap();
+        assert_eq!(archived, RUNS_PER_WAVE as u64);
+        total_archived += archived;
+        retained_archived += archived;
+        waves += 1;
+    }
+
+    done_flag.store(true, std::sync::atomic::Ordering::Release);
+    wake.notify_one();
+    let (mut queue_waits_ms, mut lock_holds_ms) = writer_task.await.unwrap();
+
     assert!(
-        !waits_ms.is_empty(),
-        "expected concurrent ingest_memory_trace samples"
+        queue_waits_ms.len() >= TARGET_SAMPLES,
+        "expected at least {TARGET_SAMPLES} concurrent ingest_memory_trace samples while archiving, got {}",
+        queue_waits_ms.len()
     );
-    waits_ms.sort_by(|a, b| a.total_cmp(b));
-    let n = waits_ms.len();
-    let p50 = waits_ms[n / 2];
-    let p95 = waits_ms[((n - 1) * 95) / 100];
-    let p99 = waits_ms[((n - 1) * 99) / 100];
-    let max = waits_ms[n - 1];
+    assert_eq!(queue_waits_ms.len(), lock_holds_ms.len());
+    assert!(queue_waits_ms.iter().all(|v| v.is_finite() && *v >= 0.0));
+    assert!(lock_holds_ms.iter().all(|v| v.is_finite() && *v >= 0.0));
+
+    let percentiles = |values: &mut Vec<f64>| {
+        values.sort_by(|a, b| a.total_cmp(b));
+        let n = values.len();
+        (
+            values[n / 2],
+            values[((n - 1) * 95) / 100],
+            values[((n - 1) * 99) / 100],
+            values[n - 1],
+        )
+    };
+    let n = queue_waits_ms.len();
+    let (q50, q95, q99, qmax) = percentiles(&mut queue_waits_ms);
+    let (h50, h95, h99, hmax) = percentiles(&mut lock_holds_ms);
+    let pages = total_archived / 500;
     println!(
-        "SERVICE_RUN_ARCHIVE_CONCURRENT_INGEST_STATS pages=3 runs_archived=1500 ingests={n} p50_ms={p50:.2} p95_ms={p95:.2} p99_ms={p99:.2} max_ms={max:.2}"
+        "SERVICE_RUN_ARCHIVE_CONCURRENT_INGEST_STATS waves={waves} pages={pages} runs_archived={total_archived} samples={n} queue_p50_ms={q50:.2} queue_p95_ms={q95:.2} queue_p99_ms={q99:.2} queue_max_ms={qmax:.2} hold_p50_ms={h50:.2} hold_p95_ms={h95:.2} hold_p99_ms={h99:.2} hold_max_ms={hmax:.2}"
     );
 }

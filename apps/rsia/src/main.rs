@@ -6,6 +6,7 @@ use evo_core::contract::{
 };
 use evo_core::{Context, Role, hash};
 use evo_engine::data_directory_lock::DataDirectoryLock;
+use evo_engine::dispatch::{CommandConfig, InstanceKind};
 use evo_engine::service::{CompleteHostPrepareConfig, HostPrepareConfig, HostService};
 use evo_engine::startup_gate::GateDecision;
 #[cfg(test)]
@@ -127,6 +128,22 @@ async fn review_client(
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[value(rename_all = "snake_case")]
+enum InstanceKindArgument {
+    PersistentDev,
+    EphemeralEval,
+}
+
+impl From<InstanceKindArgument> for InstanceKind {
+    fn from(kind: InstanceKindArgument) -> Self {
+        match kind {
+            InstanceKindArgument::PersistentDev => Self::PersistentDev,
+            InstanceKindArgument::EphemeralEval => Self::EphemeralEval,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, ValueEnum)]
 #[value(rename_all = "snake_case")]
 enum ReviewKindArgument {
@@ -178,6 +195,9 @@ enum Command {
         /// Accepted only for a restored directory that has not been admitted yet.
         #[arg(long)]
         trusted_revocations_db: Option<PathBuf>,
+        /// Fixed when the data directory is first created (plan2:D-36).
+        #[arg(long, value_enum, default_value = "persistent_dev")]
+        instance_kind: InstanceKindArgument,
     },
     /// Run the four MCP tools over stdio with a startup-fixed Agent identity.
     Mcp {
@@ -340,6 +360,7 @@ async fn async_main(command: Command) -> Result<()> {
             actor,
             evaluator_actor,
             trusted_revocations_db,
+            instance_kind,
         } => {
             let drain_timeout = shutdown_timeout()?;
             let auth_env = evo_http::ServeAuthEnv::from_process_env();
@@ -379,12 +400,18 @@ async fn async_main(command: Command) -> Result<()> {
                 &namespace,
                 StructuralProtocol::Http,
                 gate.posture() == evo_engine::startup_gate::RecoveryPosture::RestoredVerified,
+                instance_kind.into(),
             )
-            .await?;
+            .await
+            .map_err(refused_instance_kind)?;
             let mounted_store = service.store().clone();
             let mut signals: Option<ShutdownSignals> = None;
             let serving: Result<ServeExit> = async {
                 gate.admit()?;
+                // Reopen cleanup jobs whose applied cleanup rules version lags
+                // behind this build before backfilling projections or binding
+                // the serving port (`plan2:D-124`, `plan2:AM-58`, `plan2:LC-07`).
+                reopen_outdated_cleanup_jobs_on_startup(service.store()).await?;
                 // Backfill projection tables before recovering or binding the HTTP port
                 // (`plan2:A1-16`, `plan2:D-82`, `plan2:D-104`, `plan2:D-114`).
                 let backfill_started = std::time::Instant::now();
@@ -468,7 +495,13 @@ async fn async_main(command: Command) -> Result<()> {
                     }
                     AuthRegistry::from_plaintext(entries)?
                 };
-                let reachability = evo_http::ReachabilityState::load_from_env(&namespace);
+                let (reachability, selfcheck_stderr_line) =
+                    manage_cli::load_serve_reachability_with_startup_selfcheck(
+                        &manage_cli::OsKeychainBackend::new_for_startup_selfcheck(),
+                        &namespace,
+                        auth.is_admin_digest_only(),
+                    );
+                eprintln!("{selfcheck_stderr_line}");
                 let approval_reachability = reachability.clone();
                 let approval_host_classes = auth.identity_host_classes();
                 // Assemble routed optimization per claimed job from the bound
@@ -481,6 +514,10 @@ async fn async_main(command: Command) -> Result<()> {
                         auth.management_contexts()?,
                         false,
                     )?
+                    .with_command_config(CommandConfig {
+                        instance_kind: instance_kind.into(),
+                        ..CommandConfig::default()
+                    })
                     .with_approval_presence_provider(move || {
                         approval_reachability.evaluate_approval_presence(&approval_host_classes)
                     });
@@ -600,11 +637,17 @@ async fn async_main(command: Command) -> Result<()> {
                 &namespace,
                 StructuralProtocol::Mcp,
                 gate.posture() == evo_engine::startup_gate::RecoveryPosture::RestoredVerified,
+                InstanceKind::PersistentDev,
             )
-            .await?;
+            .await
+            .map_err(refused_instance_kind)?;
             let mounted_store = service.store().clone();
             let serving: Result<()> = async {
                 gate.admit()?;
+                // Reopen cleanup jobs whose applied cleanup rules version lags
+                // behind this build before serving stdio (`plan2:D-124`,
+                // `plan2:AM-58`, `plan2:LC-07`).
+                reopen_outdated_cleanup_jobs_on_startup(service.store()).await?;
                 let caller = Context::new(&namespace, &actor, Role::Agent)?;
                 let server = evo_mcp::McpHost::new(service, caller, prepare_config)?;
                 evo_mcp::serve_stdio(server)
@@ -682,6 +725,40 @@ async fn async_main(command: Command) -> Result<()> {
         }
     }
     Ok(())
+}
+
+const MAX_LOGGED_REOPENED_CLEANUP_JOB_IDS: usize = 20;
+
+async fn reopen_outdated_cleanup_jobs_on_startup(
+    store: &Store,
+) -> Result<evo_storage::lifecycle::CleanupReopenReport> {
+    let report = evo_storage::lifecycle::LifecycleStore::reopen_outdated_cleanup_jobs(
+        store,
+        evo_core::now()?,
+    )
+    .await
+    .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+    if !report.reopened.is_empty() {
+        let reopened_job_ids: Vec<&str> = report
+            .reopened
+            .iter()
+            .take(MAX_LOGGED_REOPENED_CLEANUP_JOB_IDS)
+            .map(|job| job.job_id.as_str())
+            .collect();
+        // stderr only: stdout is the MCP JSON-RPC channel.
+        eprintln!(
+            "{}",
+            serde_json::json!({
+                "event": "cleanup_rules_reopen",
+                "current_rules_version": report.current_rules_version,
+                "jobs_scanned": report.jobs_scanned,
+                "reopened_count": report.reopened.len(),
+                "reopened_job_ids": reopened_job_ids,
+                "reopened_job_ids_truncated": report.reopened.len() > MAX_LOGGED_REOPENED_CLEANUP_JOB_IDS,
+            })
+        );
+    }
+    Ok(report)
 }
 
 /// Offline physical scrub of a restored data directory under the shared mount
@@ -1229,12 +1306,27 @@ async fn register_structural_gateway_surface(
     Ok(())
 }
 
+/// An instance kind refusal exits with code 2; other errors pass through.
+fn refused_instance_kind(error: anyhow::Error) -> anyhow::Error {
+    use evo_engine::instance_kind::InstanceKindError;
+    if let Some(refusal @ (InstanceKindError::Mismatch | InstanceKindError::DataUseMismatch)) =
+        error.downcast_ref::<InstanceKindError>()
+    {
+        eprintln!("{refusal}");
+        std::process::exit(2);
+    }
+    error
+}
+
 async fn bootstrap(
     data: &Path,
     namespace: &str,
     protocol: StructuralProtocol,
     verify_scrubbed: bool,
+    instance_kind: InstanceKind,
 ) -> Result<(HostService, HostPrepareConfig)> {
+    // Asked under the data-directory lock and before the open creates the file.
+    let database_existed = data.try_exists()?;
     let store = Store::open(data).await?;
     let initialized: Result<(HostService, HostPrepareConfig)> = async {
         if verify_scrubbed {
@@ -1243,6 +1335,13 @@ async fn bootstrap(
                 .await
                 .map_err(|error| anyhow::anyhow!(error.to_string()))?;
         }
+        evo_engine::instance_kind::establish_instance_kind(
+            &store,
+            namespace,
+            instance_kind,
+            database_existed,
+        )
+        .await?;
         let host = Context::new(namespace, GATEWAY_HOST_ACTOR, Role::Host)?;
         let admin = Context::new(namespace, "service-admin", Role::Admin)?;
         register_structural_gateway_surface(&admin, &store, protocol).await?;
@@ -1567,6 +1666,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_refused_instance_kind_registers_nothing() {
+        let scratch = Scratch::new("instance-kind");
+        let data = scratch.0.join("rsia.sqlite3");
+        Store::open(&data).await.unwrap().close().await;
+        let refusal = bootstrap(
+            &data,
+            "default",
+            StructuralProtocol::Http,
+            false,
+            InstanceKind::EphemeralEval,
+        )
+        .await
+        .err()
+        .expect("an existing database cannot become an evaluation instance");
+        assert_eq!(refusal.to_string(), "instance_kind_mismatch");
+        let store = Store::open(&data).await.unwrap();
+        let admin = Context::new("default", "service-admin", Role::Admin).unwrap();
+        let mut session = store.session().await.unwrap();
+        let written: Vec<serde_json::Value> = session.list(&admin, "artifact").await.unwrap();
+        assert!(written.is_empty(), "{written:?}");
+        drop(session);
+        store.close().await;
+    }
+
+    #[tokio::test]
     async fn an_ordinary_directory_mounts_under_the_lock_and_reports_its_posture() {
         let scratch = Scratch::new("normal");
         let data = scratch.0.join("rsia.sqlite3");
@@ -1850,10 +1974,15 @@ mod ag168_complete_binding_tests {
         let directory = Directory::new();
         let data = directory.0.join("bootstrap.sqlite3");
         let admin = Context::new("bootstrap-fixture", "service-admin", Role::Admin).unwrap();
-        let (http_service, http_startup) =
-            bootstrap(&data, "bootstrap-fixture", StructuralProtocol::Http, false)
-                .await
-                .unwrap();
+        let (http_service, http_startup) = bootstrap(
+            &data,
+            "bootstrap-fixture",
+            StructuralProtocol::Http,
+            false,
+            InstanceKind::PersistentDev,
+        )
+        .await
+        .unwrap();
         let http = http_prepare_config(&http_startup).unwrap();
         assert_eq!(http.system_snapshot.host_id, "rsia-http-structural-gateway");
         assert_eq!(http.host_surface_id, "rsia-http-structural-surface-v3");
@@ -1871,10 +2000,15 @@ mod ag168_complete_binding_tests {
         let original_http_surface = evo_core::fingerprint(&before).unwrap();
         http_service.store().close().await;
 
-        let (mcp_service, mcp_startup) =
-            bootstrap(&data, "bootstrap-fixture", StructuralProtocol::Mcp, false)
-                .await
-                .unwrap();
+        let (mcp_service, mcp_startup) = bootstrap(
+            &data,
+            "bootstrap-fixture",
+            StructuralProtocol::Mcp,
+            false,
+            InstanceKind::PersistentDev,
+        )
+        .await
+        .unwrap();
         let caller = Context::new("bootstrap-fixture", "stdio-agent", Role::Agent).unwrap();
         let actual_mcp =
             evo_mcp::McpHost::new(mcp_service.clone(), caller, mcp_startup.clone()).unwrap();
@@ -2116,7 +2250,15 @@ mod ag168_complete_binding_tests {
             .unwrap();
         evo_storage::sqlx::Connection::close(conn).await.unwrap();
 
-        let err = match bootstrap(&data, "default", StructuralProtocol::Http, true).await {
+        let err = match bootstrap(
+            &data,
+            "default",
+            StructuralProtocol::Http,
+            true,
+            InstanceKind::PersistentDev,
+        )
+        .await
+        {
             Ok(_) => panic!("bootstrap(verify_scrubbed=true) must reject tampered revoked text"),
             Err(error) => error,
         };
@@ -2170,9 +2312,15 @@ mod ag168_complete_binding_tests {
         // startup and must record the failing active pointer on the
         // process-local Store so `rsia mcp` refuses delivery of `default`
         // until repaired and restarted.
-        let (mcp_service, mcp_cfg) = bootstrap(&data, ns, StructuralProtocol::Mcp, false)
-            .await
-            .expect("mcp bootstrap must not fail startup on broken active pointer chain");
+        let (mcp_service, mcp_cfg) = bootstrap(
+            &data,
+            ns,
+            StructuralProtocol::Mcp,
+            false,
+            InstanceKind::PersistentDev,
+        )
+        .await
+        .expect("mcp bootstrap must not fail startup on broken active pointer chain");
         assert!(
             mcp_service.is_release_profile_blocked("default"),
             "mcp bootstrap must block failing active pointer `default` on Store"

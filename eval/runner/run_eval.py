@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 from datetime import datetime, timezone
 import errno
+import importlib
 import importlib.util
 import inspect
 import json
@@ -41,8 +42,39 @@ def _load_sibling(name: str, filename: str) -> Any:
     return mod
 
 
+def _load_rsia_backend() -> Any:
+    """Load eval/memmin/rsia_backend.py, reusing any existing canonical module instance."""
+    path = (Path(__file__).resolve().parents[1] / "memmin" / "rsia_backend.py").resolve()
+    target = os.path.realpath(str(path))
+    for mod in list(sys.modules.values()):
+        ef = getattr(mod, "__file__", None)
+        if ef and os.path.realpath(ef) == target:
+            return mod
+    repo_root = str(Path(__file__).resolve().parents[2])
+    added = False
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+        added = True
+    prev, sys.dont_write_bytecode = sys.dont_write_bytecode, True
+    try:
+        return importlib.import_module("eval.memmin.rsia_backend")
+    finally:
+        sys.dont_write_bytecode = prev
+        if added and repo_root in sys.path:
+            sys.path.remove(repo_root)
+
+
+def _active_rsia_backend() -> Any:
+    """Return the active canonical eval.memmin.rsia_backend module."""
+    candidate = sys.modules.get("eval.memmin.rsia_backend")
+    if candidate is not None:
+        return candidate
+    return rsia_backend_mod
+
+
 runner_mod = _load_sibling("rsia_two_arm_runner", "runner.py")
 gate0_report_mod = _load_sibling("rsia_gate0_report", "gate0_report.py")
+rsia_backend_mod = _load_rsia_backend()
 metering_proxy = runner_mod.metering_proxy
 dispatch_ledger = runner_mod.dispatch_ledger
 grader_mod = runner_mod.grader_mod
@@ -58,6 +90,9 @@ FIXED_EVAL_ROOT: Path = Path("/var/tmp/rsia-eval-root")
 _FORBIDDEN_CONFIG_PATH_KEYS = frozenset(
     {"eval_root", "ledger_root", "dispatches_path", "inflight_log_path"}
 )
+_FORBIDDEN_KERNEL_CONFIG_KEYS = frozenset(
+    {"backend_binary_info", "in_process_tag_build", "build_v1_0_1_kernel_from_tag"}
+)
 _ALLOWED_LEDGER_CONFIG_KEYS = frozenset(
     {
         "budget_line",
@@ -70,7 +105,7 @@ _ALLOWED_LEDGER_CONFIG_KEYS = frozenset(
         "prior_authorizations",
     }
 )
-_ALLOWED_PRIOR_AUTH_KEYS = frozenset({"authorization_seq", "part_names", "registration_id"})
+_ALLOWED_PRIOR_AUTH_KEYS = frozenset({"authorization_seq", "registration_id"})
 
 
 def _strict_json_object_pairs_hook(pairs: Sequence[tuple[str, Any]]) -> dict[str, Any]:
@@ -226,7 +261,14 @@ def derive_fixed_init_marker_path(budget_line: str, registration_id: str | None)
     return marker_dir / dispatch_ledger.LEDGER_INIT_MARKER_NAME
 
 
-def _write_init_marker_atomic(marker_path: Path, ledger_cfg: Any) -> bool:
+def _write_init_marker_atomic(
+    marker_path: Path,
+    ledger_cfg: Any,
+    *,
+    ledger_instance_id: str,
+    authorization_seq: int | None = None,
+    limit_digest: str | None = None,
+) -> bool:
     """Atomically create ledger-init.json beneath FIXED_LEDGER_INIT_ROOT without creating the root."""
     init_root = dispatch_ledger.FIXED_LEDGER_INIT_ROOT
     dispatch_ledger.verify_fixed_root_ownership(init_root)
@@ -248,14 +290,15 @@ def _write_init_marker_atomic(marker_path: Path, ledger_cfg: Any) -> bool:
                 f"non-directory path blocks init marker directory: {nxt}"
             )
         cur = nxt
-    payload_obj = {
-        "schema": dispatch_ledger.LEDGER_INIT_MARKER_SCHEMA,
-        "budget_line": ledger_cfg.budget_line,
-        "registration_id": ledger_cfg.registration_id,
-        "authorization_seq": ledger_cfg.authorization_seq,
-        "limit_digest": dispatch_ledger._compute_limit_digest(ledger_cfg),
-        "created_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-    }
+    try:
+        payload_obj = dispatch_ledger.build_ledger_init_marker_payload(
+            ledger_cfg,
+            ledger_instance_id=ledger_instance_id,
+            authorization_seq=authorization_seq,
+            limit_digest=limit_digest,
+        )
+    except ValueError as exc:
+        raise runner_mod.PreDispatchCheckError(str(exc)) from exc
     payload = dispatch_ledger.canonical_jcs_bytes(payload_obj) + b"\n"
     return dispatch_ledger._publish_marker_exclusive_atomic(
         marker_path,
@@ -267,6 +310,8 @@ def _write_init_marker_atomic(marker_path: Path, ledger_cfg: Any) -> bool:
 
 def build_hard_stop_config_from_run_config(
     cfg: Mapping[str, Any],
+    *,
+    require_fresh_origin_main: bool = False,
 ) -> tuple[Path, Any]:
     """Validate run config and build (fixed_eval_root, HardStopConfig) strictly from FIXED_EVAL_ROOT.
 
@@ -282,6 +327,12 @@ def build_hard_stop_config_from_run_config(
             raise runner_mod.PreDispatchCheckError(
                 f"run configuration must not specify {forbidden!r}; "
                 "evaluation root and ledger paths are fixed and derived internally"
+            )
+    for forbidden_kernel_key in sorted(_FORBIDDEN_KERNEL_CONFIG_KEYS):
+        if forbidden_kernel_key in cfg:
+            raise runner_mod.PreDispatchCheckError(
+                f"run configuration must not specify {forbidden_kernel_key!r}; "
+                "paid evaluation verifies registered kernel binary identity live on disk and via /v1/health"
             )
 
     ledger_cfg_raw = cfg.get("ledger")
@@ -366,6 +417,11 @@ def build_hard_stop_config_from_run_config(
         )
 
     is_loopback = _is_loopback_model_endpoint(cfg.get("model_endpoint"))
+    if (not is_loopback) and ("arm_loopback_port" in cfg):
+        raise runner_mod.PreDispatchCheckError(
+            "non-loopback run configuration must not specify 'arm_loopback_port'; "
+            "kernel backend and surrogate ports are managed internally by VerifiedKernelHandle"
+        )
     fixed_eval_root, ledger_root, dispatches_path, inflight_log_path = (
         derive_fixed_ledger_paths(budget_line, registration_id, is_loopback=is_loopback)
     )
@@ -398,6 +454,7 @@ def build_hard_stop_config_from_run_config(
             raise runner_mod.PreDispatchCheckError(
                 "ledger.prior_authorizations must be a list"
             )
+        parsed_prior_meta: list[tuple[int, str | None, str | None, Path, Path]] = []
         for idx, item in enumerate(raw_priors):
             if not isinstance(item, Mapping):
                 raise runner_mod.PreDispatchCheckError(
@@ -409,6 +466,11 @@ def build_hard_stop_config_from_run_config(
                         f"ledger.prior_authorizations[{idx}] must not specify {forbidden!r}; "
                         "prior ledger paths are derived from FIXED_EVAL_ROOT"
                     )
+            if "part_names" in item:
+                raise runner_mod.PreDispatchCheckError(
+                    f"ledger.prior_authorizations[{idx}] must not specify 'part_names'; "
+                    "prior part_names are derived exclusively from authorization files on refs/remotes/origin/main"
+                )
             unknown_prior = sorted(set(item.keys()) - _ALLOWED_PRIOR_AUTH_KEYS)
             if unknown_prior:
                 raise runner_mod.PreDispatchCheckError(
@@ -436,25 +498,50 @@ def build_hard_stop_config_from_run_config(
             _, _, p_dispatches, p_inflight = derive_fixed_ledger_paths(
                 budget_line, eff_prior_reg, is_loopback=is_loopback
             )
-            raw_p_parts = item.get("part_names", ())
-            if not isinstance(raw_p_parts, (list, tuple)) or any(
-                type(x) is not str for x in raw_p_parts
-            ):
+            parsed_prior_meta.append((p_seq, p_reg, eff_prior_reg, p_dispatches, p_inflight))
+
+        if parsed_prior_meta:
+            raw_repo_root = cfg.get("repo_root")
+            if type(raw_repo_root) is not str or not raw_repo_root:
                 raise runner_mod.PreDispatchCheckError(
-                    f"ledger.prior_authorizations[{idx}].part_names must be a list of strings"
+                    "run configuration requires 'repo_root' to load prior part_names from refs/remotes/origin/main"
                 )
-            try:
-                prior_specs.append(
-                    dispatch_ledger.PriorAuthorizationSpec(
-                        authorization_seq=p_seq,
-                        dispatches_path=p_dispatches,
-                        inflight_log_path=p_inflight,
-                        part_names=tuple(raw_p_parts),
-                        registration_id=p_reg,
+            if require_fresh_origin_main and not is_loopback:
+                try:
+                    main_dispatch_verify_mod.verify_repo_not_shallow_and_origin_main_fresh(
+                        Path(raw_repo_root)
                     )
+                except main_dispatch_verify_mod.MainDispatchVerifyError as exc:
+                    raise runner_mod.PreDispatchCheckError(str(exc)) from exc
+            try:
+                main_parts_by_seq, _ = main_dispatch_verify_mod.load_prior_part_names_from_main(
+                    repo_root=Path(raw_repo_root),
+                    budget_line=budget_line,
+                    registration_id=registration_id,
+                    authorization_seq=authorization_seq,
+                    authorization_file=cfg.get("authorization_file"),
+                    prior_entries=[
+                        (p_seq, eff_prior_reg)
+                        for p_seq, _p_reg, eff_prior_reg, _pd, _pi in parsed_prior_meta
+                    ],
                 )
-            except ValueError as exc:
-                raise runner_mod.PreDispatchCheckError(str(exc)) from exc
+            except main_dispatch_verify_mod.MainDispatchVerifyError as exc:
+                raise runner_mod.PreDispatchCheckError(
+                    f"failed to load prior part_names from refs/remotes/origin/main: {exc}"
+                ) from exc
+            for p_seq, p_reg, _eff_prior_reg, p_dispatches, p_inflight in parsed_prior_meta:
+                try:
+                    prior_specs.append(
+                        dispatch_ledger.PriorAuthorizationSpec(
+                            authorization_seq=p_seq,
+                            dispatches_path=p_dispatches,
+                            inflight_log_path=p_inflight,
+                            part_names=main_parts_by_seq[p_seq],
+                            registration_id=p_reg,
+                        )
+                    )
+                except ValueError as exc:
+                    raise runner_mod.PreDispatchCheckError(str(exc)) from exc
 
     ledger_cfg = dispatch_ledger.HardStopConfig(
         budget_line=budget_line,
@@ -560,12 +647,12 @@ def run_production_evaluation(
     registration_commit: str,
     shared_host_config_dir: Path,
     expected_hook_config_sha256: str,
-    arm_loopback_port: int,
     agent_token_source: Path,
     budget_line: str,
     part: str | None,
     c_cap_usd_micros: int | None,
     plan: Sequence[Any],
+    arm_loopback_port: int | None = None,
     allowed_tool_types: Sequence[str] | frozenset[str] = (),
     credential_file: Path | None = None,
     credential_header: str = "x-api-key",
@@ -596,6 +683,9 @@ def run_production_evaluation(
     validator_script: Path | None = None,
     main_ref: str = main_dispatch_verify_mod.MAIN_REF,
     validator_timeout_secs: float = 120.0,
+    rsia_binary: Path | str | None = None,
+    rsia_binary_sha256: str | None = None,
+    backend_binary_info: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Verify budget authorization online and run a full serial evaluation through TwoArmRunner.
 
@@ -606,6 +696,10 @@ def run_production_evaluation(
         both be ``True``, ``grader_bwrap_isolation_supported()`` must be ``True``,
         ``executor_fn`` must be ``None``, and ``bwrap_executor_argv`` must be
         provided;
+      - kernel binary identity must verify as ``backend_identity == "registered_digest"``
+        via ``rsia_backend.verify_registered_kernel_binary_for_paid_entry``
+        (refusing empty ``REGISTERED_KERNEL_BINARY_SHA256``, ``built_from_tag``,
+        ``unverified``, or mismatched on-disk/health digests);
       - constructs the proxy factory exclusively via
         ``make_verified_bound_proxy_factory`` and wires per-arm online
         authorization re-verification before every arm launch.
@@ -647,113 +741,145 @@ def run_production_evaluation(
             raise runner_mod.PreDispatchCheckError(
                 "non-loopback production runs require pinned bwrap_executor_argv"
             )
+        if arm_loopback_port is not None:
+            raise runner_mod.PreDispatchCheckError(
+                "non-loopback production runs must not specify arm_loopback_port"
+            )
     _validate_eval_root_for_endpoint(eval_root=eval_root, is_loopback=is_loopback)
 
-    effective_on_arm_complete = on_arm_complete
-    if level == "gate0" and part == "main":
-        if on_arm_complete is not None:
-            raise runner_mod.PreDispatchCheckError(
-                "gate0 main automatically wires InterimStopMonitor; external on_arm_complete is forbidden"
+    rb_mod = _active_rsia_backend()
+    kernel_handle: Any | None = None
+    if not is_loopback:
+        stage_forbidden_roots: list[Path] = [
+            Path(eval_root),
+            Path(shared_host_config_dir),
+            Path(repo_root),
+            *(Path(p) for p in bwrap_extra_ro_paths),
+        ]
+        if bwrap_executor_argv:
+            stage_forbidden_roots.append(Path(bwrap_executor_argv[0]))
+        try:
+            kernel_handle = rb_mod.verify_registered_kernel_binary_for_paid_entry(
+                rsia_binary=rsia_binary,
+                expected_binary_sha256=rsia_binary_sha256,
+                backend_binary_info=backend_binary_info,
+                forbidden_roots=tuple(stage_forbidden_roots),
             )
-        if type(expected_runs_per_arm) is not int or expected_runs_per_arm < 1:
-            raise runner_mod.PreDispatchCheckError(
-                "gate0 main requires integer expected_runs_per_arm >= 1"
-            )
-        if type(interim_seed) is not int:
-            raise runner_mod.PreDispatchCheckError(
-                "gate0 main requires integer interim_seed"
-            )
-        if type(interim_valid_clusters) is not int or interim_valid_clusters < 1:
-            raise runner_mod.PreDispatchCheckError(
-                "gate0 main requires integer interim_valid_clusters >= 1"
-            )
-        cluster_order: list[str] = []
-        seen_clusters: set[str] = set()
-        for spec in plan:
-            cid = str(spec.cluster_id)
-            if cid not in seen_clusters:
-                seen_clusters.add(cid)
-                cluster_order.append(cid)
-        if not cluster_order:
-            raise runner_mod.PreDispatchCheckError("gate0 main requires a non-empty plan")
-        eff_treat, eff_ctrl = _resolve_gate0_main_arms(
-            plan, treatment_arm=treatment_arm, control_arm=control_arm
-        )
-        effective_on_arm_complete = gate0_report_mod.InterimStopMonitor(
-            cluster_order=cluster_order,
-            treatment_arm=eff_treat,
-            control_arm=eff_ctrl,
-            expected_runs_per_arm=expected_runs_per_arm,
-            interim_valid_clusters=interim_valid_clusters,
-            seed=interim_seed,
-        )
+        except rb_mod.PaidKernelIdentityError as exc:
+            raise runner_mod.PreDispatchCheckError(str(exc)) from exc
 
-    factory, verified_main_commit = runner_mod.make_verified_bound_proxy_factory(
-        ledger=ledger,
-        repo_root=Path(repo_root),
-        authorization_file=authorization_file,
-        model_endpoint=model_endpoint,
-        network_allowlist=network_allowlist,
-        prices=prices,
-        profile_max_output_tokens=profile_max_output_tokens,
-        expected_model_version=expected_model_version,
-        allowed_request_body_keys=allowed_request_body_keys,
-        allowed_request_headers=allowed_request_headers,
-        allowed_tool_types=allowed_tool_types,
-        credential_file=credential_file,
-        credential_header=credential_header,
-        credential_prefix=credential_prefix,
-        wall_clock_limit_ms=wall_clock_limit_ms,
-        main_cap_in=cap_in,
-        main_cap_out=cap_out,
-        pilot_cap_in=pilot_cap_in,
-        pilot_cap_out=pilot_cap_out,
-        validator_script=validator_script,
-        main_ref=main_ref,
-        validator_timeout_secs=validator_timeout_secs,
-    )
+    try:
+        with rb_mod.install_kernel_handle_signal_cleanup():
+            effective_on_arm_complete = on_arm_complete
+            if level == "gate0" and part == "main":
+                if on_arm_complete is not None:
+                    raise runner_mod.PreDispatchCheckError(
+                        "gate0 main automatically wires InterimStopMonitor; external on_arm_complete is forbidden"
+                    )
+                if type(expected_runs_per_arm) is not int or expected_runs_per_arm < 1:
+                    raise runner_mod.PreDispatchCheckError(
+                        "gate0 main requires integer expected_runs_per_arm >= 1"
+                    )
+                if type(interim_seed) is not int:
+                    raise runner_mod.PreDispatchCheckError(
+                        "gate0 main requires integer interim_seed"
+                    )
+                if type(interim_valid_clusters) is not int or interim_valid_clusters < 1:
+                    raise runner_mod.PreDispatchCheckError(
+                        "gate0 main requires integer interim_valid_clusters >= 1"
+                    )
+                cluster_order: list[str] = []
+                seen_clusters: set[str] = set()
+                for spec in plan:
+                    cid = str(spec.cluster_id)
+                    if cid not in seen_clusters:
+                        seen_clusters.add(cid)
+                        cluster_order.append(cid)
+                if not cluster_order:
+                    raise runner_mod.PreDispatchCheckError("gate0 main requires a non-empty plan")
+                eff_treat, eff_ctrl = _resolve_gate0_main_arms(
+                    plan, treatment_arm=treatment_arm, control_arm=control_arm
+                )
+                effective_on_arm_complete = gate0_report_mod.InterimStopMonitor(
+                    cluster_order=cluster_order,
+                    treatment_arm=eff_treat,
+                    control_arm=eff_ctrl,
+                    expected_runs_per_arm=expected_runs_per_arm,
+                    interim_valid_clusters=interim_valid_clusters,
+                    seed=interim_seed,
+                )
 
-    runner = runner_mod.TwoArmRunner(
-        registration_id=registration_id,
-        level=level,
-        eval_root=Path(eval_root),
-        outcomes_path=Path(outcomes_path),
-        transcript_manifest_path=Path(transcript_manifest_path),
-        registration_repo_root=Path(repo_root),
-        registration_commit=registration_commit,
-        shared_host_config_dir=Path(shared_host_config_dir),
-        expected_hook_config_sha256=expected_hook_config_sha256,
-        proxy_factory=factory,
-        arm_loopback_port=arm_loopback_port,
-        agent_token_source=Path(agent_token_source),
-        budget_line=budget_line,
-        part=part,
-        c_cap_usd_micros=c_cap_usd_micros,
-        price_snapshot=prices,
-        expected_model_version=expected_model_version,
-        executor_fn=executor_fn,
-        exposure_ledger_path=exposure_ledger_path,
-        forbidden_arm_names=forbidden_arm_names,
-        bait_credential=bait_credential,
-        cap_in=cap_in,
-        cap_out=cap_out,
-        pilot_cap_in=pilot_cap_in,
-        pilot_cap_out=pilot_cap_out,
-        wall_clock_limit_ms=wall_clock_limit_ms,
-        per_arm_auth_check=factory.reverify_authorization,
-        on_arm_complete=effective_on_arm_complete,
-        allow_resume=bool(allow_resume),
-        require_bwrap_isolation=bool(require_bwrap_isolation),
-        require_grader_bwrap_isolation=bool(require_grader_bwrap_isolation),
-        bwrap_path=Path(bwrap_path),
-        bwrap_env_record_path=bwrap_env_record_path,
-        bwrap_forbidden_paths=bwrap_forbidden_paths,
-        bwrap_extra_ro_paths=bwrap_extra_ro_paths,
-        bwrap_executor_argv=bwrap_executor_argv,
-    )
-    summary = runner.run_all(plan)
-    summary["verified_main_commit"] = verified_main_commit
-    return summary
+            factory, verified_main_commit = runner_mod.make_verified_bound_proxy_factory(
+                ledger=ledger,
+                repo_root=Path(repo_root),
+                authorization_file=authorization_file,
+                model_endpoint=model_endpoint,
+                network_allowlist=network_allowlist,
+                prices=prices,
+                profile_max_output_tokens=profile_max_output_tokens,
+                expected_model_version=expected_model_version,
+                allowed_request_body_keys=allowed_request_body_keys,
+                allowed_request_headers=allowed_request_headers,
+                allowed_tool_types=allowed_tool_types,
+                credential_file=credential_file,
+                credential_header=credential_header,
+                credential_prefix=credential_prefix,
+                wall_clock_limit_ms=wall_clock_limit_ms,
+                main_cap_in=cap_in,
+                main_cap_out=cap_out,
+                pilot_cap_in=pilot_cap_in,
+                pilot_cap_out=pilot_cap_out,
+                validator_script=validator_script,
+                main_ref=main_ref,
+                validator_timeout_secs=validator_timeout_secs,
+                kernel_handle=kernel_handle,
+            )
+
+            runner = runner_mod.TwoArmRunner(
+                registration_id=registration_id,
+                level=level,
+                eval_root=Path(eval_root),
+                outcomes_path=Path(outcomes_path),
+                transcript_manifest_path=Path(transcript_manifest_path),
+                registration_repo_root=Path(repo_root),
+                registration_commit=registration_commit,
+                shared_host_config_dir=Path(shared_host_config_dir),
+                expected_hook_config_sha256=expected_hook_config_sha256,
+                proxy_factory=factory,
+                arm_loopback_port=arm_loopback_port,
+                kernel_handle=kernel_handle,
+                agent_token_source=Path(agent_token_source),
+                budget_line=budget_line,
+                part=part,
+                c_cap_usd_micros=c_cap_usd_micros,
+                price_snapshot=prices,
+                expected_model_version=expected_model_version,
+                executor_fn=executor_fn,
+                exposure_ledger_path=exposure_ledger_path,
+                forbidden_arm_names=forbidden_arm_names,
+                bait_credential=bait_credential,
+                cap_in=cap_in,
+                cap_out=cap_out,
+                pilot_cap_in=pilot_cap_in,
+                pilot_cap_out=pilot_cap_out,
+                wall_clock_limit_ms=wall_clock_limit_ms,
+                per_arm_auth_check=factory.reverify_authorization,
+                on_arm_complete=effective_on_arm_complete,
+                allow_resume=bool(allow_resume),
+                require_bwrap_isolation=bool(require_bwrap_isolation),
+                require_grader_bwrap_isolation=bool(require_grader_bwrap_isolation),
+                bwrap_path=Path(bwrap_path),
+                bwrap_env_record_path=bwrap_env_record_path,
+                bwrap_forbidden_paths=bwrap_forbidden_paths,
+                bwrap_extra_ro_paths=bwrap_extra_ro_paths,
+                bwrap_executor_argv=bwrap_executor_argv,
+            )
+            summary = runner.run_all(plan)
+            summary["verified_main_commit"] = verified_main_commit
+            return summary
+    finally:
+        if kernel_handle is not None and type(kernel_handle) is rb_mod.VerifiedKernelHandle:
+            rb_mod.VerifiedKernelHandle.close(kernel_handle)
 
 
 def _build_plan_from_config(raw_plan: Sequence[Mapping[str, Any]]) -> list[Any]:
@@ -828,7 +954,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
     cfg = _load_run_config_json(args.config)
-    fixed_eval_root, ledger_cfg = build_hard_stop_config_from_run_config(cfg)
+    fixed_eval_root, ledger_cfg = build_hard_stop_config_from_run_config(
+        cfg,
+        require_fresh_origin_main=bool(args.init_ledger),
+    )
     is_loopback = _is_loopback_model_endpoint(cfg["model_endpoint"])
 
     if is_loopback:
@@ -874,7 +1003,76 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
 
         if args.init_ledger:
+            raw_repo_root = cfg.get("repo_root")
+            raw_auth_file = cfg.get("authorization_file")
+            if type(raw_repo_root) is not str or not raw_repo_root:
+                raise runner_mod.PreDispatchCheckError(
+                    "--init-ledger requires 'repo_root' to verify origin/main authorization series"
+                )
+            if type(raw_auth_file) is not str or not raw_auth_file:
+                raise runner_mod.PreDispatchCheckError(
+                    "--init-ledger requires 'authorization_file' to verify origin/main authorization series"
+                )
+            repo_root_p = Path(raw_repo_root)
+            main_marker_rel = dispatch_ledger.expected_ledger_init_marker_rel_path(
+                ledger_cfg.budget_line, ledger_cfg.registration_id
+            )
+
+            def _check_main_series_for_init(
+                *,
+                require_marker_absent: bool,
+                existing_inst: str | None = None,
+                existing_hdr_seq: int | None = None,
+                existing_hdr_limit: str | None = None,
+            ) -> None:
+                try:
+                    main_dispatch_verify_mod.verify_main_authorization_series_for_init(
+                        repo_root=repo_root_p,
+                        config=ledger_cfg,
+                        authorization_file=raw_auth_file,
+                        require_marker_absent_on_main=require_marker_absent,
+                        existing_ledger_instance_id=existing_inst,
+                        existing_wal_header_seq=existing_hdr_seq,
+                        existing_wal_header_limit_sha256=existing_hdr_limit,
+                    )
+                except main_dispatch_verify_mod.MainDispatchVerifyError as exc:
+                    raise runner_mod.PreDispatchCheckError(str(exc)) from exc
+
             if both_present and marker_exists and not sentinel_exists:
+                try:
+                    wal_hdr = dispatch_ledger.read_wal_header_from_disk(
+                        ledger_cfg.inflight_log_path,
+                        expected_budget_line=ledger_cfg.budget_line,
+                    )
+                    raw_local_marker = dispatch_ledger._read_regular_bytes(marker_path)
+                    local_marker_doc = dispatch_ledger._strict_json_loads(
+                        raw_local_marker.decode("utf-8")
+                    )
+                    dispatch_ledger.validate_ledger_init_marker_doc(
+                        local_marker_doc,
+                        expected_budget_line=ledger_cfg.budget_line,
+                        expected_registration_id=ledger_cfg.registration_id,
+                        expected_max_seq=ledger_cfg.authorization_seq,
+                        expected_wal_header_seq=wal_hdr["authorization_seq"],
+                        expected_wal_header_limit_sha256=wal_hdr["limit_sha256"],
+                        expected_ledger_instance_id=wal_hdr["ledger_instance_id"],
+                        source_label=str(marker_path),
+                    )
+                except (
+                    OSError,
+                    UnicodeDecodeError,
+                    ValueError,
+                    dispatch_ledger.LedgerError,
+                ) as exc:
+                    raise runner_mod.PreDispatchCheckError(
+                        f"cannot confirm already-initialized ledger: {exc}"
+                    ) from exc
+                _check_main_series_for_init(
+                    require_marker_absent=False,
+                    existing_inst=str(wal_hdr["ledger_instance_id"]),
+                    existing_hdr_seq=int(wal_hdr["authorization_seq"]),
+                    existing_hdr_limit=str(wal_hdr["limit_sha256"]),
+                )
                 print(
                     json.dumps(
                         {
@@ -883,6 +1081,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                             "budget_line": ledger_cfg.budget_line,
                             "registration_id": ledger_cfg.registration_id,
                             "authorization_seq": ledger_cfg.authorization_seq,
+                            "ledger_instance_id": wal_hdr["ledger_instance_id"],
+                            "main_init_marker_rel_path": main_marker_rel,
                             "dispatches_path": str(ledger_cfg.dispatches_path),
                             "inflight_log_path": str(ledger_cfg.inflight_log_path),
                             "init_marker_path": str(marker_path),
@@ -894,7 +1094,21 @@ def main(argv: Sequence[str] | None = None) -> int:
             if both_present and not marker_exists and not sentinel_exists:
                 with dispatch_ledger.HardStopDispatchLedger(ledger_cfg) as ledger_ctx:
                     ledger_ctx.recover()
-                    _write_init_marker_atomic(marker_path, ledger_cfg)
+                    inst_id = ledger_ctx.ledger_instance_id
+                    assert isinstance(inst_id, str)
+                    _check_main_series_for_init(
+                        require_marker_absent=False,
+                        existing_inst=inst_id,
+                        existing_hdr_seq=ledger_ctx.wal_header_authorization_seq,
+                        existing_hdr_limit=ledger_ctx.wal_header_limit_sha256,
+                    )
+                    _write_init_marker_atomic(
+                        marker_path,
+                        ledger_cfg,
+                        ledger_instance_id=inst_id,
+                        authorization_seq=ledger_ctx.wal_header_authorization_seq,
+                        limit_digest=ledger_ctx.wal_header_limit_sha256,
+                    )
                 print(
                     json.dumps(
                         {
@@ -903,6 +1117,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                             "budget_line": ledger_cfg.budget_line,
                             "registration_id": ledger_cfg.registration_id,
                             "authorization_seq": ledger_cfg.authorization_seq,
+                            "ledger_instance_id": inst_id,
+                            "main_init_marker_rel_path": main_marker_rel,
                             "dispatches_path": str(ledger_cfg.dispatches_path),
                             "inflight_log_path": str(ledger_cfg.inflight_log_path),
                             "init_marker_path": str(marker_path),
@@ -912,8 +1128,17 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
                 return 0
             if neither_present and not traces:
-                with dispatch_ledger.HardStopDispatchLedger.initialize_new(ledger_cfg):
-                    _write_init_marker_atomic(marker_path, ledger_cfg)
+                _check_main_series_for_init(require_marker_absent=True)
+                with dispatch_ledger.HardStopDispatchLedger.initialize_new(ledger_cfg) as ledger_ctx:
+                    inst_id = ledger_ctx.ledger_instance_id
+                    assert isinstance(inst_id, str)
+                    _write_init_marker_atomic(
+                        marker_path,
+                        ledger_cfg,
+                        ledger_instance_id=inst_id,
+                        authorization_seq=ledger_ctx.wal_header_authorization_seq,
+                        limit_digest=ledger_ctx.wal_header_limit_sha256,
+                    )
                 print(
                     json.dumps(
                         {
@@ -922,6 +1147,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                             "budget_line": ledger_cfg.budget_line,
                             "registration_id": ledger_cfg.registration_id,
                             "authorization_seq": ledger_cfg.authorization_seq,
+                            "ledger_instance_id": inst_id,
+                            "main_init_marker_rel_path": main_marker_rel,
                             "dispatches_path": str(ledger_cfg.dispatches_path),
                             "inflight_log_path": str(ledger_cfg.inflight_log_path),
                             "init_marker_path": str(marker_path),
@@ -946,8 +1173,17 @@ def main(argv: Sequence[str] | None = None) -> int:
                 raise runner_mod.PreDispatchCheckError(
                     f"cannot resume interrupted ledger initialization ({why}); manual remediation required"
                 )
-            with dispatch_ledger.HardStopDispatchLedger.resume_interrupted_init(ledger_cfg):
-                _write_init_marker_atomic(marker_path, ledger_cfg)
+            _check_main_series_for_init(require_marker_absent=True)
+            with dispatch_ledger.HardStopDispatchLedger.resume_interrupted_init(ledger_cfg) as ledger_ctx:
+                inst_id = ledger_ctx.ledger_instance_id
+                assert isinstance(inst_id, str)
+                _write_init_marker_atomic(
+                    marker_path,
+                    ledger_cfg,
+                    ledger_instance_id=inst_id,
+                    authorization_seq=ledger_ctx.wal_header_authorization_seq,
+                    limit_digest=ledger_ctx.wal_header_limit_sha256,
+                )
             print(
                 json.dumps(
                     {
@@ -956,6 +1192,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                         "budget_line": ledger_cfg.budget_line,
                         "registration_id": ledger_cfg.registration_id,
                         "authorization_seq": ledger_cfg.authorization_seq,
+                        "ledger_instance_id": inst_id,
+                        "main_init_marker_rel_path": main_marker_rel,
                         "dispatches_path": str(ledger_cfg.dispatches_path),
                         "inflight_log_path": str(ledger_cfg.inflight_log_path),
                         "init_marker_path": str(marker_path),
@@ -981,7 +1219,15 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     with ledger_ctx as ledger:
         if backfill_marker_path is not None:
-            _write_init_marker_atomic(backfill_marker_path, ledger_cfg)
+            inst_id = ledger.ledger_instance_id
+            assert isinstance(inst_id, str)
+            _write_init_marker_atomic(
+                backfill_marker_path,
+                ledger_cfg,
+                ledger_instance_id=inst_id,
+                authorization_seq=ledger.wal_header_authorization_seq,
+                limit_digest=ledger.wal_header_limit_sha256,
+            )
         summary = run_production_evaluation(
             ledger=ledger,
             repo_root=Path(cfg["repo_root"]),
@@ -1005,7 +1251,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             registration_commit=str(cfg["registration_commit"]),
             shared_host_config_dir=Path(cfg["shared_host_config_dir"]),
             expected_hook_config_sha256=str(cfg["expected_hook_config_sha256"]),
-            arm_loopback_port=int(cfg["arm_loopback_port"]),
+            arm_loopback_port=(
+                int(cfg["arm_loopback_port"])
+                if cfg.get("arm_loopback_port") is not None
+                else None
+            ),
             agent_token_source=Path(cfg["agent_token_source"]),
             budget_line=str(cfg["budget_line"]),
             part=cfg.get("part"),
@@ -1033,6 +1283,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             bwrap_executor_argv=(
                 tuple(cfg["bwrap_executor_argv"]) if cfg.get("bwrap_executor_argv") else None
             ),
+            rsia_binary=(
+                Path(cfg["rsia_binary"])
+                if isinstance(cfg.get("rsia_binary"), str) and cfg.get("rsia_binary")
+                else cfg.get("rsia_binary")
+            ),
+            rsia_binary_sha256=cfg.get("rsia_binary_sha256"),
         )
     print(json.dumps(summary, sort_keys=True))
     return 0

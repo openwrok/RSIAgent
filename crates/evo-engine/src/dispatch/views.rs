@@ -78,6 +78,20 @@ pub(super) const OPERATIONS: [&str; 13] = [
 /// # }
 /// ```
 ///
+/// Forbidden: destructuring private `namespace` field on [`ViewContext`] outside its module:
+/// ```compile_fail
+/// # fn check(ctx: evo_engine::dispatch::ViewContext) {
+/// let evo_engine::dispatch::ViewContext { namespace: _ } = ctx;
+/// # }
+/// ```
+///
+/// Forbidden: opening a write `session()` directly from [`ViewContext`]:
+/// ```compile_fail
+/// # fn check(ctx: &evo_engine::dispatch::ViewContext) {
+/// let _ = ctx.session();
+/// # }
+/// ```
+///
 /// Positive twin (opens a read-only transaction through [`ViewContext::begin_read`]):
 /// ```no_run
 /// # async fn check(ctx: &evo_engine::dispatch::ViewContext, ro: &evo_storage::views::ReadOnlyStore) -> evo_core::Result<()> {
@@ -100,6 +114,19 @@ pub(super) const OPERATIONS: [&str; 13] = [
 /// let tx = ctx.begin_read(ro).await?;
 /// tx.commit().await?;
 /// # Ok(()) }
+/// ```
+///
+/// Positive twin (exhaustive match over all five [`evo_core::Role`] variants):
+/// ```no_run
+/// # fn check(role: evo_core::Role) {
+/// match role {
+///     evo_core::Role::Agent
+///     | evo_core::Role::Host
+///     | evo_core::Role::Evaluator
+///     | evo_core::Role::Admin
+///     | evo_core::Role::Worker => {}
+/// }
+/// # }
 /// ```
 ///
 /// Forbidden: referencing `evo_core::Role::Observer` (Observer exists only at HTTP layer):
@@ -1002,7 +1029,12 @@ mod tests {
     fn view_context_has_only_namespace_and_role_has_no_observer() {
         let ctx = ViewContext::new("ns_a").unwrap();
         assert_eq!(ctx.namespace(), "ns_a");
-        // Exhaustive destructuring fails to compile if a second field is ever added (plan2:H1-09).
+        // Size equality with `String` plus exhaustive destructuring prove `ViewContext`
+        // carries only its single `namespace` field (plan2:H1-09).
+        assert_eq!(
+            std::mem::size_of::<ViewContext>(),
+            std::mem::size_of::<String>()
+        );
         let ViewContext { namespace } = ctx;
         assert_eq!(namespace, "ns_a");
 

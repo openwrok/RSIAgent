@@ -806,6 +806,34 @@ async fn archived_service_run_http_410_and_archive_capacity_409() {
     assert_eq!(body, json!({"error": {"code": "run_archived"}}));
     assert_eq!(version(&mut watcher).await, after_archive);
 
+    // Host record_application on archived run returns HTTP 410 run_archived with zero writes.
+    let host_ctx = Context::new(NS, "gateway-host", Role::Host).unwrap();
+    let snap = ReleaseStore::validate_run_snapshot_live(&host_ctx, &store, &run_id)
+        .await
+        .unwrap();
+    let (status, body) = send(
+        &app,
+        "/v1/host/application",
+        Some(HOST_TOKEN),
+        &json!({
+            "run_id": run_id,
+            "actual_request_material": snap.request_material,
+            "environment_digest": snap.environment_digest,
+            "host_surface_digest": snap.host_surface_digest,
+            "host_capabilities_digest": snap.host_capabilities_digest,
+            "offered": [],
+            "attached": [],
+            "used": [],
+            "execution_receipt_id": null,
+            "truncated": false,
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::GONE);
+    assert_eq!(body, json!({"error": {"code": "run_archived"}}));
+    assert_eq!(version(&mut watcher).await, after_archive);
+
     // At 200,000 archived service runs, HTTP submit returns 409
     // service_run_archive_capacity_exceeded with zero writes.
     let fill = evo_core::capacity::MAX_ARCHIVED_SERVICE_RUNS - 1;

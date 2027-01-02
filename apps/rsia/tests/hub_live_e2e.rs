@@ -18,6 +18,7 @@ use evo_core::contract::{
 };
 use evo_core::evidence::{ExecutionAttestation, Purpose, TaskOrigin};
 use evo_core::optimization::{OptimizationTrace, TraceOutcome};
+use evo_core::routing::{RoutingPolicy, RoutingStage};
 use evo_core::{Context, Role, Strategy, canonical_fingerprint, fingerprint, hash};
 use evo_engine::dispatch::{ManagementJobState, ManagementJobV2};
 use evo_engine::evidence::{StoredRunRecord, StoredTraceAuthority, store_trace_authority};
@@ -29,17 +30,24 @@ use evo_engine::release_store::{
     CurrentReleaseCandidateRecord, PERSISTENT_RELEASE_SCHEMA, PROFILE_POINTER_SCHEMA,
     PersistentProfilePointer, PersistentRelease, PersistentReleaseState, TypedSourceRef,
 };
+use evo_engine::service_registration::{
+    ServiceRegisterRequest, parse_service_register_request, registration_record,
+    transport_code_digest,
+};
 use evo_http::IDENTITIES_SCHEMA_V1;
 use evo_storage::budget::RootBudgetAuthorization;
+use evo_storage::routing::parse_routing_bind_request;
 use evo_storage::{Store, sqlx};
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, Permissions};
-use std::io::Write;
-use std::net::TcpListener;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 fn unique_test_namespace() -> String {
@@ -1228,5 +1236,713 @@ async fn hub_bff_and_findings_cli_live_integration_against_rsia_serve() {
         &fs::read(&bff_stderr).unwrap_or_default(),
         &all_secrets,
         "final bff stderr",
+    );
+}
+
+struct TripwireServer {
+    addr: std::net::SocketAddr,
+    accepts: Arc<AtomicUsize>,
+    http_requests: Arc<AtomicUsize>,
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl TripwireServer {
+    fn spawn() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind tripwire listener");
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let http_requests = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let accepts_bg = Arc::clone(&accepts);
+        let http_bg = Arc::clone(&http_requests);
+        let stop_bg = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        accepts_bg.fetch_add(1, Ordering::SeqCst);
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
+                        let mut buf = [0u8; 512];
+                        if let Ok(n) = stream.read(&mut buf)
+                            && n > 0
+                        {
+                            http_bg.fetch_add(1, Ordering::SeqCst);
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            );
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Self {
+            addr,
+            accepts,
+            http_requests,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn endpoint(&self, path: &str) -> String {
+        format!("http://{}{path}", self.addr)
+    }
+
+    fn accepts(&self) -> usize {
+        self.accepts.load(Ordering::SeqCst)
+    }
+
+    fn http_requests(&self) -> usize {
+        self.http_requests.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for TripwireServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+async fn full_db_snapshot(db_path: &Path) -> (i64, String) {
+    use sqlx::Connection;
+    let mut conn =
+        sqlx::SqliteConnection::connect(&format!("sqlite://{}?mode=ro", db_path.display()))
+            .await
+            .unwrap();
+    let data_ver: i64 = sqlx::query_scalar("PRAGMA data_version")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    conn.close().await.unwrap();
+
+    let opts = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(db_path)
+        .read_only(true);
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(opts)
+        .await
+        .unwrap();
+    let tables: Vec<String> = sqlx::query_scalar(
+        "SELECT name FROM sqlite_master
+         WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE 'skill_fts%'
+         ORDER BY name",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let mut out = String::new();
+    for table in tables {
+        let cols: Vec<String> = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "PRAGMA table_info(\"{table}\")"
+        )))
+        .fetch_all(&pool)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| sqlx::Row::try_get::<String, _>(&r, "name").unwrap())
+        .collect();
+        let select_cols = cols
+            .iter()
+            .map(|c| format!("quote(\"{c}\")"))
+            .collect::<Vec<_>>()
+            .join(" || ',' || ");
+        let order_cols = cols
+            .iter()
+            .map(|c| format!("\"{c}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!("SELECT {select_cols} FROM \"{table}\" ORDER BY {order_cols}");
+        let rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        out.push_str(&format!("{table}:{}:", rows.len()));
+        for row in rows {
+            out.push_str(&row);
+            out.push('\n');
+        }
+    }
+    pool.close().await;
+    (data_ver, hash(out.as_bytes()))
+}
+
+fn verify_lsof_tcp_output(
+    stdout: &str,
+    stderr: &str,
+    serve_pid: u32,
+    serve_port: u16,
+    forbidden_ports: &[u16],
+) {
+    let expected_local = format!("127.0.0.1:{serve_port}");
+    let mut saw_own_listen = false;
+    for line in stdout.lines().skip(1) {
+        let Some(tcp_pos) = line.find("TCP ") else {
+            continue;
+        };
+        let endpoint_desc = line[tcp_pos + 4..].trim();
+        for &port in forbidden_ports {
+            let needle = format!(":{port}");
+            assert!(
+                !endpoint_desc.contains(&needle),
+                "rsia serve opened forbidden TCP socket to port {port}: {line}"
+            );
+        }
+        if let Some((local, remote)) = endpoint_desc.split_once("->") {
+            assert_eq!(
+                local.trim(),
+                expected_local,
+                "rsia serve initiated outbound TCP connection instead of inbound serve socket: {line}"
+            );
+            assert!(
+                remote.trim().starts_with("127.0.0.1:"),
+                "rsia serve has non-loopback peer socket: {line}"
+            );
+        } else {
+            assert!(
+                endpoint_desc.starts_with(&expected_local),
+                "unexpected listening/unbound TCP socket on rsia serve: {line}"
+            );
+            if endpoint_desc.contains("(LISTEN)") {
+                saw_own_listen = true;
+            }
+        }
+    }
+    assert!(
+        saw_own_listen,
+        "lsof did not observe rsia serve listening socket on {expected_local} (pid {serve_pid}); stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+}
+
+fn assert_serve_has_no_outbound_tcp_sockets(
+    serve_pid: u32,
+    serve_port: u16,
+    forbidden_ports: &[u16],
+) {
+    let lsof_bin = if Path::new("/usr/bin/lsof").is_file() {
+        "/usr/bin/lsof"
+    } else if Path::new("/usr/sbin/lsof").is_file() {
+        "/usr/sbin/lsof"
+    } else {
+        "lsof"
+    };
+    let output = Command::new(lsof_bin)
+        .args(["-Pan", "-p", &serve_pid.to_string(), "-iTCP"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap_or_else(|err| {
+            panic!(
+                "failed to launch {lsof_bin} to inspect rsia serve TCP sockets (pid {serve_pid}): {err}"
+            )
+        });
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "{lsof_bin} exited with {:?} for pid {serve_pid}; stdout:\n{stdout}\nstderr:\n{stderr}",
+        output.status.code()
+    );
+    verify_lsof_tcp_output(&stdout, &stderr, serve_pid, serve_port, forbidden_ports);
+}
+
+/// H3-02(4): mount a live loopback fake model server and bind it in the active
+/// routing policy of a running `rsia serve` process, wire proxy tripwires and
+/// fail-closed `lsof` TCP socket inspection (requiring `rsia serve`'s own
+/// listening socket row to be observed), trigger all 8 currently wired H-3
+/// finding checks via `view.findings.list`, and assert zero model requests,
+/// zero proxy-routed outbound calls, zero persistent/active outbound TCP
+/// sockets observed on `rsia serve`, and zero DB writes (`plan2:H3-02`,
+/// `plan2:N-17`).
+#[tokio::test]
+async fn h3_02_findings_list_with_mounted_loopback_model_makes_zero_outbound_connections() {
+    let scratch = Scratch::new("h3-02-zero-egress");
+    let ns = unique_test_namespace();
+    let data_dir = scratch.0.join("data");
+    fs::DirBuilder::new().mode(0o700).create(&data_dir).unwrap();
+    let db_path = data_dir.join("rsia.sqlite3");
+    write_mode_file(&db_path, b"", 0o600);
+    let db_path = db_path.canonicalize().unwrap();
+
+    let fake_model = TripwireServer::spawn();
+    let proxy_tripwire = TripwireServer::spawn();
+
+    // Seed all 8 currently wired H-3 finding kinds plus a live registered + bound
+    // loopback fake model service across every implemented routable stage.
+    {
+        let store = Store::open(&db_path).await.unwrap();
+        let admin = Context::new(&ns, "admin-egress", Role::Admin).unwrap();
+        let now_s = store.now().unwrap();
+        let now_ms = now_s * 1_000;
+        let day_s = 86_400i64;
+        let week_ms = 7 * 86_400_000i64;
+
+        // 1. Register & bind the loopback fake model server across all implemented stages.
+        let service_id = "loopback-fake-model";
+        let ServiceRegisterRequest::Register(desc) = parse_service_register_request(&json!({
+            "request_key": "reg-loopback-fake-model",
+            "service_id": service_id,
+            "protocol": "chat_completions_nonstream_v1",
+            "endpoint": fake_model.endpoint("/v1/chat/completions"),
+            "model": "fake-loopback-model-v1",
+            "credential_kind": "local_loopback",
+            "credential_environment_key": null,
+            "credential_principal": "h3-02-fixture",
+            "max_output_tokens": 64,
+            "timeout_ms": 5_000,
+            "price": {
+                "currency": "USD",
+                "input_micros_per_mtok": 1_500_000,
+                "output_micros_per_mtok": 2_000_000,
+            },
+            "sampling_support": ["temperature_zero_v1"],
+            "declared_default_effort": null,
+        }))
+        .unwrap() else {
+            panic!("expected service register request");
+        };
+        let rec = registration_record(&ns, &desc, &transport_code_digest()).unwrap();
+        let mut stages = BTreeMap::new();
+        for stage in RoutingStage::ALL {
+            stages.insert(
+                stage.as_str(),
+                if stage.has_slot() {
+                    json!({"mode": "service", "service_id": service_id})
+                } else {
+                    json!({"mode": "none"})
+                },
+            );
+        }
+        let policy = RoutingPolicy::parse(
+            &json!({
+                "schema": "rsia.model_routing_policy.v1",
+                "namespace": &ns,
+                "sampling_profile": "temperature_zero_v1",
+                "stages": stages,
+            }),
+            &ns,
+        )
+        .unwrap();
+
+        let mut session = store.session().await.unwrap();
+        session
+            .insert_service_registration(
+                &admin,
+                service_id,
+                &rec.registration_json,
+                &rec.registration_digest,
+                service_id,
+                &hash(service_id.as_bytes()),
+                1,
+            )
+            .await
+            .unwrap();
+        let bind_req = parse_routing_bind_request(&json!({
+            "request_key": "bind-loopback-fake-model",
+            "expected_current_binding_seq": 0,
+            "policy": serde_json::to_value(&policy).unwrap(),
+        }))
+        .unwrap();
+        session
+            .bind_routing_policy(&admin, &bind_req, &transport_code_digest(), 10)
+            .await
+            .unwrap();
+
+        // 2. Seed `rollback_recorded`, `job_blocked`, and `capacity_near_limit` (9,000 events >= 90%).
+        let rel_rb = PersistentRelease {
+            id: "rel-rb-egress-1".into(),
+            schema_version: PERSISTENT_RELEASE_SCHEMA.into(),
+            candidate_id: "cand-rb-egress-1".into(),
+            bundle_digest: d("bundle-rb-egress-1"),
+            environment_digest: d("env-rb-egress-1"),
+            profile_id: "prof-egress".into(),
+            parent_digest: d("parent-rb-egress-1"),
+            baseline_bundle_digest: d("base-rb-egress-1"),
+            report_id: "rep-rb-egress-1".into(),
+            report_digest: d("repd-rb-egress-1"),
+            proposer_actor: "worker-1".into(),
+            evaluator_actor: "eval-egress".into(),
+            approved_by: "admin-egress".into(),
+            expected_parent_release_id: None,
+            expected_pointer_epoch: 2,
+            state: PersistentReleaseState::RolledBack,
+            delivery_environment_digest: None,
+        };
+        session
+            .put(&admin, "release", &rel_rb.id, admin.actor(), &rel_rb)
+            .await
+            .unwrap();
+
+        let blocked_job = ManagementJobV2 {
+            id: "job-blocked-egress-1".into(),
+            schema_version: "rsia.management_job.v2".into(),
+            operation: "seed.install".into(),
+            request_key: "rk-job-blocked-egress-1".into(),
+            payload_digest: d("job-blocked-egress-1"),
+            owner_actor: admin.actor().into(),
+            owner_role: Role::Admin,
+            state: ManagementJobState::Blocked,
+            step: "done".into(),
+            private_input_ref: "in-job-blocked-egress-1".into(),
+            result: None,
+            error_code: None,
+            cancel_requested: false,
+            lease_token: None,
+            lease_until: 0,
+            generation: 1,
+            diagnostics: Vec::new(),
+            created_at: now_s - 60,
+            finished_at: Some(now_s - 55),
+            cancel_arrival: None,
+            pending_terminal_state: None,
+            optimization: None,
+            backup: None,
+            routing_policy_digest: None,
+            routing_model_digest: None,
+            development_control_id: None,
+        };
+        session
+            .put(&admin, "job", &blocked_job.id, admin.actor(), &blocked_job)
+            .await
+            .unwrap();
+
+        session
+            .put(
+                &admin,
+                "artifact",
+                "imp-events-egress-90pct",
+                admin.actor(),
+                &json!({
+                    "id": "imp-events-egress-90pct",
+                    "schema_version": "rsia.e16.import_result.v3",
+                    "payload": {"aggregate_summary": {"total_events": 9_000}}
+                }),
+            )
+            .await
+            .unwrap();
+        session.commit().await.unwrap();
+
+        // 3. Seed `budget_low` (85% spent) and `budget_unreconciled` (uncertain call > 24h).
+        store
+            .authorize_root_budget(
+                &admin,
+                &RootBudgetAuthorization {
+                    billing_scope: "scope-egress-low".into(),
+                    root_budget_id: "rb-egress-low".into(),
+                    currency: "USD".into(),
+                    pricing_version: "pricing-v1".into(),
+                    payment_subject: "payer-egress".into(),
+                    authorization_receipt_digest: d("scope-egress-low"),
+                    per_call_cap_micros: 1_000_000,
+                    total_limit_micros: 10_000_000,
+                    allowed_namespaces: vec![ns.clone()],
+                    created_at: now_s - 500,
+                },
+            )
+            .await
+            .unwrap();
+
+        let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", db_path.display()))
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE root_budgets SET spent_micros = 8500000 WHERE billing_scope = 'scope-egress-low'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO root_budget_dispatch_groups (billing_scope, dispatch_group_id, owner_namespace, created_at)
+             VALUES ('scope-egress-low', 'grp-egress-1', ?1, ?2)",
+        )
+        .bind(&ns)
+        .bind(now_s - day_s - 200)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO root_budget_calls
+             (billing_scope, call_id, dispatch_group_id, namespace, stage, actual_input_digest,
+              reserved_micros, state, lease_token, lease_epoch, lease_until,
+              dispatch_id, execution_closed, execution_closed_at, execution_close_reason,
+              created_at, dispatched_at)
+             VALUES ('scope-egress-low', 'call-uncertain-egress-1', 'grp-egress-1', ?1, 'reflection', ?2,
+                     1000, 'uncertain', 'tok', 1, 0,
+                     'disp-egress-1', 1, ?3, 'done', ?3, ?3)",
+        )
+        .bind(&ns)
+        .bind(d("call-uncertain-egress-1"))
+        .bind(now_s - day_s - 120)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // 4. Seed `candidate_pending_stale` (> 7d) and `revoke_cleanup_pending` (> 24h).
+        //    No `backup.create` succeeded job exists -> `backup_stale` fires automatically.
+        sqlx::query(
+            "INSERT INTO view_candidate_index
+             (namespace, seq, candidate_id, parent_digest, bundle_digest, edit_manifest_digest,
+              report_id, report_digest, profile_id, proposer_actor, state, created_at_ms)
+             VALUES (?1, 1, 'cand-stale-egress-1', ?2, ?3, ?4, NULL, NULL, 'prof-egress', 'worker-1', 'pending', ?5)",
+        )
+        .bind(&ns)
+        .bind(d("p-cand-stale-egress-1"))
+        .bind(d("b-cand-stale-egress-1"))
+        .bind(d("e-cand-stale-egress-1"))
+        .bind(now_ms - week_ms - 60_000)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "INSERT INTO revoke_cleanup_jobs
+             (namespace, job_id, source_kind, source_id, watermark_seq, watermark_digest,
+              state, processed_nodes, created_at, updated_at)
+             VALUES (?1, 'rcj-egress-24h', 'run', 'run-src-egress', 1, ?2, 'pending', 0, ?3, ?3)",
+        )
+        .bind(&ns)
+        .bind(d("rcj-egress-24h"))
+        .bind(now_s - day_s - 120)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        pool.close().await;
+        store.close().await;
+    }
+
+    let tok_agent = "EGRESS-AGENT-TOKEN-0123456789";
+    let tok_obs = "EGRESS-OBSERVER-TOKEN-0123456789";
+    let tok_admin = "EGRESS-ADMIN-TOKEN-0123456789";
+    let tok_eval = "EGRESS-EVALUATOR-TOKEN-0123456789";
+    let all_secrets = [tok_agent, tok_obs, tok_admin, tok_eval];
+
+    let agent_file = scratch.0.join("agent.tok");
+    let obs_file = scratch.0.join("observer.tok");
+    write_mode_file(&agent_file, format!("{tok_agent}\n").as_bytes(), 0o600);
+    write_mode_file(&obs_file, format!("{tok_obs}\n").as_bytes(), 0o600);
+    let id_file = scratch.0.join("identities.json");
+    let id_doc = json!({
+        "schema": IDENTITIES_SCHEMA_V1,
+        "namespace": &ns,
+        "identities": [
+            {
+                "role": "agent",
+                "actor": "egress-agent",
+                "token_file": agent_file.to_str().unwrap(),
+                "host_class": "test-host",
+                "ingress": "http"
+            },
+            {
+                "role": "observer",
+                "actor": "egress-observer",
+                "token_file": obs_file.to_str().unwrap()
+            }
+        ]
+    })
+    .to_string();
+    write_mode_file(&id_file, id_doc.as_bytes(), 0o600);
+
+    let proxy_url = proxy_tripwire.endpoint("");
+    let serve_stdout = scratch.0.join("serve.stdout");
+    let serve_stderr = scratch.0.join("serve.stderr");
+    let mut serve_cmd = base_rsia_command(&scratch.0);
+    serve_cmd
+        .args([
+            "serve",
+            "--bind",
+            "127.0.0.1:0",
+            "--namespace",
+            &ns,
+            "--data",
+        ])
+        .arg(&db_path)
+        .env("RSIA_AGENT_IDENTITIES_FILE", &id_file)
+        .env("RSIA_ADMIN_TOKEN", tok_admin)
+        .env("RSIA_EVALUATOR_TOKEN", tok_eval)
+        .env("HTTP_PROXY", &proxy_url)
+        .env("HTTPS_PROXY", &proxy_url)
+        .env("ALL_PROXY", &proxy_url)
+        .env("http_proxy", &proxy_url)
+        .env("https_proxy", &proxy_url)
+        .env("all_proxy", &proxy_url)
+        .env_remove("NO_PROXY")
+        .env_remove("no_proxy")
+        .stdout(File::create(&serve_stdout).unwrap())
+        .stderr(File::create(&serve_stderr).unwrap());
+    let mut serve = ChildGuard(serve_cmd.spawn().expect("spawn rsia serve"));
+    let serve_url = wait_for_serve_url(&mut serve, &serve_stderr, &all_secrets).await;
+    let serve_port: u16 = serve_url
+        .rsplit(':')
+        .next()
+        .unwrap()
+        .parse()
+        .expect("parse serve port");
+    let serve_pid = serve.0.id();
+    let forbidden_ports = [fake_model.addr.port(), proxy_tripwire.addr.port()];
+
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+
+    // Confirm the mounted fake model routing policy is genuinely active at runtime.
+    let budget_resp: Value = client
+        .post(format!("{serve_url}/v1/manage/view.budget.summary"))
+        .bearer_auth(tok_obs)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        budget_resp["routing_binding"].is_object(),
+        "expected mounted routing_binding on live rsia serve: {budget_resp}"
+    );
+    assert_eq!(fake_model.accepts(), 0);
+    assert_eq!(proxy_tripwire.accepts(), 0);
+
+    let snapshot_before = full_db_snapshot(&db_path).await;
+    assert_serve_has_no_outbound_tcp_sockets(serve_pid, serve_port, &forbidden_ports);
+
+    // Exercise `view.findings.list` across Observer, Evaluator, and Admin tokens,
+    // including full list, filtered queries, and cursor pagination.
+    let expected_kinds = BTreeSet::from([
+        "backup_stale",
+        "budget_low",
+        "budget_unreconciled",
+        "candidate_pending_stale",
+        "capacity_near_limit",
+        "job_blocked",
+        "revoke_cleanup_pending",
+        "rollback_recorded",
+    ]);
+    for token in [tok_obs, tok_eval, tok_admin] {
+        let resp = client
+            .post(format!("{serve_url}/v1/manage/view.findings.list"))
+            .bearer_auth(token)
+            .json(&json!({"page_size": 50}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let body: Value = resp.json().await.unwrap();
+        let kinds: BTreeSet<&str> = body["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|it| it["kind"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            kinds, expected_kinds,
+            "all 8 wired H-3 finding checks must execute and return findings: {body}"
+        );
+        assert_serve_has_no_outbound_tcp_sockets(serve_pid, serve_port, &forbidden_ports);
+    }
+
+    for filter_body in [
+        json!({"severity": "critical"}),
+        json!({"kind": "backup_stale"}),
+    ] {
+        let resp = client
+            .post(format!("{serve_url}/v1/manage/view.findings.list"))
+            .bearer_auth(tok_obs)
+            .json(&filter_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let body: Value = resp.json().await.unwrap();
+        assert!(!body["items"].as_array().unwrap().is_empty(), "{body}");
+    }
+
+    // Walk paginated `view.findings.list` (`page_size: 3`) to end.
+    let mut cursor: Option<String> = None;
+    let mut paged_count = 0usize;
+    loop {
+        let req_body = match &cursor {
+            Some(c) => json!({"page_size": 3, "cursor": c}),
+            None => json!({"page_size": 3}),
+        };
+        let resp = client
+            .post(format!("{serve_url}/v1/manage/view.findings.list"))
+            .bearer_auth(tok_obs)
+            .json(&req_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let page: Value = resp.json().await.unwrap();
+        paged_count += page["items"].as_array().unwrap().len();
+        cursor = page["next_cursor"].as_str().map(str::to_owned);
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(paged_count, 8);
+
+    // Core `plan2:H3-02(4)` / `plan2:N-17` assertions: 0 model requests, 0 outbound sockets, 0 DB writes.
+    assert_serve_has_no_outbound_tcp_sockets(serve_pid, serve_port, &forbidden_ports);
+    assert_eq!(
+        fake_model.accepts(),
+        0,
+        "fake model server received TCP connection during view.findings.list"
+    );
+    assert_eq!(
+        fake_model.http_requests(),
+        0,
+        "fake model server received HTTP request during view.findings.list"
+    );
+    assert_eq!(
+        proxy_tripwire.accepts(),
+        0,
+        "outbound proxy tripwire received TCP connection during view.findings.list"
+    );
+    let snapshot_after = full_db_snapshot(&db_path).await;
+    assert_eq!(
+        snapshot_after, snapshot_before,
+        "view.findings.list must leave SQLite database byte-for-byte unchanged"
+    );
+
+    // Self-check fail-closed lsof verification: empty stdout must panic rather
+    // than silently passing.
+    assert!(
+        std::panic::catch_unwind(|| {
+            verify_lsof_tcp_output("", "", serve_pid, serve_port, &forbidden_ports)
+        })
+        .is_err(),
+        "empty lsof output must fail closed when listening row is missing"
+    );
+
+    // Stop `rsia serve`, then run positive control probes proving both tripwires
+    // were live and reachable throughout the test.
+    drop(serve);
+    let _ = TcpStream::connect(fake_model.addr).expect("positive control: connect fake model");
+    let _ = TcpStream::connect(proxy_tripwire.addr).expect("positive control: connect proxy");
+    for _ in 0..100 {
+        if fake_model.accepts() >= 1 && proxy_tripwire.accepts() >= 1 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(fake_model.accepts(), 1, "fake model listener must be live");
+    assert_eq!(
+        proxy_tripwire.accepts(),
+        1,
+        "proxy tripwire listener must be live"
     );
 }

@@ -458,6 +458,10 @@ pub use evo_core::capacity::{
     MAX_RUNS as MVP_MAX_RUNS,
 };
 pub const TRACE_EXPORT_SCHEMA: &str = "rsia.trace_export.v1";
+/// The record that makes a database an evaluation instance, and its only id
+/// (plan2:D-36).
+pub const INSTANCE_KIND_SCHEMA: &str = "rsia.instance_kind.v1";
+pub const INSTANCE_KIND_RECORD_ID: &str = "rsia-instance-kind";
 /// The exact `Conflict` reason [`Store::verify_trace_export_tree`] returns for
 /// a published trace export tree that is missing or no longer the frozen
 /// member set. The engine string-matches this one reason so crash recovery can
@@ -6632,6 +6636,25 @@ impl Session {
         u64::try_from(count).map_err(|_| Error::Internal)
     }
 
+    /// Every stored `rsia.instance_kind.v1` artifact in any namespace, plus any
+    /// artifact holding its fixed id, as `(id, body)`. An instance holds at
+    /// most one (plan2:D-36); the bounded read lets the caller refuse more.
+    pub async fn instance_kind_records_instance(&mut self) -> Result<Vec<(String, String)>> {
+        sqlx::query_as(
+            "SELECT id, body FROM objects
+             WHERE kind = 'artifact' AND (
+                 id = 'rsia-instance-kind'
+                 OR CASE WHEN json_valid(body)
+                    THEN json_extract(body, '$.schema_version') IS 'rsia.instance_kind.v1'
+                    ELSE 0 END
+             )
+             ORDER BY namespace, id LIMIT 2",
+        )
+        .fetch_all(&mut *self.tx)
+        .await
+        .map_err(internal)
+    }
+
     /// Reads all live artifacts in `ctx.namespace()` whose physical `id` starts
     /// with `prefix`, paginated in ascending `id` order without truncation
     /// (plan2:D-57, plan2:AM-41).
@@ -6870,7 +6893,37 @@ impl Session {
         .transpose()
     }
 
+    /// The instance kind record and its id are reserved: one of them anywhere
+    /// else would make every later start and every formal command refuse
+    /// (plan2:D-36). Only `put_instance_kind_record` writes them.
     pub async fn put<T: Serialize>(
+        &mut self,
+        ctx: &Context,
+        kind: &str,
+        id: &str,
+        owner: &str,
+        body: &T,
+    ) -> Result<()> {
+        let value = serde_json::to_value(body).map_err(internal)?;
+        if kind == "artifact"
+            && (id == INSTANCE_KIND_RECORD_ID || value["schema_version"] == INSTANCE_KIND_SCHEMA)
+        {
+            return Err(Error::Invalid(
+                "the instance kind record is reserved".into(),
+            ));
+        }
+        self.put_unreserved(ctx, kind, id, owner, body).await
+    }
+    /// Write the instance kind record (plan2:D-36).
+    pub async fn put_instance_kind_record<T: Serialize>(
+        &mut self,
+        ctx: &Context,
+        body: &T,
+    ) -> Result<()> {
+        self.put_unreserved(ctx, "artifact", INSTANCE_KIND_RECORD_ID, ctx.actor(), body)
+            .await
+    }
+    async fn put_unreserved<T: Serialize>(
         &mut self,
         ctx: &Context,
         kind: &str,
@@ -7684,10 +7737,158 @@ impl Session {
     }
 
     pub async fn commit(self) -> Result<()> {
-        self.tx.commit().await.map_err(internal)
+        self.tx.commit().await.map_err(internal)?;
+        #[cfg(feature = "test-seams")]
+        {
+            let notify_tx = post_commit_notify_txs()
+                .lock()
+                .map_err(|_| Error::Internal)?
+                .remove(&(Arc::as_ptr(&self.audit_chain) as usize));
+            if let Some(notify_tx) = notify_tx {
+                let _ = notify_tx.send(());
+                std::future::pending::<()>().await;
+            }
+        }
+        Ok(())
     }
     pub async fn raw_object(&mut self, ctx: &Context, kind: &str, id: &str) -> Result<Value> {
         self.need(ctx, kind, id).await
+    }
+}
+
+/// Handle allowing a test to wait deterministically until SQLite `COMMIT`
+/// completes on disk and then trigger the write-stage timeout (`plan2:A1-05`,
+/// `plan2:D-38`, `plan2:D-104`).
+#[cfg(feature = "test-seams")]
+pub struct PostCommitTimeoutHandle {
+    committed_rx: tokio::sync::oneshot::Receiver<()>,
+    fire_tx: tokio::sync::oneshot::Sender<()>,
+}
+
+#[cfg(feature = "test-seams")]
+impl PostCommitTimeoutHandle {
+    /// Waits until [`Session::commit`] has finished SQLite `COMMIT`.
+    pub async fn wait_committed(&mut self) {
+        (&mut self.committed_rx)
+            .await
+            .expect("Session::commit dropped before notifying commit completion");
+    }
+
+    /// Deterministically fires the write-stage timeout after SQLite `COMMIT`.
+    pub fn trigger_write_timeout(self) {
+        let _ = self.fire_tx.send(());
+    }
+}
+
+/// Process-local table of armed one-shot post-`COMMIT` completion notifiers
+/// keyed by the store's `audit_chain` allocation identity (`plan2:A1-05`,
+/// `plan2:D-38`, `plan2:D-104`). Compiled only under `feature = "test-seams"`.
+#[cfg(feature = "test-seams")]
+fn post_commit_notify_txs()
+-> &'static std::sync::Mutex<std::collections::BTreeMap<usize, tokio::sync::oneshot::Sender<()>>> {
+    static NOTIFIES: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::BTreeMap<usize, tokio::sync::oneshot::Sender<()>>>,
+    > = std::sync::OnceLock::new();
+    NOTIFIES.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeMap::new()))
+}
+
+/// Process-local table of armed one-shot write-timeout triggers keyed by the
+/// store's `audit_chain` allocation identity (`plan2:A1-05`, `plan2:D-38`,
+/// `plan2:D-104`). Compiled only under `feature = "test-seams"`.
+#[cfg(feature = "test-seams")]
+fn post_commit_timeout_rxs()
+-> &'static std::sync::Mutex<std::collections::BTreeMap<usize, tokio::sync::oneshot::Receiver<()>>>
+{
+    static TRIGGERS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::BTreeMap<usize, tokio::sync::oneshot::Receiver<()>>>,
+    > = std::sync::OnceLock::new();
+    TRIGGERS.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeMap::new()))
+}
+
+/// Process-local table of armed one-shot delays that run inside
+/// `memory_ingest` after `Session::commit` returns (`plan2:A1-05`,
+/// `plan2:D-38`, `plan2:D-104`). Compiled only under `feature = "test-seams"`.
+#[cfg(feature = "test-seams")]
+fn after_commit_return_delays()
+-> &'static std::sync::Mutex<std::collections::BTreeMap<usize, Duration>> {
+    static DELAYS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::BTreeMap<usize, Duration>>,
+    > = std::sync::OnceLock::new();
+    DELAYS.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeMap::new()))
+}
+
+impl Store {
+    /// Runs the memory ingest write phase under `budget`, returning `None` on
+    /// timeout. In production builds (without `feature = "test-seams"`), this
+    /// is a direct `tokio::time::timeout`.
+    #[doc(hidden)]
+    pub async fn run_ingest_write_timed<F, T>(&self, budget: Duration, fut: F) -> Option<T>
+    where
+        F: std::future::Future<Output = T>,
+    {
+        #[cfg(feature = "test-seams")]
+        {
+            let fire_rx = post_commit_timeout_rxs()
+                .lock()
+                .ok()
+                .and_then(|mut map| map.remove(&(Arc::as_ptr(&self.audit_chain) as usize)));
+            if let Some(fire_rx) = fire_rx {
+                return tokio::select! {
+                    res = tokio::time::timeout(budget, fut) => res.ok(),
+                    _ = fire_rx => None,
+                };
+            }
+        }
+        tokio::time::timeout(budget, fut).await.ok()
+    }
+
+    /// Hook invoked after `Session::commit` and its write-timeout guard have
+    /// returned. Compiles to a no-op outside `feature = "test-seams"`.
+    #[doc(hidden)]
+    pub async fn after_ingest_commit_return(&self) {
+        #[cfg(feature = "test-seams")]
+        {
+            let delay = after_commit_return_delays()
+                .lock()
+                .ok()
+                .and_then(|mut map| map.remove(&(Arc::as_ptr(&self.audit_chain) as usize)));
+            if let Some(delay) = delay {
+                tokio::time::sleep(delay).await;
+            }
+        }
+    }
+}
+
+#[cfg(feature = "test-seams")]
+impl Store {
+    /// Arms a deterministic one-shot post-`COMMIT` timeout on the next ingest
+    /// write of this store (plan2:A1-05, plan2:D-38, plan2:D-104).
+    pub fn arm_post_commit_timeout(&self) -> Result<PostCommitTimeoutHandle> {
+        let key = Arc::as_ptr(&self.audit_chain) as usize;
+        let (committed_tx, committed_rx) = tokio::sync::oneshot::channel();
+        let (fire_tx, fire_rx) = tokio::sync::oneshot::channel();
+        post_commit_notify_txs()
+            .lock()
+            .map_err(|_| Error::Internal)?
+            .insert(key, committed_tx);
+        post_commit_timeout_rxs()
+            .lock()
+            .map_err(|_| Error::Internal)?
+            .insert(key, fire_rx);
+        Ok(PostCommitTimeoutHandle {
+            committed_rx,
+            fire_tx,
+        })
+    }
+
+    /// Arms a one-shot delay inside `memory_ingest` after `Session::commit`
+    /// returns (plan2:A1-05, plan2:D-38, plan2:D-104).
+    pub fn arm_after_commit_return_delay(&self, delay: Duration) -> Result<()> {
+        after_commit_return_delays()
+            .lock()
+            .map_err(|_| Error::Internal)?
+            .insert(Arc::as_ptr(&self.audit_chain) as usize, delay);
+        Ok(())
     }
 }
 
