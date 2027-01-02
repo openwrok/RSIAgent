@@ -231,6 +231,65 @@ def make_guarded_dispatch_gate(
     )
 
 
+def _validate_ledger_root_for_endpoint(*, model_endpoint: str, ledger: Any) -> None:
+    """Enforce fixed persistent ledger roots for non-loopback runs and prohibit loopback overlap."""
+    if not isinstance(ledger, _hard_stop_dispatch_ledger_classes()):
+        raise TypeError(
+            "ledger must be a HardStopDispatchLedger instance; "
+            f"got {type(ledger).__name__}"
+        )
+    try:
+        _scheme, host, _port, _path = metering_proxy._parse_http_url(model_endpoint)
+    except ValueError as exc:
+        raise PreDispatchCheckError(f"invalid model_endpoint {model_endpoint!r}: {exc}") from exc
+    is_loopback = metering_proxy._is_loopback_ip_literal(host)
+
+    lcfg = getattr(ledger, "config", None)
+    if lcfg is None:
+        raise PreDispatchCheckError("ledger must expose a HardStopConfig via .config")
+    l_root = getattr(lcfg, "ledger_root", None)
+    if not isinstance(l_root, Path) or not l_root.is_absolute():
+        raise PreDispatchCheckError(f"ledger.config.ledger_root must be an absolute Path: {l_root!r}")
+
+    fixed_ledger_root = dispatch_ledger.FIXED_LEDGER_ROOT
+    fixed_init_root = dispatch_ledger.FIXED_LEDGER_INIT_ROOT
+    if not is_loopback:
+        if l_root.is_symlink():
+            raise PreDispatchCheckError(
+                f"non-loopback ledger_root must not be a symlink: {l_root}"
+            )
+        try:
+            l_root_resolved = l_root.resolve()
+        except (OSError, RuntimeError) as exc:
+            raise PreDispatchCheckError(f"cannot resolve ledger_root {l_root}: {exc}") from exc
+        if l_root_resolved != fixed_ledger_root:
+            raise PreDispatchCheckError(
+                f"non-loopback runs require ledger_root={fixed_ledger_root}, got {l_root!r}"
+            )
+        dispatch_ledger.verify_fixed_root_ownership(fixed_ledger_root)
+        dispatch_ledger.verify_fixed_root_ownership(fixed_init_root)
+        try:
+            dispatch_ledger._validate_config_ledger_paths(lcfg)
+        except ValueError as exc:
+            raise PreDispatchCheckError(str(exc)) from exc
+    else:
+        try:
+            actual_resolved = l_root.resolve()
+            fixed_resolved = fixed_ledger_root.resolve()
+        except (OSError, RuntimeError) as exc:
+            raise PreDispatchCheckError(f"cannot resolve loopback ledger_root {l_root}: {exc}") from exc
+        for fixed_cand in (fixed_resolved, fixed_ledger_root):
+            if (
+                actual_resolved == fixed_cand
+                or fixed_cand in actual_resolved.parents
+                or actual_resolved in fixed_cand.parents
+            ):
+                raise PreDispatchCheckError(
+                    f"loopback runs must not use or overlap FIXED_LEDGER_ROOT ({fixed_ledger_root}): "
+                    f"got {l_root!r}"
+                )
+
+
 def _make_bound_proxy_factory(
     *,
     model_endpoint: str,
@@ -255,6 +314,7 @@ def _make_bound_proxy_factory(
     pilot_cap_out: int = DEFAULT_PILOT_OUTPUT_CAP,
 ) -> Callable[[Any], Any]:
     """Module-private factory wrapping ledger in GuardedDispatchGate before opening any proxy."""
+    _validate_ledger_root_for_endpoint(model_endpoint=model_endpoint, ledger=ledger)
     guarded_gate = make_guarded_dispatch_gate(
         ledger,
         repo_root=Path(repo_root),
@@ -521,6 +581,7 @@ def make_verified_bound_proxy_factory(
                 f"main_ref override ({main_ref!r}) is forbidden for non-loopback model_endpoint; "
                 f"must equal default {main_dispatch_verify_mod.MAIN_REF!r}"
             )
+    _validate_ledger_root_for_endpoint(model_endpoint=model_endpoint, ledger=ledger)
     repo_root_path = Path(repo_root).resolve()
     raw_auth = Path(authorization_file)
     if raw_auth.is_absolute():
