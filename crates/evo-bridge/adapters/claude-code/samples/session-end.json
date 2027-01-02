@@ -1,0 +1,5 @@
+{
+  "session_id": "cc-sample-session-001",
+  "hook_event_name": "SessionEnd",
+  "cwd": "/tmp/sample-repo"
+}

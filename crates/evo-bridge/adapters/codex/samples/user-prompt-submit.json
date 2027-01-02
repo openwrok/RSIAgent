@@ -1,0 +1,7 @@
+{
+  "session_id": "codex-sample-session-001",
+  "hook_event_name": "UserPromptSubmit",
+  "cwd": "/tmp/sample-repo",
+  "prompt": "Fix the failing parser test",
+  "model": "model-fixture-v1"
+}

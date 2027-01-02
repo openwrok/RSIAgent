@@ -37,6 +37,18 @@ pub const MCP_FORMAT_NOT_AVAILABLE_CODE: &str = "mcp_format_not_available";
 /// has not yet been implemented in this library.
 pub const HOOKS_FORMAT_NOT_AVAILABLE_CODE: &str = "hooks_format_not_available";
 
+/// Optional non-fatal stderr notice emitted after rendering a host fragment
+/// (plan2:D-115).
+#[must_use]
+pub const fn hooks_stderr_notice(tool: Tool, part: Part) -> Option<&'static str> {
+    match (tool, part) {
+        (Tool::Codex, Part::Hooks) => {
+            Some("note: codex hooks must be trusted in the client before they run")
+        }
+        _ => None,
+    }
+}
+
 /// Supported `--tool` values recognized by bridge client subcommands
 /// (plan2:D-115, plan2:RV-78).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -617,6 +629,120 @@ struct HookCommand {
 }
 
 #[derive(Serialize)]
+struct CodexHooksFile {
+    hooks: CodexHooks,
+}
+
+#[derive(Serialize)]
+struct CodexHooks {
+    #[serde(rename = "UserPromptSubmit")]
+    user_prompt_submit: Vec<CodexHookMatcherEntry>,
+    #[serde(rename = "SessionStart")]
+    session_start: Vec<CodexHookMatcherEntry>,
+    #[serde(rename = "PostToolUse", skip_serializing_if = "Option::is_none")]
+    post_tool_use: Option<Vec<CodexHookMatcherEntry>>,
+    #[serde(rename = "Stop", skip_serializing_if = "Option::is_none")]
+    stop: Option<Vec<CodexHookMatcherEntry>>,
+}
+
+#[derive(Serialize)]
+struct CodexHookMatcherEntry {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    matcher: Option<&'static str>,
+    hooks: Vec<CodexHookCommand>,
+}
+
+#[derive(Serialize)]
+struct CodexHookCommand {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    command: String,
+    timeout: u32,
+    #[serde(
+        rename = "additionalContextLimit",
+        skip_serializing_if = "Option::is_none"
+    )]
+    additional_context_limit: Option<u32>,
+}
+
+#[derive(Serialize)]
+struct AntigravityHooksFile {
+    rsiagent: AntigravityHookSet,
+}
+
+#[derive(Serialize)]
+struct AntigravityHookSet {
+    #[serde(rename = "PreInvocation")]
+    pre_invocation: Vec<HookCommand>,
+    #[serde(rename = "SessionStart", skip_serializing_if = "Option::is_none")]
+    session_start: Option<Vec<HookCommand>>,
+    #[serde(rename = "PostToolUse", skip_serializing_if = "Option::is_none")]
+    post_tool_use: Option<Vec<HookMatcherEntry>>,
+    #[serde(rename = "Stop", skip_serializing_if = "Option::is_none")]
+    stop: Option<Vec<HookCommand>>,
+}
+
+#[derive(Serialize)]
+struct GeminiCliHooksFile {
+    hooks: GeminiCliHooks,
+}
+
+#[derive(Serialize)]
+struct GeminiCliHooks {
+    #[serde(rename = "BeforeAgent")]
+    before_agent: Vec<GeminiCliHookMatcherEntry>,
+}
+
+#[derive(Serialize)]
+struct GeminiCliHookMatcherEntry {
+    matcher: &'static str,
+    hooks: Vec<GeminiCliHookCommand>,
+}
+
+#[derive(Serialize)]
+struct GeminiCliHookCommand {
+    name: &'static str,
+    #[serde(rename = "type")]
+    kind: &'static str,
+    command: String,
+    timeout: u32,
+}
+
+#[derive(Serialize)]
+struct CursorHooksFile {
+    version: u32,
+    hooks: CursorHooks,
+}
+
+#[derive(Serialize)]
+struct CursorHooks {
+    #[serde(rename = "sessionStart")]
+    session_start: Vec<CursorHookCommand>,
+}
+
+#[derive(Serialize)]
+struct CursorHookCommand {
+    command: String,
+}
+
+fn codex_hook_entry(
+    matcher: Option<&'static str>,
+    command: String,
+    timeout: u32,
+    additional_context_limit: Option<u32>,
+) -> CodexHookMatcherEntry {
+    CodexHookMatcherEntry {
+        matcher,
+        hooks: vec![CodexHookCommand {
+            kind: "command",
+            command,
+            timeout,
+            additional_context_limit,
+        }],
+    }
+}
+
+#[derive(Serialize)]
 struct GenericHooksOutput {
     recall_command: Vec<String>,
     capture_command: Option<Vec<String>>,
@@ -816,6 +942,158 @@ fn render_hooks_inner(request: &Request, state_dir: &str) -> Result<String, Erro
             };
             let mut out = serde_json::to_string_pretty(&file)
                 .expect("serializing claude-code hooks fragment is infallible");
+            out.push('\n');
+            Ok(out)
+        }
+        Tool::Codex => {
+            let recall_cmd = quote::command_line(&recall_argv(request, state_dir));
+            let mut session_start = vec![codex_hook_entry(
+                Some("compact"),
+                recall_cmd.clone(),
+                5,
+                None,
+            )];
+            let (post_tool_use, stop) =
+                if let Some(host_token_file) = request.host_token_file.as_deref() {
+                    let start_cmd = quote::command_line(&capture_argv(
+                        request,
+                        host_token_file,
+                        state_dir,
+                        Some("start"),
+                    ));
+                    let event_cmd = quote::command_line(&capture_argv(
+                        request,
+                        host_token_file,
+                        state_dir,
+                        Some("event"),
+                    ));
+                    let flush_cmd = quote::command_line(&capture_argv(
+                        request,
+                        host_token_file,
+                        state_dir,
+                        Some("flush"),
+                    ));
+                    session_start.push(codex_hook_entry(
+                        Some("startup|clear|fork"),
+                        start_cmd,
+                        10,
+                        None,
+                    ));
+                    (
+                        Some(vec![codex_hook_entry(Some("*"), event_cmd, 5, None)]),
+                        Some(vec![codex_hook_entry(None, flush_cmd, 10, None)]),
+                    )
+                } else {
+                    (None, None)
+                };
+
+            let file = CodexHooksFile {
+                hooks: CodexHooks {
+                    user_prompt_submit: vec![codex_hook_entry(None, recall_cmd, 5, Some(7500))],
+                    session_start,
+                    post_tool_use,
+                    stop,
+                },
+            };
+            let mut out = serde_json::to_string_pretty(&file)
+                .expect("serializing codex hooks fragment is infallible");
+            out.push('\n');
+            Ok(out)
+        }
+        Tool::Antigravity => {
+            let recall_cmd = quote::command_line(&recall_argv(request, state_dir));
+            let (session_start, post_tool_use, stop) =
+                if let Some(host_token_file) = request.host_token_file.as_deref() {
+                    let start_cmd = quote::command_line(&capture_argv(
+                        request,
+                        host_token_file,
+                        state_dir,
+                        Some("start"),
+                    ));
+                    let event_cmd = quote::command_line(&capture_argv(
+                        request,
+                        host_token_file,
+                        state_dir,
+                        Some("event"),
+                    ));
+                    let flush_cmd = quote::command_line(&capture_argv(
+                        request,
+                        host_token_file,
+                        state_dir,
+                        Some("flush"),
+                    ));
+                    (
+                        Some(vec![HookCommand {
+                            kind: "command",
+                            command: start_cmd,
+                            timeout: 30,
+                        }]),
+                        Some(vec![hook_entry(Some("*"), event_cmd, 30)]),
+                        Some(vec![HookCommand {
+                            kind: "command",
+                            command: flush_cmd,
+                            timeout: 30,
+                        }]),
+                    )
+                } else {
+                    (None, None, None)
+                };
+
+            let file = AntigravityHooksFile {
+                rsiagent: AntigravityHookSet {
+                    pre_invocation: vec![HookCommand {
+                        kind: "command",
+                        command: recall_cmd,
+                        timeout: 30,
+                    }],
+                    session_start,
+                    post_tool_use,
+                    stop,
+                },
+            };
+            let mut out = serde_json::to_string_pretty(&file)
+                .expect("serializing antigravity hooks fragment is infallible");
+            out.push('\n');
+            Ok(out)
+        }
+        Tool::GeminiCli => {
+            if request.host_token_file.is_some() {
+                return Err(Error::HooksFormatNotAvailable(Tool::GeminiCli));
+            }
+            let recall_cmd = quote::command_line(&recall_argv(request, state_dir));
+            let file = GeminiCliHooksFile {
+                hooks: GeminiCliHooks {
+                    before_agent: vec![GeminiCliHookMatcherEntry {
+                        matcher: "*",
+                        hooks: vec![GeminiCliHookCommand {
+                            name: "rsiagent-recall",
+                            kind: "command",
+                            command: recall_cmd,
+                            timeout: 5000,
+                        }],
+                    }],
+                },
+            };
+            let mut out = serde_json::to_string_pretty(&file)
+                .expect("serializing gemini-cli hooks fragment is infallible");
+            out.push('\n');
+            Ok(out)
+        }
+        Tool::Cursor => {
+            if request.host_token_file.is_some() {
+                return Err(Error::HooksFormatNotAvailable(Tool::Cursor));
+            }
+            let recall_cmd = quote::command_line(&recall_argv(request, state_dir));
+            let file = CursorHooksFile {
+                version: 1,
+                hooks: CursorHooks {
+                    session_start: vec![CursorHookCommand {
+                        command: recall_cmd,
+                    }],
+                },
+            };
+            let mut out = serde_json::to_string_pretty(&file)
+                .expect("serializing cursor hooks fragment is infallible");
             out.push('\n');
             Ok(out)
         }
@@ -1212,13 +1490,40 @@ mod tests {
             assert_eq!(err.cli_exit_code(), 1);
             assert!(err.to_string().contains(tool.as_str()));
 
+            let hooks_contract = Error::HooksFormatNotAvailable(tool);
+            assert_eq!(hooks_contract.code(), HOOKS_FORMAT_NOT_AVAILABLE_CODE);
+            assert_eq!(hooks_contract.code(), "hooks_format_not_available");
+            assert_eq!(hooks_contract.cli_exit_code(), 1);
+            assert!(hooks_contract.to_string().contains(tool.as_str()));
+        }
+
+        // Plugin/extension tools have no static hooks JSON format.
+        for tool in [Tool::OpenCode, Tool::Pi] {
             let mut hooks_req = base_request(tool, Part::Hooks);
             hooks_req.state_dir = Some("/tmp/fake dir/state".to_owned());
-            let hooks_err = render_hooks(&hooks_req).expect_err("hooks format not available yet");
-            assert_eq!(hooks_err, Error::HooksFormatNotAvailable(tool));
-            assert_eq!(hooks_err.code(), "hooks_format_not_available");
-            assert_eq!(hooks_err.cli_exit_code(), 1);
+            assert_eq!(
+                render_hooks(&hooks_req),
+                Err(Error::HooksFormatNotAvailable(tool))
+            );
         }
+
+        // Optional recall-only tools refuse write hooks closed.
+        for tool in [Tool::GeminiCli, Tool::Cursor] {
+            let mut hooks_req = base_request(tool, Part::Hooks);
+            hooks_req.state_dir = Some("/tmp/fake dir/state".to_owned());
+            hooks_req.host_token_file = Some("/tmp/fake dir/host.tok".to_owned());
+            assert_eq!(
+                render_hooks(&hooks_req),
+                Err(Error::HooksFormatNotAvailable(tool))
+            );
+        }
+
+        assert_eq!(
+            hooks_stderr_notice(Tool::Codex, Part::Hooks),
+            Some("note: codex hooks must be trusted in the client before they run")
+        );
+        assert_eq!(hooks_stderr_notice(Tool::Codex, Part::Mcp), None);
+        assert_eq!(hooks_stderr_notice(Tool::ClaudeCode, Part::Hooks), None);
         assert_eq!(Error::UnknownTool.cli_exit_code(), 2);
     }
 
@@ -1569,7 +1874,12 @@ mod tests {
             }
         }
 
-        for tool in [Tool::ClaudeCode, Tool::Generic] {
+        for tool in [
+            Tool::ClaudeCode,
+            Tool::Codex,
+            Tool::Antigravity,
+            Tool::Generic,
+        ] {
             let hooks_req = Request {
                 tool,
                 part: Part::Hooks,
@@ -1582,6 +1892,21 @@ mod tests {
                 scopes: vec!["proj:00000000000000000000000000000000".to_owned()],
             };
             render_hooks(&hooks_req).expect("hooks render");
+        }
+
+        for tool in [Tool::GeminiCli, Tool::Cursor] {
+            let hooks_req = Request {
+                tool,
+                part: Part::Hooks,
+                endpoint: "http://127.0.0.1:7788".to_owned(),
+                token_file: token.display().to_string(),
+                host_token_file: None,
+                state_dir: Some(state.display().to_string()),
+                opencode_generation: None,
+                bank_id: Some("bank_vec".to_owned()),
+                scopes: vec!["proj:00000000000000000000000000000000".to_owned()],
+            };
+            render_hooks(&hooks_req).expect("read-only hooks render");
         }
 
         let after = tree_hash(dir.path());

@@ -1,0 +1,18 @@
+{
+  "conversationId": "agy-sample-conv-001",
+  "workspacePaths": [
+    "/tmp/sample-repo"
+  ],
+  "modelName": "auto",
+  "hookEventName": "PostToolUse",
+  "cwd": "/tmp/sample-repo",
+  "stepIdx": 3,
+  "toolCall": {
+    "id": "toolu_agy_01",
+    "name": "run_command",
+    "args": {
+      "CommandLine": "cargo test --lib"
+    }
+  },
+  "error": "exit status 101"
+}

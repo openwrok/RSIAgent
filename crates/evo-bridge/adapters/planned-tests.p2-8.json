@@ -1,0 +1,126 @@
+{
+  "schema": "rsia.planned_tests.v1",
+  "anchor": "plan2:P2-8",
+  "note": "Ready-to-merge planned-test entries for plan2:A2-12 and plan2:A2-27 through plan2:A2-29 (for governance/planned-tests.json registration alongside capacity_register.rs).",
+  "tests": [
+    {
+      "clause": "plan2:AM-24",
+      "acceptance": "plan2:A2-12",
+      "file": "apps/rsia/tests/host_adapters_e2e.rs",
+      "function": "claude_code_samples_and_full_fix_session_capture_and_trusted_trace_end_to_end",
+      "asserts": [
+        "all claude-code adapter samples convert cleanly and drifted payloads fail closed with payload_schema_changed",
+        "start, failed Bash, Edit, ok Bash, flush, and SessionEnd produce committed ingest_trace, promote_scope, and strace- trusted trace under rsia-capture-sessions",
+        "event and compact phases make zero network requests and exit code is never 2"
+      ],
+      "state": "present",
+      "stage": "A-2"
+    },
+    {
+      "clause": "plan2:RV-73",
+      "acceptance": "plan2:A2-12",
+      "file": "crates/evo-bridge/tests/host_adapters.rs",
+      "function": "all_adapter_snippets_match_renderer_and_conformance_vectors_byte_for_byte",
+      "asserts": [
+        "claude-code mcp, hooks, and hooks.read-only adapter snippets match conformance-vectors/mcp-config/ and mcp_config::render_hooks byte-for-byte",
+        "SessionEnd timeout is 10 and missing --state-dir on --part hooks exits 2"
+      ],
+      "state": "present",
+      "stage": "A-2"
+    },
+    {
+      "clause": "plan2:UV-07",
+      "acceptance": "plan2:A2-12",
+      "file": "crates/evo-bridge/tests/host_adapters.rs",
+      "function": "claude_code_live_host_capture_and_model_field_record",
+      "asserts": [
+        "live Claude Code session with failed command, file edit, and passing command produces project-scope fix record and closes plan2:UV-07"
+      ],
+      "state": "planned",
+      "stage": "A-2"
+    },
+    {
+      "clause": "plan2:D-96",
+      "acceptance": "plan2:A2-27",
+      "file": "apps/rsia/tests/host_adapters_e2e.rs",
+      "function": "codex_antigravity_and_opencode_end_to_end_recall_and_legacy_sweep_capture",
+      "asserts": [
+        "codex hooks carry additionalContextLimit 7500, omit SessionEnd, reject unstructured tool_response closed, and finalize via legacy-session sweep",
+        "antigravity PreInvocation wraps injectSteps systemMessage, debounces invocationNum > 0, Stop emits decision allow, and legacy sweep commits ingest_trace and trusted trace",
+        "opencode V1 plugin mutates output.system in-place, runs one-time capture --phase start before first recall, buffers tool.execute.after, and flushes on session.idle"
+      ],
+      "state": "present",
+      "stage": "A-2"
+    },
+    {
+      "clause": "plan2:AM-24",
+      "acceptance": "plan2:A2-27",
+      "file": "crates/evo-bridge/tests/host_adapters.rs",
+      "function": "optional_recall_only_tools_refuse_write_hooks_and_capture_closed",
+      "asserts": [
+        "gemini-cli BeforeAgent uses millisecond timeout 5000 and refuses --host-token-file write hooks with hooks_format_not_available",
+        "cursor sessionStart wraps snake_case additional_context with mode recent and refuses --host-token-file write hooks with hooks_format_not_available",
+        "both optional tools fail closed with payload_schema_changed on capture --phase event"
+      ],
+      "state": "present",
+      "stage": "A-2"
+    },
+    {
+      "clause": "plan2:UV-26",
+      "acceptance": "plan2:A2-27",
+      "file": "apps/rsia/tests/host_adapters_e2e.rs",
+      "function": "named_tools_live_host_support_records_and_legacy_sweep_verification",
+      "asserts": [
+        "live host-support reports for codex, antigravity, opencode (and optional gemini-cli, cursor) record tool_version, binary_sha256, watermark, and legacy-sweep write_verified without prompt text"
+      ],
+      "state": "planned",
+      "stage": "A-2"
+    },
+    {
+      "clause": "plan2:AM-55",
+      "acceptance": "plan2:A2-28",
+      "file": "apps/rsia/tests/findings_and_mcp_config_cli.rs",
+      "function": "p2_8_item2_host_adapter_conformance_runner_verifies_real_rsia_samples_and_six_counterexamples",
+      "asserts": [
+        "scripts/run_host_adapter_conformance.py passes both sample manifests and fails each of the 8 counterexample adapters on its target vector",
+        "generic hooks output embeds exact rsia.hook_input.v1 and rsia.hook_event.v1 schemas"
+      ],
+      "state": "present",
+      "stage": "A-2"
+    },
+    {
+      "clause": "plan2:AM-55",
+      "acceptance": "plan2:A2-28",
+      "file": "apps/rsia/tests/host_adapters_e2e.rs",
+      "function": "generic_adapter_conformance_runner_against_live_rsia_serve_and_init",
+      "asserts": [
+        "scripts/run_host_adapter_conformance.py executes all 6 vectors against live rsia serve initialized by rsia init files and rsia init instance with zero model requests"
+      ],
+      "state": "planned",
+      "stage": "A-2"
+    },
+    {
+      "clause": "plan2:D-96",
+      "acceptance": "plan2:A2-29",
+      "file": "apps/rsia/tests/host_adapters_e2e.rs",
+      "function": "pi_extension_and_native_capture_threshold_and_shutdown_end_to_end",
+      "asserts": [
+        "pi extension emits one-time session_start before first before_agent_start, appends recalled context to systemPrompt, maps tool names via tool-class-map.json, increments compaction on session_compact, and finalizes on session_shutdown",
+        "rsia capture --tool pi accepts omitted --phase and flushes at threshold without updating turn-end checkpoint"
+      ],
+      "state": "present",
+      "stage": "A-2"
+    },
+    {
+      "clause": "plan2:UV-25",
+      "acceptance": "plan2:A2-29",
+      "file": "apps/rsia/tests/host_adapters_e2e.rs",
+      "function": "pi_live_host_support_record_and_event_schema_verification",
+      "asserts": [
+        "live pi host run produces reports/host-support/pi.json confirming MCP client presence or extension-only recall, watermark delivery, and tool_result/session_shutdown commit closing plan2:UV-25"
+      ],
+      "state": "planned",
+      "stage": "A-2"
+    }
+  ]
+}

@@ -1,0 +1,17 @@
+{
+  "hooks": {
+    "BeforeAgent": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "name": "rsiagent-recall",
+            "type": "command",
+            "command": "rsia recall --tool gemini-cli --part all --endpoint http://127.0.0.1:7788 --token-file '/tmp/fake dir/fake agent token.txt' --state-dir '/tmp/fake dir/state'",
+            "timeout": 5000
+          }
+        ]
+      }
+    ]
+  }
+}

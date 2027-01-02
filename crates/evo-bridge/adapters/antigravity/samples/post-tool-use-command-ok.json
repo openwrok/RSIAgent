@@ -1,0 +1,17 @@
+{
+  "conversationId": "agy-sample-conv-001",
+  "workspacePaths": [
+    "/tmp/sample-repo"
+  ],
+  "modelName": "auto",
+  "hookEventName": "PostToolUse",
+  "cwd": "/tmp/sample-repo",
+  "stepIdx": 5,
+  "toolCall": {
+    "id": "toolu_agy_03",
+    "name": "run_command",
+    "args": {
+      "CommandLine": "cargo test --lib"
+    }
+  }
+}

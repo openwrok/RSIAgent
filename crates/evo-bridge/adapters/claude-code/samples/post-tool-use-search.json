@@ -1,0 +1,14 @@
+{
+  "session_id": "cc-sample-session-001",
+  "hook_event_name": "PostToolUse",
+  "cwd": "/tmp/sample-repo",
+  "tool_name": "Grep",
+  "tool_use_id": "toolu_cc_05",
+  "tool_input": {
+    "path": "/tmp/sample-repo/src",
+    "pattern": "add"
+  },
+  "tool_response": {
+    "stdout": "/tmp/sample-repo/src/lib.rs:1"
+  }
+}

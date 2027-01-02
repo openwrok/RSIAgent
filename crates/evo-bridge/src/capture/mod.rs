@@ -26,8 +26,10 @@ pub use buffer::{
 pub use convert::{
     BufferEvent, CaptureError, ConvertedHookPayload, EventKind, GenericEventKind,
     GenericHookEventV1, GenericToolPayload, HOOK_EVENT_SCHEMA, MAX_HOOK_INPUT_BYTES, Outcome,
-    ToolClass, TraceEvent, claude_tool_class, convert_claude_code_hook, convert_generic_hook_event,
-    parse_claude_first_line_exit_code, parse_generic_hook_event,
+    ToolClass, TraceEvent, antigravity_tool_class, claude_tool_class, codex_tool_class,
+    convert_antigravity_hook, convert_claude_code_hook, convert_codex_hook,
+    convert_generic_hook_event, convert_opencode_hook, convert_pi_hook_event, opencode_tool_class,
+    parse_claude_first_line_exit_code, parse_generic_hook_event, pi_tool_class,
 };
 pub use echo::{
     contains_forbidden_echo_tag, nfkc_casefold, strip_echo_field, strip_echo_field_with_ranges,

@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "hooks": {
+    "sessionStart": [
+      {
+        "command": "rsia recall --tool cursor --part all --endpoint http://127.0.0.1:7788 --token-file '/tmp/fake dir/fake agent token.txt' --state-dir '/tmp/fake dir/state'"
+      }
+    ]
+  }
+}
