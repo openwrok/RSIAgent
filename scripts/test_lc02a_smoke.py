@@ -4032,14 +4032,10 @@ class Lc02aLoopbackSmokeTests(unittest.TestCase):
             compiler = shutil.which("cc") or shutil.which("clang") or shutil.which("gcc")
             if compiler is None:
                 self.skipTest("no native C compiler available for portable stub")
+            mig_dir = self.smoke.REPO_ROOT / "crates" / "evo-storage" / "migrations"
             real_kernel_digests = {
-                "0001_runtime.sql": "a2ccef4eba4411a4a5f83aa6b32525345edd7e0cd5e3aaff54b8bc8ef672e684",
-                "0002_revoke_graph.sql": "1695a07425e95a13338a349887c98ba3e4a90ed9cfff35a2f46f49c488c1e057",
-                "0004_replay_worlds.sql": "528d50b397f49021c65484b26c2d4e9f0cfdadf4074648af55c19af843f47fb9",
-                "0005_root_budget.sql": "c7bd918e6a2d123ce1548769f138b71d08140ef314736be7f1bee8e8bb385329",
-                "0006_revoke_cleanup.sql": "2cb41c47cc872cbd5438e0d351f022966a150de879818bd8ac7df5967d3e0610",
-                "0007_formal_parent_kind.sql": "edb992c10210f3a86fea9ca3f26f1ba90b552b94083f84a2b87dca011ddc6d51",
-                "0008_root_stage_plan.sql": "6c343799beefa45f504a01d399b656624986ce01a97c36507f45175c44c09422",
+                m: hashlib.sha256((mig_dir / m).read_bytes()).hexdigest()
+                for m in sorted(rsia_backend.REQUIRED_KERNEL_SCHEMA_MIGRATIONS)
             }
             self.assertEqual(
                 rsia_backend.compute_schema_digests_bundle_sha256(real_kernel_digests),

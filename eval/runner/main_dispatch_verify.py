@@ -2143,7 +2143,7 @@ class GuardedDispatchGate:
             return bool(inner.stopped), inner.stop_reason
 
     def recorded_arm_run_ids(self) -> frozenset[str]:
-        """Return all arm_run_id values recorded in ledger rows or inflight entries."""
+        """Return all arm_run_id values recorded in ledger rows, WAL begins, or inflight entries."""
         inner = self._inner_gate
         with inner._lock:
             ids: set[str] = set()
@@ -2159,6 +2159,12 @@ class GuardedDispatchGate:
                 val = getattr(entry, "arm_run_id", None)
                 if isinstance(val, str) and val:
                     ids.add(val)
+            for aid in getattr(inner, "_begun_arm_ids", ()):
+                if isinstance(aid, str) and aid:
+                    ids.add(aid)
+            for aid in getattr(inner, "_prior_external_begun_arm_ids", ()):
+                if isinstance(aid, str) and aid:
+                    ids.add(aid)
             return frozenset(ids)
 
     def arm_spend_summary(self, arm_run_ids: Sequence[str]) -> dict[str, int]:

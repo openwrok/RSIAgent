@@ -1968,6 +1968,8 @@ class HardStopDispatchLedger:
         self._wal_header_limit_sha256: str | None = None
         self._kernel_attempts: dict[str, dict[str, str]] = {}
         self._prior_external_kernel_attempts: dict[str, dict[str, str]] = {}
+        self._begun_arm_ids: set[str] = set()
+        self._prior_external_begun_arm_ids: set[str] = set()
 
         self._dir_lock_fd: int = -1
         self._dir_lock_key: tuple[int, int] | None = None
@@ -3056,6 +3058,7 @@ class HardStopDispatchLedger:
 
         external_rows: list[dict[str, Any]] = []
         external_kernel_attempts: dict[str, dict[str, str]] = {}
+        external_begun_arm_ids: set[str] = set()
         for resolved, seqs in sorted(seqs_by_resolved.items()):
             if resolved == current_resolved:
                 continue
@@ -3080,6 +3083,10 @@ class HardStopDispatchLedger:
                 _prior_limit_digests,
                 prior_kernel_attempts,
             ) = self._parse_wal_records_locked(wal_entries, label=str(i_file))
+            for be in begins.values():
+                baid = be.get("arm_run_id")
+                if isinstance(baid, str) and baid:
+                    external_begun_arm_ids.add(baid)
             for ka_aid, ka_rec in prior_kernel_attempts.items():
                 if ka_aid in external_kernel_attempts:
                     self._fail_damaged_locked(
@@ -3110,6 +3117,7 @@ class HardStopDispatchLedger:
             external_rows.extend(rows)
 
         self._prior_external_kernel_attempts = external_kernel_attempts
+        self._prior_external_begun_arm_ids = external_begun_arm_ids
         return external_rows, seqs_by_resolved[current_resolved]
 
     def _check_no_newer_seq_traces_locked(
@@ -3583,6 +3591,11 @@ class HardStopDispatchLedger:
             self._validate_file_rows_locked([*external_rows, *rows], all_known_seqs)
             self._rebuild_counters_locked(rows, external_rows)
             self._kernel_attempts = {k: dict(v) for k, v in wal_kernel_attempts.items()}
+            self._begun_arm_ids = {
+                str(be["arm_run_id"])
+                for be in begins.values()
+                if isinstance(be.get("arm_run_id"), str) and be.get("arm_run_id")
+            }
             self._inflight.clear()
             self._stopped_settled_entries.clear()
             self.backfill_done = True
@@ -3620,6 +3633,8 @@ class HardStopDispatchLedger:
                 )
             if (
                 arm_run_id in self._next_seq_by_arm
+                or arm_run_id in self._begun_arm_ids
+                or arm_run_id in self._prior_external_begun_arm_ids
                 or any(r.get("arm_run_id") == arm_run_id for r in self._rows)
                 or any(r.get("arm_run_id") == arm_run_id for r in self._prior_external_rows)
                 or any(e.arm_run_id == arm_run_id for e in self._inflight.values())
@@ -3838,6 +3853,7 @@ class HardStopDispatchLedger:
 
             self._next_seq_by_arm[unit_id] = seq + 1
             self._attempt_no_by_arm[unit_id] = attempt_no
+            self._begun_arm_ids.add(unit_id)
             self._inflight[req_id] = _InflightEntry(
                 request_id=req_id,
                 arm_run_id=unit_id,

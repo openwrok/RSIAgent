@@ -97,14 +97,15 @@ _ELF_MAGIC = b"\x7fELF"
 KERNEL_ATTEMPT_RECORD_NAME = "kernel_attempt.json"
 KERNEL_ATTEMPT_RECORD_SCHEMA = "rsia.kernel_attempt_record.v1"
 KERNEL_STAGE_DIR_PREFIX = "rsia-verified-kernel-"
+_KERNEL_STAGE_INIT_PREFIX = "rsia-stage-init-"
 _STAGE_OWNER_LOCK_NAME = ".owner.lock"
 _PR_SET_PDEATHSIG = 1
 _SOCKET_INODE_RE = re.compile(r"\Asocket:\[(\d+)\]\Z")
 _RLOCK_TYPE = type(threading.RLock())
-_ACTIVE_HANDLES_LOCK = threading.Lock()
+_ACTIVE_HANDLES_LOCK = threading.RLock()
 _ACTIVE_KERNEL_HANDLES: set[Any] = set()
 _ACTIVE_PREFLIGHT_RESOURCES: set[Any] = set()
-_SIGNAL_CLEANUP_LOCK = threading.Lock()
+_SIGNAL_CLEANUP_LOCK = threading.RLock()
 _SIGNAL_CLEANUP_IN_PROGRESS = False
 _LIBC_PRCTL_CACHE: Any = None
 _LIBC_PRCTL_LOADED = False
@@ -2439,12 +2440,17 @@ def _copy_and_hash_binary_from_single_fd(
     binary_path: Path,
     *,
     forbidden_roots: Sequence[Path] = (),
+    preflight_res: _ActivePreflightResource | None = None,
 ) -> tuple[Path, Path, int, str, int, int, int]:
-    """Open `binary_path` once (O_NOFOLLOW), copy into a private 0700 dir / 0500 file owned by euid, acquire exclusive `.owner.lock`, and keep open fds.
+    """Open `binary_path` once (O_NOFOLLOW), lock a private temp dir BEFORE renaming to `KERNEL_STAGE_DIR_PREFIX`, copy/hash binary, and keep open fds.
 
-    Detects in-place modifications during the copy via pre/post `os.fstat(src_fd)`
-    size/timestamp/inode verification in addition to streaming SHA-256. Refuses if
-    the private staging directory overlaps any forbidden root (such as `eval_root`).
+    Uses a non-matching init prefix (`_KERNEL_STAGE_INIT_PREFIX`) until
+    `.owner.lock` is created and locked with non-blocking exclusive `flock`,
+    then atomically renames to `KERNEL_STAGE_DIR_PREFIX` BEFORE copying binary
+    bytes so concurrent `cleanup_stale_kernel_stage_dirs()` can never observe
+    an unlocked staging directory. When `preflight_res` is provided, registers
+    the staging directory and descriptors immediately upon creation so a
+    `SIGTERM`/`SIGINT` before or during the copy cleans up deterministically.
     """
     try:
         src_fd = os.open(
@@ -2474,9 +2480,14 @@ def _copy_and_hash_binary_from_single_fd(
                 f"paid evaluation refused: rsia_binary is empty: {binary_path}"
             )
 
-        stage_dir = Path(tempfile.mkdtemp(prefix=KERNEL_STAGE_DIR_PREFIX)).resolve()
-        os.chmod(stage_dir, 0o700)
-        dir_st = os.lstat(stage_dir)
+        # Create under non-matching init prefix so concurrent stale-dir sweeps never race before flock.
+        init_dir = Path(tempfile.mkdtemp(prefix=_KERNEL_STAGE_INIT_PREFIX)).resolve()
+        stage_dir = init_dir
+        if preflight_res is not None:
+            with _ACTIVE_HANDLES_LOCK:
+                preflight_res.stage_dir = init_dir
+        os.chmod(init_dir, 0o700)
+        dir_st = os.lstat(init_dir)
         if (
             stat.S_ISLNK(dir_st.st_mode)
             or not stat.S_ISDIR(dir_st.st_mode)
@@ -2484,24 +2495,54 @@ def _copy_and_hash_binary_from_single_fd(
             or stat.S_IMODE(dir_st.st_mode) != 0o700
         ):
             raise PaidKernelIdentityError(
-                f"paid evaluation refused: private staging directory ownership/mode invalid: {stage_dir}"
+                f"paid evaluation refused: private staging directory ownership/mode invalid: {init_dir}"
             )
         for forb in forbidden_roots:
-            if _paths_overlap_strict(stage_dir, Path(forb)):
+            if _paths_overlap_strict(init_dir, Path(forb)):
                 raise PaidKernelIdentityError(
-                    f"paid evaluation refused: private staging directory ({stage_dir}) "
+                    f"paid evaluation refused: private staging directory ({init_dir}) "
                     f"overlaps forbidden root ({forb})"
                 )
 
-        lock_path = stage_dir / _STAGE_OWNER_LOCK_NAME
+        lock_path = init_dir / _STAGE_OWNER_LOCK_NAME
         stage_lock_fd = os.open(
             os.fsencode(str(lock_path)),
             os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
             0o600,
         )
+        if preflight_res is not None:
+            with _ACTIVE_HANDLES_LOCK:
+                preflight_res.stage_lock_fd = stage_lock_fd
         fcntl.flock(stage_lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         os.write(stage_lock_fd, f"{os.getpid()}\n".encode("ascii"))
         os.fsync(stage_lock_fd)
+
+        # Now that exclusive flock is held, atomically rename to the formal KERNEL_STAGE_DIR_PREFIX.
+        final_stage_dir: Path | None = None
+        for _ in range(16):
+            cand = init_dir.parent / f"{KERNEL_STAGE_DIR_PREFIX}{secrets.token_hex(8)}"
+            if os.path.lexists(cand):
+                continue
+            for forb in forbidden_roots:
+                if _paths_overlap_strict(cand, Path(forb)):
+                    raise PaidKernelIdentityError(
+                        f"paid evaluation refused: private staging directory ({cand}) "
+                        f"overlaps forbidden root ({forb})"
+                    )
+            try:
+                os.rename(init_dir, cand)
+                final_stage_dir = cand
+                break
+            except FileExistsError:
+                continue
+        if final_stage_dir is None:
+            raise PaidKernelIdentityError(
+                "paid evaluation refused: unable to rename private staging directory atomically"
+            )
+        stage_dir = final_stage_dir
+        if preflight_res is not None:
+            with _ACTIVE_HANDLES_LOCK:
+                preflight_res.stage_dir = final_stage_dir
 
         staged_bin = stage_dir / "rsia"
         dst_fd = os.open(
@@ -2558,6 +2599,9 @@ def _copy_and_hash_binary_from_single_fd(
             os.fsencode(str(staged_bin)),
             os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0),
         )
+        if preflight_res is not None:
+            with _ACTIVE_HANDLES_LOCK:
+                preflight_res.staged_fd = staged_fd
         fd_st = os.fstat(staged_fd)
         if (
             not stat.S_ISREG(fd_st.st_mode)
@@ -2581,30 +2625,32 @@ def _copy_and_hash_binary_from_single_fd(
             stage_lock_fd,
         )
     except PaidKernelIdentityError:
-        if staged_fd is not None:
-            try:
-                os.close(staged_fd)
-            except OSError:
-                pass
-        _unlock_and_remove_stage_dir(stage_dir)
-        if stage_lock_fd is not None:
-            try:
-                os.close(stage_lock_fd)
-            except OSError:
-                pass
+        if preflight_res is None:
+            if staged_fd is not None:
+                try:
+                    os.close(staged_fd)
+                except OSError:
+                    pass
+            _unlock_and_remove_stage_dir(stage_dir)
+            if stage_lock_fd is not None:
+                try:
+                    os.close(stage_lock_fd)
+                except OSError:
+                    pass
         raise
     except OSError as exc:
-        if staged_fd is not None:
-            try:
-                os.close(staged_fd)
-            except OSError:
-                pass
-        _unlock_and_remove_stage_dir(stage_dir)
-        if stage_lock_fd is not None:
-            try:
-                os.close(stage_lock_fd)
-            except OSError:
-                pass
+        if preflight_res is None:
+            if staged_fd is not None:
+                try:
+                    os.close(staged_fd)
+                except OSError:
+                    pass
+            _unlock_and_remove_stage_dir(stage_dir)
+            if stage_lock_fd is not None:
+                try:
+                    os.close(stage_lock_fd)
+                except OSError:
+                    pass
         raise PaidKernelIdentityError(
             f"paid evaluation refused: failed to stage verified kernel binary: {exc}"
         ) from exc
@@ -3688,18 +3734,18 @@ def verify_registered_kernel_binary_for_paid_entry(
             "paid evaluation refused: rsia_binary_sha256 is missing or does not equal REGISTERED_KERNEL_BINARY_SHA256"
         )
 
-    stage_dir, staged_bin, staged_fd, staged_sha256, staged_dev, staged_ino, stage_lock_fd = (
-        _copy_and_hash_binary_from_single_fd(binary_path, forbidden_roots=forbidden_roots)
-    )
-    preflight_res = _ActivePreflightResource(
-        stage_dir=stage_dir,
-        staged_fd=staged_fd,
-        stage_lock_fd=stage_lock_fd,
-    )
+    preflight_res = _ActivePreflightResource()
     with _ACTIVE_HANDLES_LOCK:
         _ACTIVE_PREFLIGHT_RESOURCES.add(preflight_res)
     ownership_transferred = False
     try:
+        stage_dir, staged_bin, staged_fd, staged_sha256, staged_dev, staged_ino, stage_lock_fd = (
+            _copy_and_hash_binary_from_single_fd(
+                binary_path,
+                forbidden_roots=forbidden_roots,
+                preflight_res=preflight_res,
+            )
+        )
         # Pre-execution digest check: NEVER spawn or execute a binary whose copied bytes
         # do not match REGISTERED_KERNEL_BINARY_SHA256.
         if not hmac.compare_digest(staged_sha256, reg_norm):
