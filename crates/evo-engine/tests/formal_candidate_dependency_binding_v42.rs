@@ -3095,8 +3095,24 @@ async fn a_shared_compiled_bundle_survives_until_its_last_candidate_is_cleaned()
 /// snapshot edge is refused with zero writes.
 #[tokio::test]
 async fn issue_refuses_a_candidate_that_depends_on_an_extracted_record() {
+    use evo_storage::sqlx::Connection as _;
     let fx = prepared(2, true).await;
     let record = memory_record::memory_record(&fx.store, "n").await;
+    {
+        let mut conn = evo_storage::sqlx::SqliteConnection::connect(&format!(
+            "sqlite://{}",
+            fx.db_path.display()
+        ))
+        .await
+        .unwrap();
+        evo_storage::sqlx::query(
+            "DELETE FROM dependencies WHERE namespace='n' AND src_kind='artifact' AND src_id='memory-run' AND dst_kind='artifact' AND dst_id='snapshot'",
+        )
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        conn.close().await.unwrap();
+    }
     add_edge(
         &fx,
         "artifact",
@@ -3131,9 +3147,25 @@ async fn issue_refuses_a_candidate_that_depends_on_an_extracted_record() {
 /// exist, both the present form and archived form are refused with zero writes.
 #[tokio::test]
 async fn issue_refuses_a_candidate_that_leads_to_an_archived_service_run() {
+    use evo_storage::sqlx::Connection as _;
     let fx = prepared(2, true).await;
     let admin = Context::new("n", "admin", Role::Admin).unwrap();
     let record = memory_record::memory_record(&fx.store, "n").await;
+    {
+        let mut conn = evo_storage::sqlx::SqliteConnection::connect(&format!(
+            "sqlite://{}",
+            fx.db_path.display()
+        ))
+        .await
+        .unwrap();
+        evo_storage::sqlx::query(
+            "DELETE FROM objects WHERE namespace='n' AND kind='artifact' AND id='snapshot'",
+        )
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        conn.close().await.unwrap();
+    }
     add_edge(&fx, "artifact", "memory-run", "artifact", "snapshot").await;
     add_edge(
         &fx,
@@ -3317,6 +3349,7 @@ async fn install_attested_memory_chain(fx: &Fixture, run_id: &str) -> AttestedMe
     let sig = d("shared-lineage-signal");
     let first = session
         .ingest_memory_trace(
+            evo_core::extraction_permit::ExtractionPermit::test_only_bypass_kill_switch(),
             &host,
             &IngestInput {
                 bank_id: bank.bank_id.clone(),
@@ -3344,6 +3377,7 @@ async fn install_attested_memory_chain(fx: &Fixture, run_id: &str) -> AttestedMe
         .unwrap();
     let second = session
         .ingest_memory_trace(
+            evo_core::extraction_permit::ExtractionPermit::test_only_bypass_kill_switch(),
             &host,
             &IngestInput {
                 bank_id: bank.bank_id,
@@ -3769,6 +3803,220 @@ async fn service_run_snapshot_refusals_and_named_release_code_leave_zero_writes(
             "{err:?}"
         );
         assert_eq!(catalog(&fx).await, before);
+    }
+}
+
+/// Present and archived (`rsia.service_run_archive.v1`) service runs both refuse
+/// snapshot `run_id` mismatch, storage-key `id` alias, missing `Role::Host`
+/// witness, and wrong-role (`Role::Admin`) witness during ticket issuance with
+/// zero writes (plan2:A1-17, plan2:AM-50, plan2:D-104).
+#[tokio::test]
+async fn service_run_snapshot_run_id_alias_and_witness_refuse_both_present_and_archived_ticket() {
+    use evo_storage::sqlx::Connection as _;
+    let admin = Context::new("n", "admin", Role::Admin).unwrap();
+    let host = Context::new("n", "host-1", Role::Host).unwrap();
+
+    for archive in [false, true] {
+        // 1) Snapshot `run_id` differs (present + archived).
+        {
+            let fx = prepared(2, true).await;
+            let chain = install_attested_memory_chain(&fx, &format!("snap-runid-{archive}")).await;
+            let other = install_attested_memory_chain(&fx, &format!("snap-other-{archive}")).await;
+            add_edge(
+                &fx,
+                "artifact",
+                &fx.holdout.pair.candidate_digest,
+                "memory_record",
+                &chain.child_record_id,
+            )
+            .await;
+            let mut run_body = raw(&fx, "artifact", &chain.run_id).await;
+            run_body["snapshot_id"] = json!(other.snapshot_id);
+            {
+                let mut conn = evo_storage::sqlx::SqliteConnection::connect(&format!(
+                    "sqlite://{}",
+                    fx.db_path.display()
+                ))
+                .await
+                .unwrap();
+                evo_storage::sqlx::query(
+                    "UPDATE objects SET body=? WHERE namespace='n' AND kind='artifact' AND id=?",
+                )
+                .bind(run_body.to_string())
+                .bind(&chain.run_id)
+                .execute(&mut conn)
+                .await
+                .unwrap();
+                conn.close().await.unwrap();
+            }
+            add_edge(
+                &fx,
+                "artifact",
+                &chain.run_id,
+                "artifact",
+                &other.snapshot_id,
+            )
+            .await;
+            if archive {
+                let mut session = fx.store.session().await.unwrap();
+                let page = session
+                    .archive_service_runs(&admin, 31 * 86_400_000, 30, 10)
+                    .await
+                    .unwrap();
+                assert_eq!(page.archived, 2);
+                session.commit().await.unwrap();
+            }
+            let before = catalog(&fx).await;
+            let err = issue(&fx).await;
+            assert!(
+                matches!(&err, Err(Error::Conflict(msg)) if msg == "service run snapshot run_id differs"),
+                "archive={archive}: {err:?}"
+            );
+            assert_eq!(catalog(&fx).await, before);
+        }
+
+        // 2) Snapshot `id` alias: valid V3 snapshot body stored and Host-witnessed
+        //    under a different storage key `aliased_key != snap.id` (present + archived).
+        {
+            let fx = prepared(2, true).await;
+            let chain = install_attested_memory_chain(&fx, &format!("snap-alias-{archive}")).await;
+            add_edge(
+                &fx,
+                "artifact",
+                &fx.holdout.pair.candidate_digest,
+                "memory_record",
+                &chain.child_record_id,
+            )
+            .await;
+            let snap_body = raw(&fx, "artifact", &chain.snapshot_id).await;
+            let aliased_key = format!("aliased-snapshot-key-{archive}");
+            {
+                let mut conn = evo_storage::sqlx::SqliteConnection::connect(&format!(
+                    "sqlite://{}",
+                    fx.db_path.display()
+                ))
+                .await
+                .unwrap();
+                evo_storage::sqlx::query("PRAGMA ignore_check_constraints = ON")
+                    .execute(&mut conn)
+                    .await
+                    .unwrap();
+                evo_storage::sqlx::query(
+                    "INSERT INTO objects(namespace,kind,id,owner,body) VALUES('n','artifact',?,'host-1',?)",
+                )
+                .bind(&aliased_key)
+                .bind(snap_body.to_string())
+                .execute(&mut conn)
+                .await
+                .unwrap();
+                evo_storage::sqlx::query("PRAGMA ignore_check_constraints = OFF")
+                    .execute(&mut conn)
+                    .await
+                    .unwrap();
+                conn.close().await.unwrap();
+            }
+            {
+                let mut session = fx.store.session().await.unwrap();
+                let digest = evo_core::canonical_fingerprint(&snap_body).unwrap();
+                let operation = format!(
+                    "formal.host.content.v1.{}",
+                    evo_core::fingerprint(&("n", "artifact", &aliased_key)).unwrap()
+                );
+                let entity =
+                    evo_core::fingerprint(&("n", "artifact", &aliased_key, &digest)).unwrap();
+                session.audit(&host, &operation, &entity).await.unwrap();
+                session.commit().await.unwrap();
+            }
+            let mut run_body = raw(&fx, "artifact", &chain.run_id).await;
+            run_body["snapshot_id"] = json!(aliased_key);
+            {
+                let mut conn = evo_storage::sqlx::SqliteConnection::connect(&format!(
+                    "sqlite://{}",
+                    fx.db_path.display()
+                ))
+                .await
+                .unwrap();
+                evo_storage::sqlx::query(
+                    "UPDATE objects SET body=? WHERE namespace='n' AND kind='artifact' AND id=?",
+                )
+                .bind(run_body.to_string())
+                .bind(&chain.run_id)
+                .execute(&mut conn)
+                .await
+                .unwrap();
+                conn.close().await.unwrap();
+            }
+            add_edge(&fx, "artifact", &chain.run_id, "artifact", &aliased_key).await;
+            if archive {
+                let mut session = fx.store.session().await.unwrap();
+                let page = session
+                    .archive_service_runs(&admin, 31 * 86_400_000, 30, 10)
+                    .await
+                    .unwrap();
+                assert_eq!(page.archived, 1);
+                session.commit().await.unwrap();
+            }
+            let before = catalog(&fx).await;
+            let err = issue(&fx).await;
+            assert!(
+                matches!(&err, Err(Error::Conflict(msg)) if msg == "service run snapshot id alias"),
+                "archive={archive}: {err:?}"
+            );
+            assert_eq!(catalog(&fx).await, before);
+        }
+
+        // 3) Missing `Role::Host` witness and wrong-role (`Role::Admin`) witness (present + archived).
+        for write_admin_witness in [false, true] {
+            let fx = prepared(2, true).await;
+            let chain = install_attested_memory_chain(
+                &fx,
+                &format!("snap-wit-{archive}-{write_admin_witness}"),
+            )
+            .await;
+            add_edge(
+                &fx,
+                "artifact",
+                &fx.holdout.pair.candidate_digest,
+                "memory_record",
+                &chain.child_record_id,
+            )
+            .await;
+            let mut snap = raw(&fx, "artifact", &chain.snapshot_id).await;
+            snap["evolution_enabled"] = json!(false);
+            write_raw(&fx, "artifact", &chain.snapshot_id, &snap).await;
+            if write_admin_witness {
+                let mut session = fx.store.session().await.unwrap();
+                let digest = evo_core::canonical_fingerprint(&snap).unwrap();
+                let operation = format!(
+                    "formal.admin.content.v1.{}",
+                    evo_core::fingerprint(&("n", "artifact", &chain.snapshot_id)).unwrap()
+                );
+                let entity =
+                    evo_core::fingerprint(&("n", "artifact", &chain.snapshot_id, &digest)).unwrap();
+                session.audit(&admin, &operation, &entity).await.unwrap();
+                session.commit().await.unwrap();
+            }
+            if archive {
+                let mut session = fx.store.session().await.unwrap();
+                let page = session
+                    .archive_service_runs(&admin, 31 * 86_400_000, 30, 10)
+                    .await
+                    .unwrap();
+                assert_eq!(page.archived, 1);
+                session.commit().await.unwrap();
+            }
+            let before = catalog(&fx).await;
+            let err = issue(&fx).await;
+            assert!(
+                matches!(
+                    &err,
+                    Err(Error::Conflict(msg))
+                        if msg == "missing authenticated content authorization; quarantine"
+                ),
+                "archive={archive}, admin_witness={write_admin_witness}: {err:?}"
+            );
+            assert_eq!(catalog(&fx).await, before);
+        }
     }
 }
 

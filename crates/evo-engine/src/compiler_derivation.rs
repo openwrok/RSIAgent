@@ -355,12 +355,15 @@ async fn check_formal_empty_root_and_derive(
         match crate::boxed(|| resolve_current_compiler_inputs_typed(session, ctx, &compiler)).await
         {
             Ok(current) => current,
-            Err(CompilerInputsResolveError::ServiceRunNotInFormalClosure { message })
-                if mode == ParentSelectionMode::OptimizationStep =>
-            {
-                // Before run-stop lands in formal typed closures, a service-fact
-                // source referenced via skill dependencies triggers a service-run
-                // node (present or archived form) in `read_typed_closure_typed`.
+            Err(
+                err @ (CompilerInputsResolveError::ServiceRunNotInFormalClosure { .. }
+                | CompilerInputsResolveError::ServiceRunSnapshotInvalid(_)),
+            ) if mode == ParentSelectionMode::OptimizationStep => {
+                // A service-fact source referenced via skill dependencies can hit
+                // either a release-bearing service-run snapshot
+                // (`ServiceRunNotInFormalClosure`) or an invalid/corrupt snapshot
+                // (`ServiceRunSnapshotInvalid`) in `read_typed_closure_typed` for
+                // both present and archived (`rsia.service_run_archive.v1`) forms.
                 // Evaluate stored `run -> service_run -> snapshot` edges on those
                 // skill-dependency runs so active in-use content still refuses
                 // cleanly with `409 trace_content_in_use` (or `409 conflict` on
@@ -384,12 +387,12 @@ async fn check_formal_empty_root_and_derive(
                     }
                 }
                 if !dep_runs.is_empty()
-                    && let Err(err) = crate::step_control::check_step_in_use_content_typed(
+                    && let Err(in_use_err) = crate::step_control::check_step_in_use_content_typed(
                         session, ctx, &dep_runs,
                     )
                     .await
                 {
-                    return match err {
+                    return match in_use_err {
                         crate::step_control::StepInUseContentError::TraceContentInUse => Err(
                             CommandError::refusal(crate::step_control::TRACE_CONTENT_IN_USE_CODE),
                         ),
@@ -398,7 +401,7 @@ async fn check_formal_empty_root_and_derive(
                         }
                     };
                 }
-                return Err(Error::Conflict(message.into()).into());
+                return Err(err.into_error().into());
             }
             Err(err) => return Err(err.into_error().into()),
         };

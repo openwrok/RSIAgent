@@ -4967,3 +4967,459 @@ async fn run_archived_service_run_trace_export_and_in_use_guards() {
     })
     .await;
 }
+
+/// Under formal dependency recognition for service runs (present and archived
+/// `rsia.service_run_archive.v1`):
+/// 1) a zero-skill witnessed service-fact source in skill `dependencies`
+///    compiles, preserves its exact formal closure digest across archiving, and
+///    admits `optimization.step` both before and after archiving;
+/// 2) an active-release service-fact source entering ONLY via skill
+///    `dependencies` still refuses with `409 trace_content_in_use` (never
+///    regressing to generic `conflict`) and zero writes both before and after
+///    archiving;
+/// 3) an invalid (missing host witness / corrupt) snapshot on a skill-dependency
+///    service-fact source refuses with generic `409 conflict` (NOT
+///    `trace_content_in_use`, NOT admitted) and zero writes both before and
+///    after archiving (plan2:A1-17, plan2:AM-50, plan2:D-123).
+#[tokio::test]
+async fn formal_dependency_memory_skill_dep_in_use_zero_skill_and_invalid_snapshot_present_and_archived()
+ {
+    use evo_core::Prepare;
+    use evo_engine::formal_authority::resolve_current_compiler_inputs;
+    use evo_engine::release_store::LoadedRunApplicationSnapshot;
+    use evo_engine::service::{CompleteHostPrepareConfig, HostService};
+    use evo_storage::memory::banks::{CreateBankRequest, DataUse, InstanceKind as MemoryKind};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fdm-inuse.sqlite3");
+    std::fs::copy(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/provider_other_build/activated.sqlite3"),
+        &path,
+    )
+    .unwrap();
+    let store = Store::open(&path).await.unwrap();
+    let admin = Context::new("n", "fixture-admin", Role::Admin).unwrap();
+    let gateway_host = Context::new("n", "gateway-host", Role::Host).unwrap();
+    let agent = Context::new("n", "agent-a", Role::Agent).unwrap();
+    let active_run_id = "run-ea8bc3f0f6794ae26de28986";
+
+    let (svc_active_id, svc_zero_id, zero_run_id, svc_invalid_id, invalid_run_id, invalid_snap_id) =
+        Box::pin(async {
+            let active_snapshot = {
+                let mut s = store.session().await.unwrap();
+                let active_run: Value = s.need(&admin, "artifact", active_run_id).await.unwrap();
+                let active_snap_id = active_run["snapshot_id"].as_str().unwrap().to_owned();
+                let active_snap_val: Value =
+                    s.need(&admin, "artifact", &active_snap_id).await.unwrap();
+                serde_json::from_value::<LoadedRunApplicationSnapshot>(active_snap_val).unwrap()
+            };
+
+            store
+                .authorize_root_budget(
+                    &admin,
+                    &RootBudgetAuthorization {
+                        root_budget_id: "fdm-inuse-root".into(),
+                        billing_scope: "fdm-inuse-scope".into(),
+                        allowed_namespaces: vec!["n".into()],
+                        currency: "USD".into(),
+                        pricing_version: "p".into(),
+                        payment_subject: "fixture".into(),
+                        authorization_receipt_digest: hash(b"fdm-inuse-auth"),
+                        per_call_cap_micros: 10_000,
+                        total_limit_micros: 200_000,
+                        created_at: 1,
+                    },
+                )
+                .await
+                .unwrap();
+
+            let service = HostService::new(store.clone(), gateway_host.clone()).unwrap();
+            let svc_active = service
+                .record_service_facts(&gateway_host, active_run_id)
+                .await
+                .unwrap();
+
+            let zero_prepare_cfg = CompleteHostPrepareConfig {
+                profile_id: active_snapshot.profile_id.clone(),
+                system_snapshot: active_snapshot
+                    .current_v3()
+                    .unwrap()
+                    .system_snapshot
+                    .clone(),
+                host_surface_id: active_snapshot.host_surface_id.clone(),
+                host_capabilities: active_snapshot.raw_capabilities().unwrap().clone(),
+                evolution_enabled: false,
+                capability_level: active_snapshot.capability_level,
+            };
+            let zero_prepared = service
+                .prepare_complete(
+                    &agent,
+                    Prepare {
+                        request_key: "fdm-zero-prepare".into(),
+                        goal: "zero skill dep goal".into(),
+                        capabilities: zero_prepare_cfg
+                            .host_capabilities
+                            .granted
+                            .iter()
+                            .cloned()
+                            .collect(),
+                    },
+                    &zero_prepare_cfg,
+                )
+                .await
+                .unwrap();
+            let svc_zero = service
+                .record_service_facts(&gateway_host, &zero_prepared.run.id)
+                .await
+                .unwrap();
+
+            let invalid_prepared = service
+                .prepare_complete(
+                    &agent,
+                    Prepare {
+                        request_key: "fdm-invalid-prepare".into(),
+                        goal: "invalid snapshot dep goal".into(),
+                        capabilities: zero_prepare_cfg
+                            .host_capabilities
+                            .granted
+                            .iter()
+                            .cloned()
+                            .collect(),
+                    },
+                    &zero_prepare_cfg,
+                )
+                .await
+                .unwrap();
+            let svc_invalid = service
+                .record_service_facts(&gateway_host, &invalid_prepared.run.id)
+                .await
+                .unwrap();
+
+            (
+                svc_active.record.id,
+                svc_zero.record.id,
+                zero_prepared.run.id,
+                svc_invalid.record.id,
+                invalid_prepared.run.id,
+                invalid_prepared.run.snapshot_id,
+            )
+        })
+        .await;
+
+    // Tamper `invalid_snap_id` without a new Role::Host witness so snapshot validation fails.
+    {
+        let mut s = store.session().await.unwrap();
+        let mut snap: Value = s.need(&admin, "artifact", &invalid_snap_id).await.unwrap();
+        snap["evolution_enabled"] = json!(true);
+        s.put(&admin, "artifact", &invalid_snap_id, admin.actor(), &snap)
+            .await
+            .unwrap();
+        s.commit().await.unwrap();
+    }
+
+    let dispatcher = ManagementDispatcher::new(store.clone(), vec![admin.clone()]).unwrap();
+    let patch_ref =
+        register_improver_patch_cmd(&dispatcher, &admin, &ImproverPatch::default()).await;
+    let grant_clean = grant_sources_cmd(&dispatcher, &admin, &["S1"]).await;
+
+    // Install 3 profiles whose skill `dependencies` each point to one of the 3
+    // service-fact sources (while `source_selection_ref` selects clean `"S1"`).
+    let install_dep_profile = |prof_name: &str, ctl_name: &str, dep_id: &str| {
+        let store = store.clone();
+        let admin = admin.clone();
+        let dispatcher = ManagementDispatcher::new(store.clone(), vec![admin.clone()]).unwrap();
+        let prof_name = prof_name.to_owned();
+        let ctl_name = ctl_name.to_owned();
+        let dep_id = dep_id.to_owned();
+        Box::pin(async move {
+            let env_digest = hash(format!("fdm-env-{prof_name}").as_bytes());
+            let mut fx = trusted_compiler_inputs::inputs(
+                "n",
+                &prof_name,
+                SkillSnapshot {
+                    content: "base".into(),
+                    applicability: "a".into(),
+                    counterexample: "c".into(),
+                    required_capabilities: vec![],
+                    dependencies: vec![dep_id],
+                },
+                Strategy::default(),
+                HostCapabilities {
+                    available: BTreeSet::new(),
+                    granted: BTreeSet::new(),
+                },
+                &env_digest,
+            );
+            fx.root.profile_digest = fingerprint(&fx.frozen).unwrap();
+            fx.profile.parent_digest = fx.root.digest().unwrap();
+            fx.profile.baseline_digest = fx.frozen.baseline_digest().unwrap();
+            trusted_compiler_inputs::install(&store, &fx).await.unwrap();
+            register_base_config_control(
+                &store,
+                &admin,
+                &ctl_name,
+                "fdm-inuse-scope",
+                "fdm-inuse-root",
+                &env_digest,
+                vec![],
+            )
+            .await;
+            let tpl = SkillEditBatch {
+                schema_version: SKILL_EDIT_SCHEMA.into(),
+                compiler_version: SKILL_EDIT_COMPILER_VERSION.into(),
+                namespace: "n".into(),
+                profile_id: prof_name,
+                skill_id: format!("skill-{ctl_name}"),
+                skill_version: "v1".into(),
+                input_digest: skill_snapshot_digest(&fx.root.skill).unwrap(),
+                approved_parent_digest: fx.profile.parent_digest.clone(),
+                safe_baseline_digest: fx.profile.baseline_digest.clone(),
+                evidence: EvidenceClosure {
+                    support: vec![],
+                    counterexamples: vec![],
+                    dependencies: vec![],
+                },
+                edits: vec![],
+            };
+            let tpl_ref = register_edit_template_cmd(&dispatcher, &admin, &tpl).await;
+            (fx, tpl_ref)
+        })
+    };
+
+    let (zero_fx, zero_tpl_ref) =
+        install_dep_profile("prof-fdm-zero", "ctl-fdm-zero", &svc_zero_id).await;
+    let (active_fx, active_tpl_ref) =
+        install_dep_profile("prof-fdm-active", "ctl-fdm-active", &svc_active_id).await;
+    let (invalid_fx, invalid_tpl_ref) =
+        install_dep_profile("prof-fdm-invalid", "ctl-fdm-invalid", &svc_invalid_id).await;
+
+    // Backdate all 3 service runs BEFORE capturing the pre-archive formal closure
+    // digest and compiling `zero_fx` so archiving changes only storage form
+    // (`evo_core::Run` -> `rsia.service_run_archive.v1`) and not `created_at`.
+    Box::pin(async {
+        let pool = evo_storage::sqlx::SqlitePool::connect(&format!("sqlite://{}", path.display()))
+            .await
+            .unwrap();
+        for rid in [active_run_id, zero_run_id.as_str(), invalid_run_id.as_str()] {
+            let raw_body: String = evo_storage::sqlx::query_scalar(
+                "SELECT body FROM objects WHERE namespace='n' AND kind='artifact' AND id=?",
+            )
+            .bind(rid)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            let mut val: Value = serde_json::from_str(&raw_body).unwrap();
+            val["created_at"] = json!(1);
+            evo_storage::sqlx::query(
+                "UPDATE objects SET body=? WHERE namespace='n' AND kind='artifact' AND id=?",
+            )
+            .bind(val.to_string())
+            .bind(rid)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        pool.close().await;
+    })
+    .await;
+
+    // Compile the zero-skill bundle for `zero_fx` so `zero_skill_bundle_missing` passes.
+    let pre_archive_closure_digest = Box::pin(async {
+        let mut s = store.session().await.unwrap();
+        let wm = u64::try_from(s.watermark(&admin).await.unwrap().unwrap().0).unwrap();
+        let compiler = CompilerInputRequest {
+            profile: zero_fx.profile.clone(),
+            search_parent: zero_fx.root.skill.clone(),
+            baseline: zero_fx.frozen.baseline_skill.clone(),
+            search_parent_strategy: zero_fx.root.strategy.clone(),
+            expected_parent_strategy_digest: None,
+            baseline_strategy: zero_fx.frozen.baseline_strategy.clone(),
+            capabilities: zero_fx.frozen.capabilities.clone(),
+            environment_digest: zero_fx.frozen.environment_digest.clone(),
+            purpose: Purpose::Development,
+            revoke_watermark: wm,
+        };
+        let resolved = resolve_current_compiler_inputs(&mut s, &admin, &compiler)
+            .await
+            .unwrap();
+        let closure_digest = resolved.binding().closure.digest.clone();
+        compile_current_in_session(
+            &mut s,
+            &admin,
+            &compiler,
+            &SkillPatch::default(),
+            &ImproverPatch::default(),
+        )
+        .await
+        .unwrap();
+        s.commit().await.unwrap();
+        closure_digest
+    })
+    .await;
+
+    let bank_id = Box::pin(async {
+        let mut s = store.session().await.unwrap();
+        let created = s
+            .create_memory_bank(
+                &admin,
+                MemoryKind::PersistentDev,
+                &CreateBankRequest {
+                    request_key: "fdm-arch-bank".into(),
+                    repo_id: "repo-fdm".into(),
+                    bank_label: "main".into(),
+                    data_use: DataUse::Development,
+                },
+            )
+            .await
+            .unwrap();
+        s.commit().await.unwrap();
+        created.bank_id
+    })
+    .await;
+
+    for phase in ["present", "archived"] {
+        if phase == "archived" {
+            // Archive all 3 already-backdated service runs via `memory.cleanup.run`.
+            Box::pin(async {
+                let ManagementOutcome::Job(arch_job) = dispatcher
+                    .execute(
+                        &admin,
+                        "memory.cleanup.run",
+                        json!({
+                            "request_key": "fdm-archive-all-three",
+                            "bank_id": bank_id,
+                            "receipt_retention_days": 30,
+                            "run_archive_after_days": 30,
+                        }),
+                    )
+                    .await
+                    .unwrap()
+                else {
+                    panic!("expected Job");
+                };
+                let arch_done = wait_terminal(&dispatcher, &admin, &arch_job.id).await;
+                assert_eq!(
+                    arch_done.state,
+                    ManagementJobState::Succeeded,
+                    "{arch_done:?}"
+                );
+                let arch_res = serde_json::to_value(arch_done.result.as_ref().unwrap()).unwrap();
+                assert_eq!(arch_res["runs_archived"], 3);
+
+                let mut s = store.session().await.unwrap();
+                let wm = u64::try_from(s.watermark(&admin).await.unwrap().unwrap().0).unwrap();
+                let compiler = CompilerInputRequest {
+                    profile: zero_fx.profile.clone(),
+                    search_parent: zero_fx.root.skill.clone(),
+                    baseline: zero_fx.frozen.baseline_skill.clone(),
+                    search_parent_strategy: zero_fx.root.strategy.clone(),
+                    expected_parent_strategy_digest: None,
+                    baseline_strategy: zero_fx.frozen.baseline_strategy.clone(),
+                    capabilities: zero_fx.frozen.capabilities.clone(),
+                    environment_digest: zero_fx.frozen.environment_digest.clone(),
+                    purpose: Purpose::Development,
+                    revoke_watermark: wm,
+                };
+                let resolved_after = resolve_current_compiler_inputs(&mut s, &admin, &compiler)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    resolved_after.binding().closure.digest,
+                    pre_archive_closure_digest,
+                    "archived zero-skill service run must preserve exact compiler closure digest"
+                );
+                s.commit().await.unwrap();
+            })
+            .await;
+        }
+
+        // 1) Zero-skill service-fact source in skill `dependencies` -> ADMITTED.
+        Box::pin(async {
+            let admitted = dispatcher
+                .execute(
+                    &admin,
+                    "optimization.step",
+                    json!({
+                        "schema_version": OPTIMIZATION_STEP_V2_SCHEMA,
+                        "request_key": format!("fdm-zero-admit-{phase}"),
+                        "profile_id": "prof-fdm-zero",
+                        "parent": {"kind": "empty_root", "id": zero_fx.root.id},
+                        "source_selection_ref": grant_clean,
+                        "edit_template_ref": zero_tpl_ref,
+                        "improver_patch_ref": patch_ref,
+                        "development_control_id": "ctl-fdm-zero",
+                    }),
+                )
+                .await
+                .unwrap();
+            let ManagementOutcome::Job(job) = admitted else {
+                panic!("{phase}: expected zero-skill skill-dependency step to be admitted");
+            };
+            let _ = wait_terminal(&dispatcher, &admin, &job.id).await;
+        })
+        .await;
+
+        // 2) Active-release service-fact source ONLY in skill `dependencies` ->
+        //    409 `trace_content_in_use` (never generic `conflict`), 0 writes.
+        Box::pin(async {
+            let before = store_snapshot(&store, &admin).await;
+            let counts = sqlite_admission_counts(&path).await;
+            assert_refusal(
+                "optimization.step",
+                dispatcher
+                    .execute(
+                        &admin,
+                        "optimization.step",
+                        json!({
+                            "schema_version": OPTIMIZATION_STEP_V2_SCHEMA,
+                            "request_key": format!("fdm-active-inuse-{phase}"),
+                            "profile_id": "prof-fdm-active",
+                            "parent": {"kind": "empty_root", "id": active_fx.root.id},
+                            "source_selection_ref": grant_clean,
+                            "edit_template_ref": active_tpl_ref,
+                            "improver_patch_ref": patch_ref,
+                            "development_control_id": "ctl-fdm-active",
+                        }),
+                    )
+                    .await,
+                409,
+                "trace_content_in_use",
+            );
+            assert_eq!(before, store_snapshot(&store, &admin).await);
+            assert_eq!(sqlite_admission_counts(&path).await, counts);
+        })
+        .await;
+
+        // 3) Invalid snapshot (missing host witness) on skill-dependency service-fact
+        //    source -> generic 409 `conflict` (NOT `trace_content_in_use`), 0 writes.
+        Box::pin(async {
+            let before = store_snapshot(&store, &admin).await;
+            let counts = sqlite_admission_counts(&path).await;
+            let err = dispatcher
+                .execute(
+                    &admin,
+                    "optimization.step",
+                    json!({
+                        "schema_version": OPTIMIZATION_STEP_V2_SCHEMA,
+                        "request_key": format!("fdm-invalid-snap-{phase}"),
+                        "profile_id": "prof-fdm-invalid",
+                        "parent": {"kind": "empty_root", "id": invalid_fx.root.id},
+                        "source_selection_ref": grant_clean,
+                        "edit_template_ref": invalid_tpl_ref,
+                        "improver_patch_ref": patch_ref,
+                        "development_control_id": "ctl-fdm-invalid",
+                    }),
+                )
+                .await
+                .expect_err("invalid snapshot on skill dependency must refuse");
+            assert!(
+                matches!(err, CommandError::Engine(Error::Conflict(ref msg)) if msg != "trace_content_in_use"),
+                "{phase}: expected generic 409 conflict, got {err:?}"
+            );
+            assert_eq!(before, store_snapshot(&store, &admin).await);
+            assert_eq!(sqlite_admission_counts(&path).await, counts);
+        })
+        .await;
+    }
+}

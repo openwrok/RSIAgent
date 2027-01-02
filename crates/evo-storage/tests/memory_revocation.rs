@@ -936,7 +936,37 @@ async fn reader(f: &Fixture, id: &str, extra: Option<&str>) {
     if let Some(key) = extra {
         body[key] = json!(1);
     }
-    put(f, "artifact", id, &body).await;
+    if extra.is_some() {
+        let mut session = f.store.session().await.unwrap();
+        match session
+            .put(&admin("n"), "artifact", id, "admin", &body)
+            .await
+        {
+            Ok(()) => session.commit().await.unwrap(),
+            Err(Error::Conflict(msg))
+                if msg == "service run current form is immutable in place" =>
+            {
+                drop(session);
+                let mut conn = SqliteConnection::connect(&format!("sqlite://{}", f.path.display()))
+                    .await
+                    .unwrap();
+                let changed = sqlx::query(
+                    "UPDATE objects SET owner='admin', body=?, revision=revision+1
+                     WHERE namespace='n' AND kind='artifact' AND id=?",
+                )
+                .bind(body.to_string())
+                .bind(id)
+                .execute(&mut conn)
+                .await
+                .unwrap();
+                assert_eq!(changed.rows_affected(), 1);
+                conn.close().await.unwrap();
+            }
+            Err(other) => panic!("unexpected put failure in reader fixture: {other:?}"),
+        }
+    } else {
+        put(f, "artifact", id, &body).await;
+    }
     edge(f, ("artifact", id), ("artifact", &snapshot)).await;
 }
 

@@ -216,6 +216,7 @@ async fn create_bank_and_record(
         .unwrap();
     let resp = session
         .ingest_memory_trace(
+            evo_core::extraction_permit::ExtractionPermit::test_only_bypass_kill_switch(),
             &host,
             &IngestInput {
                 bank_id: bank.bank_id.clone(),
@@ -1420,5 +1421,362 @@ async fn cross_namespace_cross_bank_and_node_capacity_limits_hold() {
         assert_eq!(page.archived, 1);
         assert_eq!(page.remaining_capacity, places_before - 1);
         session.commit().await.unwrap();
+    }
+}
+
+async fn write_content_witness(
+    store: &Store,
+    actor: &Context,
+    namespace: &str,
+    artifact_id: &str,
+    body: &Value,
+) {
+    let prefix = match actor.role() {
+        Role::Host => "formal.host.content.v1",
+        Role::Admin => "formal.admin.content.v1",
+        other => panic!("unexpected witness role: {other:?}"),
+    };
+    let digest = canonical_fingerprint(body).unwrap();
+    let operation = format!(
+        "{prefix}.{}",
+        fingerprint(&(namespace, "artifact", artifact_id)).unwrap()
+    );
+    let entity = fingerprint(&(namespace, "artifact", artifact_id, &digest)).unwrap();
+    let mut session = store.session().await.unwrap();
+    session.audit(actor, &operation, &entity).await.unwrap();
+    session.commit().await.unwrap();
+}
+
+fn v1_snapshot_body(id: &str, run_id: &str, surface_id: &str) -> Value {
+    let request_material = evo_engine::release_store::AppliedRequestMaterial {
+        mandatory_context_digest: d("mandatory-v1"),
+        task_input_digest: d("task-v1"),
+        instructions: vec![],
+        tools: vec![],
+    };
+    let request_digest = fingerprint(&request_material).unwrap();
+    let snap = evo_engine::release_store::RunApplicationSnapshot {
+        id: id.into(),
+        schema_version: "rsia.run_application.v1".into(),
+        run_id: run_id.into(),
+        profile_id: "profile-v1".into(),
+        pointer_epoch: 0,
+        release_id: None,
+        bundle_digest: None,
+        environment_digest: d("env-v1"),
+        system_snapshot: evo_core::contract::SystemSnapshot {
+            schema_version: "rsia.system_snapshot.v1".into(),
+            profile_id: "profile-v1".into(),
+            host_id: "reference-host".into(),
+            host_version: "1.0.0".into(),
+            model_id: "disabled".into(),
+            tools: vec![],
+            mandatory_context_digest: d("mandatory-v1"),
+        },
+        host_surface_id: surface_id.into(),
+        host_surface_digest: d("surface-v1"),
+        host_capabilities_digest: d("caps-v1"),
+        projection: evo_core::contract::RunProjection {
+            bundle_digest: d("zero-bundle-v1"),
+            instructions: vec![],
+            tools: vec![],
+        },
+        request_material,
+        request_digest,
+        capability_level: CapabilityLevel::ToolOnly,
+        evolution_enabled: true,
+    };
+    serde_json::to_value(&snap).unwrap()
+}
+
+/// Service-run application snapshot verification in `read_typed_closure` refuses
+/// `run_id` mismatch, storage-key `id` alias, missing `Role::Host` witness, and
+/// wrong-role (`Role::Admin`) witness across BOTH present (`evo_core::Run`) and
+/// archived (`rsia.service_run_archive.v1`) service runs, and across BOTH V1 and
+/// V3 snapshot schemas, with zero writes (plan2:A1-17, plan2:AM-50, plan2:D-104).
+#[tokio::test]
+async fn service_run_snapshot_run_id_alias_and_host_witness_refusals_present_and_archived() {
+    let admin = Context::new("n", "admin", Role::Admin).unwrap();
+    let host = Context::new("n", "host-1", Role::Host).unwrap();
+
+    for archive in [false, true] {
+        // 1) Positive control + V3 `run_id` mismatch (present + archived).
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join("v3-runid.sqlite3");
+            let store = Store::open(&db_path).await.unwrap();
+            let run_id = "svc-v3-runid";
+            let snap_id = install_attested_service_run(&store, "n", run_id).await;
+            let other_snap = install_attested_service_run(&store, "n", "svc-v3-other").await;
+
+            // Positive control before mutation: valid V3 snapshot succeeds.
+            let base_digest = read_node_digest(&store, &admin, "artifact", run_id).await;
+            assert_eq!(base_digest.len(), 64);
+
+            // Point `run_id` at `other_snap` (valid Host-attested V3 snapshot for another run).
+            let mut conn = SqliteConnection::connect(&format!("sqlite://{}", db_path.display()))
+                .await
+                .unwrap();
+            let raw_run: String = sqlx::query_scalar(
+                "SELECT body FROM objects WHERE namespace='n' AND kind='artifact' AND id=?",
+            )
+            .bind(run_id)
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+            let mut val: Value = serde_json::from_str(&raw_run).unwrap();
+            val["snapshot_id"] = json!(other_snap);
+            set_artifact_body(&mut conn, run_id, val.to_string()).await;
+            conn.close().await.unwrap();
+            {
+                let mut session = store.session().await.unwrap();
+                session
+                    .put_edge(&admin, "artifact", run_id, "artifact", &other_snap)
+                    .await
+                    .unwrap();
+                if archive {
+                    let page = session
+                        .archive_service_runs(&admin, 31 * 86_400_000, 30, 10)
+                        .await
+                        .unwrap();
+                    assert_eq!(page.archived, 2);
+                }
+                session.commit().await.unwrap();
+            }
+            let _ = snap_id;
+            let mut session = store.session().await.unwrap();
+            let err =
+                read_typed_closure(&mut session, &admin, &[("artifact".into(), run_id.into())])
+                    .await;
+            assert!(
+                matches!(&err, Err(Error::Conflict(msg)) if msg == "service run snapshot run_id differs"),
+                "V3 run_id mismatch (archive={archive}): {err:?}"
+            );
+        }
+
+        // 2) V3 storage-key `id` alias (valid V3 snapshot body stored and
+        //    Role::Host-witnessed under an aliased key `aliased_id != snap.id`).
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join("v3-alias.sqlite3");
+            let store = Store::open(&db_path).await.unwrap();
+            let run_id = "svc-v3-alias";
+            let snap_id = install_attested_service_run(&store, "n", run_id).await;
+            let aliased_id = "aliased-v3-snapshot";
+            let snap_body: Value = {
+                let mut session = store.session().await.unwrap();
+                let v: Value = session.need(&admin, "artifact", &snap_id).await.unwrap();
+                session.commit().await.unwrap();
+                v
+            };
+            {
+                let mut conn =
+                    SqliteConnection::connect(&format!("sqlite://{}", db_path.display()))
+                        .await
+                        .unwrap();
+                sqlx::query("PRAGMA ignore_check_constraints = ON")
+                    .execute(&mut conn)
+                    .await
+                    .unwrap();
+                sqlx::query(
+                    "INSERT INTO objects(namespace,kind,id,owner,body) VALUES('n','artifact',?,'host-1',?)",
+                )
+                .bind(aliased_id)
+                .bind(snap_body.to_string())
+                .execute(&mut conn)
+                .await
+                .unwrap();
+                sqlx::query("PRAGMA ignore_check_constraints = OFF")
+                    .execute(&mut conn)
+                    .await
+                    .unwrap();
+                conn.close().await.unwrap();
+            }
+            {
+                let mut session = store.session().await.unwrap();
+                session
+                    .put_edge(&admin, "artifact", run_id, "artifact", aliased_id)
+                    .await
+                    .unwrap();
+                session.commit().await.unwrap();
+            }
+            write_content_witness(&store, &host, "n", aliased_id, &snap_body).await;
+            let mut conn = SqliteConnection::connect(&format!("sqlite://{}", db_path.display()))
+                .await
+                .unwrap();
+            let raw_run: String = sqlx::query_scalar(
+                "SELECT body FROM objects WHERE namespace='n' AND kind='artifact' AND id=?",
+            )
+            .bind(run_id)
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+            let mut val: Value = serde_json::from_str(&raw_run).unwrap();
+            val["snapshot_id"] = json!(aliased_id);
+            set_artifact_body(&mut conn, run_id, val.to_string()).await;
+            conn.close().await.unwrap();
+            if archive {
+                let mut session = store.session().await.unwrap();
+                let page = session
+                    .archive_service_runs(&admin, 31 * 86_400_000, 30, 10)
+                    .await
+                    .unwrap();
+                assert_eq!(page.archived, 1);
+                session.commit().await.unwrap();
+            }
+            let mut session = store.session().await.unwrap();
+            let err =
+                read_typed_closure(&mut session, &admin, &[("artifact".into(), run_id.into())])
+                    .await;
+            assert!(
+                matches!(&err, Err(Error::Conflict(msg)) if msg == "service run snapshot id alias"),
+                "V3 id alias (archive={archive}): {err:?}"
+            );
+        }
+
+        // 3) V1 snapshot `id` alias and `run_id` mismatch (present + archived).
+        for (label, body_id, body_run_id, expected_msg) in [
+            (
+                "v1-alias",
+                "other-v1-snap-id",
+                "svc-v1-check",
+                "service run snapshot id alias",
+            ),
+            (
+                "v1-runid",
+                "v1-snap-storage-key",
+                "other-v1-run-id",
+                "service run snapshot run_id differs",
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join(format!("{label}.sqlite3"));
+            let store = Store::open(&db_path).await.unwrap();
+            let run_id = "svc-v1-check";
+            let storage_key = "v1-snap-storage-key";
+            let snap_body = v1_snapshot_body(body_id, body_run_id, "surface-v1");
+            {
+                let mut session = store.session().await.unwrap();
+                session
+                    .put(
+                        &admin,
+                        "artifact",
+                        run_id,
+                        "agent-1",
+                        &json!({
+                            "id": run_id,
+                            "owner": "agent-1",
+                            "goal": "v1 goal",
+                            "snapshot_id": storage_key,
+                            "improver_version": "unavailable",
+                            "capabilities": ["fs_read"],
+                            "status": "prepared",
+                            "source": "trusted_host_snapshot",
+                            "created_at": 100,
+                            "host_class": "claude",
+                            "ingress": "http",
+                        }),
+                    )
+                    .await
+                    .unwrap();
+                session.commit().await.unwrap();
+            }
+            {
+                let mut conn =
+                    SqliteConnection::connect(&format!("sqlite://{}", db_path.display()))
+                        .await
+                        .unwrap();
+                sqlx::query("PRAGMA ignore_check_constraints = ON")
+                    .execute(&mut conn)
+                    .await
+                    .unwrap();
+                sqlx::query(
+                    "INSERT INTO objects(namespace,kind,id,owner,body) VALUES('n','artifact',?,'host-1',?)",
+                )
+                .bind(storage_key)
+                .bind(snap_body.to_string())
+                .execute(&mut conn)
+                .await
+                .unwrap();
+                sqlx::query("PRAGMA ignore_check_constraints = OFF")
+                    .execute(&mut conn)
+                    .await
+                    .unwrap();
+                conn.close().await.unwrap();
+            }
+            {
+                let mut session = store.session().await.unwrap();
+                session
+                    .put_edge(&admin, "artifact", run_id, "artifact", storage_key)
+                    .await
+                    .unwrap();
+                session.commit().await.unwrap();
+            }
+            write_content_witness(&store, &host, "n", storage_key, &snap_body).await;
+            if archive {
+                let mut session = store.session().await.unwrap();
+                let page = session
+                    .archive_service_runs(&admin, 31 * 86_400_000, 30, 10)
+                    .await
+                    .unwrap();
+                assert_eq!(page.archived, 1);
+                session.commit().await.unwrap();
+            }
+            let mut session = store.session().await.unwrap();
+            let err =
+                read_typed_closure(&mut session, &admin, &[("artifact".into(), run_id.into())])
+                    .await;
+            assert!(
+                matches!(&err, Err(Error::Conflict(msg)) if msg == expected_msg),
+                "{label} (archive={archive}): {err:?}"
+            );
+        }
+
+        // 4) Missing `Role::Host` content witness and wrong-role (`Role::Admin`) witness
+        //    on BOTH present and archived service runs.
+        for write_admin_witness in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join("v3-witness.sqlite3");
+            let store = Store::open(&db_path).await.unwrap();
+            let run_id = "svc-v3-witness";
+            let snap_id = install_attested_service_run(&store, "n", run_id).await;
+            let mut snap_body: Value = {
+                let mut session = store.session().await.unwrap();
+                session.need(&admin, "artifact", &snap_id).await.unwrap()
+            };
+            snap_body["evolution_enabled"] = json!(false);
+            {
+                let mut session = store.session().await.unwrap();
+                session
+                    .put(&admin, "artifact", &snap_id, "host-1", &snap_body)
+                    .await
+                    .unwrap();
+                session.commit().await.unwrap();
+            }
+            if write_admin_witness {
+                write_content_witness(&store, &admin, "n", &snap_id, &snap_body).await;
+            }
+            if archive {
+                let mut session = store.session().await.unwrap();
+                let page = session
+                    .archive_service_runs(&admin, 31 * 86_400_000, 30, 10)
+                    .await
+                    .unwrap();
+                assert_eq!(page.archived, 1);
+                session.commit().await.unwrap();
+            }
+            let mut session = store.session().await.unwrap();
+            let err =
+                read_typed_closure(&mut session, &admin, &[("artifact".into(), run_id.into())])
+                    .await;
+            assert!(
+                matches!(
+                    &err,
+                    Err(Error::Conflict(msg))
+                        if msg == "missing authenticated content authorization; quarantine"
+                ),
+                "witness (archive={archive}, admin_witness={write_admin_witness}): {err:?}"
+            );
+        }
     }
 }

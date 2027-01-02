@@ -939,86 +939,110 @@ pub(crate) struct ResolvedFormalIdentity {
     pub body: Value,
 }
 
-async fn verify_service_run_application_snapshot(
+fn snapshot_invalid(err: Error) -> CompilerInputsResolveError {
+    match err {
+        Error::Internal | Error::ClockRegressed => CompilerInputsResolveError::Other(err),
+        other => CompilerInputsResolveError::ServiceRunSnapshotInvalid(other),
+    }
+}
+
+async fn verify_service_run_application_snapshot_typed(
     s: &mut Session,
     ctx: &Context,
     run_id: &str,
     snapshot_id: &str,
-) -> Result<()> {
+) -> std::result::Result<(), CompilerInputsResolveError> {
     if !s
         .has_service_run_snapshot_edge(ctx, run_id, snapshot_id)
         .await?
     {
-        return Err(Error::Conflict(
-            "service run missing snapshot dependency edge".into(),
+        return Err(CompilerInputsResolveError::ServiceRunSnapshotInvalid(
+            Error::Conflict("service run missing snapshot dependency edge".into()),
         ));
     }
-    let snapshot_row = s
-        .object_row(ctx, "artifact", snapshot_id)
-        .await?
-        .ok_or(Error::NotFound)?;
-    let snapshot_body = evo_storage::lifecycle::parse_strict_json(&snapshot_row.body)
-        .map_err(|_| Error::Conflict("service run snapshot body is unreadable".into()))?;
+    let snapshot_row = s.object_row(ctx, "artifact", snapshot_id).await?.ok_or(
+        CompilerInputsResolveError::ServiceRunSnapshotInvalid(Error::NotFound),
+    )?;
+    let snapshot_body =
+        evo_storage::lifecycle::parse_strict_json(&snapshot_row.body).map_err(|_| {
+            CompilerInputsResolveError::ServiceRunSnapshotInvalid(Error::Conflict(
+                "service run snapshot body is unreadable".into(),
+            ))
+        })?;
     let snapshot_schema = snapshot_body
         .get("schema_version")
         .and_then(Value::as_str)
-        .ok_or_else(|| Error::Conflict("service run snapshot missing schema_version".into()))?;
+        .ok_or_else(|| {
+            CompilerInputsResolveError::ServiceRunSnapshotInvalid(Error::Conflict(
+                "service run snapshot missing schema_version".into(),
+            ))
+        })?;
     let release_id = match snapshot_schema {
         "rsia.run_application.v1" => {
-            let snap: crate::release_store::RunApplicationSnapshot = decode(snapshot_body.clone())?;
+            let snap: crate::release_store::RunApplicationSnapshot =
+                decode(snapshot_body.clone()).map_err(snapshot_invalid)?;
             if snap.id != snapshot_id {
-                return Err(Error::Conflict("service run snapshot id alias".into()));
+                return Err(CompilerInputsResolveError::ServiceRunSnapshotInvalid(
+                    Error::Conflict("service run snapshot id alias".into()),
+                ));
             }
             if snap.run_id != run_id {
-                return Err(Error::Conflict(
-                    "service run snapshot run_id differs".into(),
+                return Err(CompilerInputsResolveError::ServiceRunSnapshotInvalid(
+                    Error::Conflict("service run snapshot run_id differs".into()),
                 ));
             }
             snap.release_id
         }
         "rsia.run_application.v2" => {
             let snap: crate::release_store::RunApplicationSnapshotV2 =
-                decode(snapshot_body.clone())?;
-            crate::release_store::validate_run_application_v2_binding(&snap)?;
+                decode(snapshot_body.clone()).map_err(snapshot_invalid)?;
+            crate::release_store::validate_run_application_v2_binding(&snap)
+                .map_err(snapshot_invalid)?;
             if snap.id != snapshot_id {
-                return Err(Error::Conflict("service run snapshot id alias".into()));
+                return Err(CompilerInputsResolveError::ServiceRunSnapshotInvalid(
+                    Error::Conflict("service run snapshot id alias".into()),
+                ));
             }
             if snap.run_id != run_id {
-                return Err(Error::Conflict(
-                    "service run snapshot run_id differs".into(),
+                return Err(CompilerInputsResolveError::ServiceRunSnapshotInvalid(
+                    Error::Conflict("service run snapshot run_id differs".into()),
                 ));
             }
             snap.release_id
         }
         "rsia.run_application.v3" => {
             let snap: crate::release_store::RunApplicationSnapshotV3 =
-                decode(snapshot_body.clone())?;
-            crate::release_store::validate_run_application_v3_binding(&snap)?;
+                decode(snapshot_body.clone()).map_err(snapshot_invalid)?;
+            crate::release_store::validate_run_application_v3_binding(&snap)
+                .map_err(snapshot_invalid)?;
             if snap.id != snapshot_id {
-                return Err(Error::Conflict("service run snapshot id alias".into()));
+                return Err(CompilerInputsResolveError::ServiceRunSnapshotInvalid(
+                    Error::Conflict("service run snapshot id alias".into()),
+                ));
             }
             if snap.run_id != run_id {
-                return Err(Error::Conflict(
-                    "service run snapshot run_id differs".into(),
+                return Err(CompilerInputsResolveError::ServiceRunSnapshotInvalid(
+                    Error::Conflict("service run snapshot run_id differs".into()),
                 ));
             }
             snap.release_id
         }
         _ => {
-            return Err(Error::Conflict(
-                "service run snapshot has unsupported schema".into(),
+            return Err(CompilerInputsResolveError::ServiceRunSnapshotInvalid(
+                Error::Conflict("service run snapshot has unsupported schema".into()),
             ));
         }
     };
     crate::boxed(|| {
         require_content_witness(s, ctx, "artifact", snapshot_id, &snapshot_body, Role::Host)
     })
-    .await?;
+    .await
+    .map_err(snapshot_invalid)?;
     let snap_edges = crate::boxed(|| s.dependency_edges(ctx, "artifact", snapshot_id)).await?;
     if release_id.is_some() || snap_edges.iter().any(|(to_kind, _)| to_kind == "release") {
-        return Err(Error::Conflict(
-            SERVICE_RUN_RELEASE_SNAPSHOT_UNSUPPORTED.into(),
-        ));
+        return Err(CompilerInputsResolveError::ServiceRunNotInFormalClosure {
+            message: SERVICE_RUN_RELEASE_SNAPSHOT_UNSUPPORTED,
+        });
     }
     Ok(())
 }
@@ -1046,6 +1070,17 @@ pub(crate) async fn resolve_memory_or_service_run_identity(
     kind: &str,
     id: &str,
 ) -> Result<Option<ResolvedFormalIdentity>> {
+    resolve_memory_or_service_run_identity_typed(s, ctx, kind, id)
+        .await
+        .map_err(CompilerInputsResolveError::into_error)
+}
+
+pub(crate) async fn resolve_memory_or_service_run_identity_typed(
+    s: &mut Session,
+    ctx: &Context,
+    kind: &str,
+    id: &str,
+) -> std::result::Result<Option<ResolvedFormalIdentity>, CompilerInputsResolveError> {
     if kind == "memory_record" {
         let record = s
             .memory_record_formal_identity(ctx, id)
@@ -1061,7 +1096,8 @@ pub(crate) async fn resolve_memory_or_service_run_identity(
                 if target_bank != record.bank_id {
                     return Err(Error::Conflict(
                         "cross-bank memory record dependency is forbidden".into(),
-                    ));
+                    )
+                    .into());
                 }
             }
         }
@@ -1076,9 +1112,7 @@ pub(crate) async fn resolve_memory_or_service_run_identity(
             return Ok(None);
         };
         if row.body.len() > 4 * 1024 * 1024 {
-            return Err(Error::Conflict(
-                "typed dependency exceeds byte bound".into(),
-            ));
+            return Err(Error::Conflict("typed dependency exceeds byte bound".into()).into());
         }
         let value = evo_storage::lifecycle::parse_strict_json(&row.body)?;
         let Some(sr) = evo_storage::memory::run_archive::service_run_formal_identity_from_raw(
@@ -1087,7 +1121,7 @@ pub(crate) async fn resolve_memory_or_service_run_identity(
         else {
             return Ok(None);
         };
-        verify_service_run_application_snapshot(s, ctx, id, &sr.snapshot_id).await?;
+        verify_service_run_application_snapshot_typed(s, ctx, id, &sr.snapshot_id).await?;
         return Ok(Some(ResolvedFormalIdentity {
             schema_version: sr.schema_version,
             content_digest: sr.content_digest,
@@ -1172,6 +1206,7 @@ pub(crate) fn compiler_dependency_schema(kind: &str, schema: &str) -> bool {
 #[derive(Debug)]
 pub enum CompilerInputsResolveError {
     ServiceRunNotInFormalClosure { message: &'static str },
+    ServiceRunSnapshotInvalid(Error),
     Other(Error),
 }
 
@@ -1179,7 +1214,7 @@ impl CompilerInputsResolveError {
     pub fn into_error(self) -> Error {
         match self {
             Self::ServiceRunNotInFormalClosure { message } => Error::Conflict(message.into()),
-            Self::Other(err) => err,
+            Self::ServiceRunSnapshotInvalid(err) | Self::Other(err) => err,
         }
     }
 }
@@ -1605,7 +1640,8 @@ async fn read_typed_closure_typed(
             return Err(Error::Conflict("typed content closure exceeds bound".into()).into());
         }
         if let Some(resolved) =
-            crate::boxed(|| resolve_memory_or_service_run_identity(s, ctx, &kind, &id)).await?
+            crate::boxed(|| resolve_memory_or_service_run_identity_typed(s, ctx, &kind, &id))
+                .await?
         {
             let body_bytes = serde_json::to_vec(&resolved.body)
                 .map_err(|_| Error::Internal)?
@@ -1614,10 +1650,7 @@ async fn read_typed_closure_typed(
                 .checked_add(body_bytes)
                 .ok_or(Error::Forbidden)?;
             if body_bytes > 4 * 1024 * 1024 || total_bytes > 64 * 1024 * 1024 {
-                return Err(Error::Conflict(
-                    "typed dependency exceeds byte bound".into(),
-                )
-                .into());
+                return Err(Error::Conflict("typed dependency exceeds byte bound".into()).into());
             }
             let outgoing = crate::boxed(|| s.dependency_edges(ctx, &kind, &id)).await?;
             for (to_kind, to_id) in outgoing {
@@ -78258,5 +78291,173 @@ mod socket_ancestor_validation_tests {
         std::fs::set_permissions(&v2_gp, std::fs::Permissions::from_mode(0o700)).unwrap();
 
         println!("{DONE}");
+    }
+
+    #[tokio::test]
+    async fn resolve_memory_or_service_run_identity_typed_enforces_host_witness_and_typed_errors() {
+        let admin = Context::new("n", "admin", Role::Admin).unwrap();
+        let host = Context::new("n", "host-1", Role::Host).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("resolver-typed.sqlite3");
+        let store = Store::open(&db_path).await.unwrap();
+
+        let run_id = "svc-run-typed-unit";
+        let snap_id = "snap-v1-typed-unit";
+        let request_material = crate::release_store::AppliedRequestMaterial {
+            mandatory_context_digest: hash(b"mandatory"),
+            task_input_digest: hash(b"task"),
+            instructions: vec![],
+            tools: vec![],
+        };
+        let request_digest = fingerprint(&request_material).unwrap();
+        let snap = crate::release_store::RunApplicationSnapshot {
+            id: snap_id.into(),
+            schema_version: "rsia.run_application.v1".into(),
+            run_id: run_id.into(),
+            profile_id: "prof-typed".into(),
+            pointer_epoch: 0,
+            release_id: None,
+            bundle_digest: None,
+            environment_digest: hash(b"env"),
+            system_snapshot: evo_core::contract::SystemSnapshot {
+                schema_version: "rsia.system_snapshot.v1".into(),
+                profile_id: "prof-typed".into(),
+                host_id: "reference-host".into(),
+                host_version: "1.0.0".into(),
+                model_id: "disabled".into(),
+                tools: vec![],
+                mandatory_context_digest: hash(b"mandatory"),
+            },
+            host_surface_id: "surface-typed".into(),
+            host_surface_digest: hash(b"surface"),
+            host_capabilities_digest: hash(b"caps"),
+            projection: evo_core::contract::RunProjection {
+                bundle_digest: hash(b"zero-bundle"),
+                instructions: vec![],
+                tools: vec![],
+            },
+            request_material,
+            request_digest,
+            capability_level: evo_core::contract::CapabilityLevel::ToolOnly,
+            evolution_enabled: true,
+        };
+        let snap_val = serde_json::to_value(&snap).unwrap();
+
+        {
+            let mut s = store.session().await.unwrap();
+            s.put(&admin, "artifact", snap_id, "host-1", &snap_val)
+                .await
+                .unwrap();
+            s.put(
+                &admin,
+                "artifact",
+                run_id,
+                "agent-1",
+                &json!({
+                    "id": run_id,
+                    "owner": "agent-1",
+                    "goal": "unit goal",
+                    "snapshot_id": snap_id,
+                    "improver_version": "unavailable",
+                    "capabilities": ["fs_read"],
+                    "status": "prepared",
+                    "source": "trusted_host_snapshot",
+                    "created_at": 100,
+                    "host_class": "claude",
+                    "ingress": "http",
+                }),
+            )
+            .await
+            .unwrap();
+            s.put_edge(&admin, "artifact", run_id, "artifact", snap_id)
+                .await
+                .unwrap();
+            s.commit().await.unwrap();
+        }
+
+        // 1) Missing Role::Host witness -> ServiceRunSnapshotInvalid.
+        {
+            let mut s = store.session().await.unwrap();
+            let err =
+                resolve_memory_or_service_run_identity_typed(&mut s, &admin, "artifact", run_id)
+                    .await
+                    .expect_err("missing host witness must fail");
+            assert!(
+                matches!(
+                    err,
+                    CompilerInputsResolveError::ServiceRunSnapshotInvalid(Error::Conflict(ref msg))
+                        if msg == "missing authenticated content authorization; quarantine"
+                ),
+                "expected ServiceRunSnapshotInvalid(missing witness), got {err:?}"
+            );
+        }
+
+        // 2) Wrong-role (Role::Admin) witness -> still ServiceRunSnapshotInvalid.
+        {
+            let mut s = store.session().await.unwrap();
+            attest_content(&mut s, &admin, "artifact", snap_id, &snap_val)
+                .await
+                .unwrap();
+            let err =
+                resolve_memory_or_service_run_identity_typed(&mut s, &admin, "artifact", run_id)
+                    .await
+                    .expect_err("admin witness must not satisfy host witness");
+            assert!(
+                matches!(
+                    err,
+                    CompilerInputsResolveError::ServiceRunSnapshotInvalid(Error::Conflict(ref msg))
+                        if msg == "missing authenticated content authorization; quarantine"
+                ),
+                "expected ServiceRunSnapshotInvalid(admin witness), got {err:?}"
+            );
+            s.commit().await.unwrap();
+        }
+
+        // 3) Valid Role::Host witness -> Ok(Some(...)) with identical digest before and after archiving.
+        let digest_present = {
+            let mut s = store.session().await.unwrap();
+            attest_content(&mut s, &host, "artifact", snap_id, &snap_val)
+                .await
+                .unwrap();
+            let resolved =
+                resolve_memory_or_service_run_identity_typed(&mut s, &admin, "artifact", run_id)
+                    .await
+                    .unwrap()
+                    .expect("service run must resolve");
+            s.commit().await.unwrap();
+            resolved.content_digest
+        };
+        {
+            let mut s = store.session().await.unwrap();
+            let page = s
+                .archive_service_runs(&admin, 31 * 86_400_000, 30, 10)
+                .await
+                .unwrap();
+            assert_eq!(page.archived, 1);
+            let resolved_arch =
+                resolve_memory_or_service_run_identity_typed(&mut s, &admin, "artifact", run_id)
+                    .await
+                    .unwrap()
+                    .expect("archived service run must resolve");
+            assert_eq!(resolved_arch.content_digest, digest_present);
+
+            // 4) Release edge on archived run's snapshot -> typed ServiceRunNotInFormalClosure.
+            s.put_edge(&admin, "artifact", snap_id, "release", "rel-1")
+                .await
+                .unwrap();
+            let rel_err =
+                resolve_memory_or_service_run_identity_typed(&mut s, &admin, "artifact", run_id)
+                    .await
+                    .expect_err("release-bearing snapshot must fail");
+            assert!(
+                matches!(
+                    rel_err,
+                    CompilerInputsResolveError::ServiceRunNotInFormalClosure {
+                        message: SERVICE_RUN_RELEASE_SNAPSHOT_UNSUPPORTED
+                    }
+                ),
+                "expected ServiceRunNotInFormalClosure, got {rel_err:?}"
+            );
+        }
     }
 }
