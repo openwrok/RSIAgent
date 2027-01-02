@@ -14846,13 +14846,19 @@ async fn send_provider_request_with_pre_write_retries(
     provider_credential: &str,
     projected: &evo_core::model_protocol::ProjectedChatRequest,
     retry_backoff: std::time::Duration,
-    test_endpoint_override: Option<&str>,
+    #[cfg(test)] test_endpoint_override: Option<&str>,
 ) -> (ProviderCallOutcome, usize) {
     let timeout = std::time::Duration::from_secs(u64::from(provider.request_timeout_seconds));
-    let mut effective_provider = provider.clone();
-    if let Some(override_url) = test_endpoint_override {
-        effective_provider.endpoint = override_url.into();
-    }
+    #[cfg(test)]
+    let effective_provider = {
+        let mut p = provider.clone();
+        if let Some(override_url) = test_endpoint_override {
+            p.endpoint = override_url.into();
+        }
+        p
+    };
+    #[cfg(not(test))]
+    let effective_provider = provider.clone();
     let mut attempts = 0usize;
     for attempt in 0..=PROVIDER_PRE_WRITE_MAX_RETRIES {
         attempts += 1;
@@ -14984,7 +14990,7 @@ async fn execute_task_client_inner(
     input: FormalExecuteTaskInput,
     retry_cfg: ClientRetryConfig,
     provider_retry_backoff: std::time::Duration,
-    test_endpoint_override: Option<&str>,
+    #[cfg(test)] test_endpoint_override: Option<&str>,
     stderr_sink: &mut Vec<String>,
 ) -> std::result::Result<Value, FormalHostClientFailure> {
     let socket_credential = read_socket_credential_from_env(&input.credential_environment_key)?;
@@ -15076,6 +15082,7 @@ async fn execute_task_client_inner(
                                     &provider_secret,
                                     &projected,
                                     provider_retry_backoff,
+                                    #[cfg(test)]
                                     test_endpoint_override,
                                 )
                                 .await;
@@ -15250,6 +15257,7 @@ pub async fn run_formal_local_host_execute_task(
         input,
         cfg,
         PROVIDER_PRE_WRITE_BACKOFF,
+        #[cfg(test)]
         None,
         &mut stderr_lines,
     )
@@ -90269,6 +90277,36 @@ mod local_host_pure_client_tests {
             assert!(
                 stderr.iter().any(|l| l.contains("provider_timeout")),
                 "expected provider_timeout diagnostic, got {stderr:?}"
+            );
+
+            // Connect-phase timeout (TLS handshake stall with connect_timeout -> is_connect && is_timeout):
+            // is_strict_pre_write_connect_error MUST return false so connect-phase timeouts never retry.
+            let tls_stall_tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let tls_stall_addr = tls_stall_tcp.local_addr().unwrap();
+            let tls_stall_srv = tokio::spawn(async move {
+                let (_s, _) = tls_stall_tcp.accept().await.unwrap();
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            });
+            let ct_client = reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .pool_max_idle_per_host(0)
+                .connect_timeout(Duration::from_millis(50))
+                .timeout(Duration::from_secs(2))
+                .build()
+                .unwrap();
+            let ct_err = ct_client
+                .post(format!("https://{tls_stall_addr}/v1/chat/completions"))
+                .send()
+                .await
+                .unwrap_err();
+            tls_stall_srv.await.unwrap();
+            assert!(
+                ct_err.is_connect() && ct_err.is_timeout(),
+                "TLS handshake stall must yield connect+timeout error: {ct_err:?}"
+            );
+            assert!(
+                !is_strict_pre_write_connect_error(&ct_err),
+                "connect-phase timeout must NEVER qualify for pre-write retry"
             );
         }
 
