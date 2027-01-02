@@ -233,12 +233,22 @@ impl Session {
             return Err(MemoryError::refused("bank_exists"));
         }
         // Instance-wide: every namespace, archived banks included.
-        let banks: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memory_banks")
-            .fetch_one(&mut *self.tx)
-            .await
-            .map_err(internal)?;
+        // Step past the last permitted row instead of running COUNT(*) in the
+        // write transaction (plan2:A1-13).
         let bound = MemoryLimit::BankCount.limit();
-        admit(MemoryLimit::BankCount, count_to_u64(banks)?, bound, 1)?;
+        let full = match bound.checked_sub(1) {
+            None => true,
+            Some(offset) => {
+                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM memory_banks LIMIT 1 OFFSET ?)")
+                    .bind(i64::try_from(offset).map_err(internal)?)
+                    .fetch_one(&mut *self.tx)
+                    .await
+                    .map_err(internal)?
+            }
+        };
+        if full {
+            admit(MemoryLimit::BankCount, bound, bound, 1)?;
+        }
         let response = CreateBankResponse {
             bank_id: format!("bank_{}", uuid::Uuid::new_v4().simple()),
             bank_epoch_id: new_epoch_id(),

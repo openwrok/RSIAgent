@@ -58,8 +58,8 @@ pub use reachability::{
     REACHABILITY_MAX_FUTURE_SECONDS, ReachabilityChannel, ReachabilityCredential,
     ReachabilityPlatform, ReachabilityReasonClass, ReachabilityResultItem, ReachabilityState,
     current_supported_platform, evaluate_freshness, evaluate_self_approval_prevented,
-    load_reachability_file_with_hooks, parse_reachability_bytes, parse_rfc3339_utc_seconds,
-    presence_item2_satisfied,
+    evaluate_self_approval_prevented_with_verified_platforms, load_reachability_file_with_hooks,
+    parse_reachability_bytes, parse_rfc3339_utc_seconds, presence_item2_satisfied,
 };
 
 pub const DEFAULT_BIND: &str = "127.0.0.1:7788";
@@ -210,12 +210,14 @@ impl AuthIdentity {
 #[derive(Clone, Default)]
 pub struct AuthRegistry {
     identities: Arc<BTreeMap<String, AuthIdentity>>,
+    admin_digest_only: bool,
 }
 
 impl std::fmt::Debug for AuthRegistry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AuthRegistry")
             .field("identities_count", &self.identities.len())
+            .field("admin_digest_only", &self.admin_digest_only)
             .finish()
     }
 }
@@ -235,7 +237,15 @@ impl AuthRegistry {
         entries: Vec<(AuthCredential, AuthIdentity)>,
     ) -> evo_core::Result<Self> {
         let mut identities = BTreeMap::new();
+        let mut has_admin = false;
+        let mut has_plaintext_admin = false;
         for (credential, identity) in entries {
+            if identity.role == AuthRole::Core(Role::Admin) {
+                has_admin = true;
+                if matches!(credential, AuthCredential::Plaintext(_)) {
+                    has_plaintext_admin = true;
+                }
+            }
             let digest = credential.into_digest()?;
             if identities.insert(digest, identity).is_some() {
                 return Err(Error::Conflict("duplicate auth token".into()));
@@ -243,11 +253,20 @@ impl AuthRegistry {
         }
         Ok(Self {
             identities: Arc::new(identities),
+            admin_digest_only: has_admin && !has_plaintext_admin,
         })
     }
 
     pub fn is_configured(&self) -> bool {
         !self.identities.is_empty()
+    }
+
+    /// Returns `true` when at least one `Role::Admin` identity is configured
+    /// and every `Role::Admin` credential was loaded exclusively as a SHA-256
+    /// digest (`RSIA_ADMIN_TOKEN_SHA256`, plan2:D-49, plan2:MT-13).
+    #[must_use]
+    pub const fn is_admin_digest_only(&self) -> bool {
+        self.admin_digest_only
     }
 
     pub fn management_contexts(&self) -> evo_core::Result<Vec<Context>> {
