@@ -152,10 +152,13 @@ fn stable_id(prefix: &str, ctx: &Context, operation: &str, request_key: &str) ->
 async fn wait_for_listening_addr(server: &mut ServerChild, stderr_path: &Path) -> String {
     for _ in 0..600 {
         let text = fs::read_to_string(stderr_path).unwrap_or_default();
-        if let Some(addr) = text
-            .lines()
-            .find_map(|line| line.strip_prefix("rsia http listening on "))
-        {
+        if let Some(addr) = text.split_inclusive('\n').find_map(|line| {
+            let complete = line.strip_suffix('\n')?.trim_end_matches('\r');
+            let addr = complete.strip_prefix("rsia http listening on ")?.trim();
+            addr.parse::<std::net::SocketAddr>()
+                .ok()
+                .map(|parsed| parsed.to_string())
+        }) {
             return format!("http://{addr}");
         }
         if let Some(status) = server.0.try_wait().expect("poll rsia serve child") {
