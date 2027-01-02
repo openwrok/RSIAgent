@@ -4734,6 +4734,388 @@ impl SealBudgetResponse {
     }
 }
 
+/// Wire request body returned by `CaptureCost` for the Host process to send to
+/// the registered resource meter (`plan2:D-107`, `plan2:D-113`, `plan2:H2-12`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EpisodeResourceMeasurementRequestV1 {
+    pub schema_version: String,
+    pub namespace: String,
+    pub ticket_id: String,
+    pub episode_id: String,
+    pub billing_scope: String,
+    pub root_budget_id: String,
+    pub root_snapshot_digest: String,
+    pub host_registration_id: String,
+    pub call_count: u64,
+    pub dispatch_group_count: u64,
+    pub stage_totals: Vec<CaptureCostStageTotal>,
+}
+
+/// Per-stage monetary summary embedded in `EpisodeResourceMeasurementRequestV1`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CaptureCostStageTotal {
+    pub stage: evo_storage::budget::BudgetStage,
+    pub call_count: u64,
+    pub known_actual_micros: String,
+    pub finalized_actual_micros: String,
+    pub held_reservation_micros: String,
+    pub unknown_actual_call_count: u64,
+}
+
+/// Public fields of a registered resource meter returned by `CaptureCost`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CaptureCostMeterPublic {
+    pub id: String,
+    pub endpoint: String,
+    pub credential_environment_key: String,
+    pub credential_principal: String,
+    pub instrumentation_code_digest: String,
+}
+
+/// Wire response returned by the formal-socket `CaptureCost` command
+/// (`plan2:D-107`, `plan2:D-113`, `plan2:H2-12`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CaptureCostResponse {
+    pub request: EpisodeResourceMeasurementRequestV1,
+    pub request_digest: String,
+    pub meter: CaptureCostMeterPublic,
+}
+
+fn valid_canonical_uint_decimal(value: &str) -> bool {
+    if value == "0" {
+        return true;
+    }
+    let bytes = value.as_bytes();
+    !bytes.is_empty() && matches!(bytes[0], b'1'..=b'9') && bytes.iter().all(|b| b.is_ascii_digit())
+}
+
+fn valid_id_segment_chars(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'-'))
+}
+
+fn valid_https_endpoint_no_at(value: &str) -> bool {
+    value.starts_with("https://")
+        && !value.contains('@')
+        && !value.contains('\n')
+        && !value.contains('\r')
+        && !value.contains('\0')
+}
+
+impl CaptureCostResponse {
+    pub fn validate_shape(&self) -> Result<()> {
+        if self.request.schema_version != "rsia.episode_resource_measurement_request.v1" {
+            return Err(Error::Invalid(
+                "invalid episode measurement request schema_version".into(),
+            ));
+        }
+        identifier(&self.request.namespace)?;
+        identifier(&self.request.ticket_id)?;
+        identifier(&self.request.episode_id)?;
+        identifier(&self.request.billing_scope)?;
+        identifier(&self.request.root_budget_id)?;
+        digest(&self.request.root_snapshot_digest)?;
+        identifier(&self.request.host_registration_id)?;
+        for total in &self.request.stage_totals {
+            if !valid_canonical_uint_decimal(&total.known_actual_micros)
+                || !valid_canonical_uint_decimal(&total.finalized_actual_micros)
+                || !valid_canonical_uint_decimal(&total.held_reservation_micros)
+            {
+                return Err(Error::Invalid(
+                    "invalid canonical decimal micros in capture_cost stage_totals".into(),
+                ));
+            }
+        }
+        digest(&self.request_digest)?;
+        identifier(&self.meter.id)?;
+        if !valid_https_endpoint_no_at(&self.meter.endpoint) {
+            return Err(Error::Invalid("invalid meter endpoint".into()));
+        }
+        identifier(&self.meter.credential_environment_key)?;
+        digest(&self.meter.credential_principal)?;
+        digest(&self.meter.instrumentation_code_digest)?;
+        Ok(())
+    }
+}
+
+/// Wire response returned by the formal-socket `RecordCost` command
+/// (`plan2:D-107`, `plan2:D-113`, `plan2:H2-12`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecordCostResponse {
+    pub episode_cost_id: String,
+    pub measurement_source_ids: Vec<String>,
+}
+
+const EPISODE_COST_DIMENSIONS: [&str; 5] = ["cpu", "storage", "history", "human", "gray_release"];
+
+impl RecordCostResponse {
+    pub fn validate_shape(&self) -> Result<()> {
+        let Some(cost_suffix) = self.episode_cost_id.strip_prefix("formal-cost-") else {
+            return Err(Error::Invalid("invalid episode_cost_id prefix".into()));
+        };
+        if !valid_id_segment_chars(cost_suffix) {
+            return Err(Error::Invalid("invalid episode_cost_id suffix".into()));
+        }
+        if self.measurement_source_ids.len() != EPISODE_COST_DIMENSIONS.len() {
+            return Err(Error::Invalid(
+                "measurement_source_ids must contain exactly 5 entries".into(),
+            ));
+        }
+        for (source_id, dimension) in self
+            .measurement_source_ids
+            .iter()
+            .zip(EPISODE_COST_DIMENSIONS)
+        {
+            let Some(rest) = source_id.strip_prefix("formal-meter-") else {
+                return Err(Error::Invalid(
+                    "invalid measurement_source_id prefix".into(),
+                ));
+            };
+            let suffix = format!("-{dimension}");
+            let Some(ticket_seg) = rest.strip_suffix(&suffix) else {
+                return Err(Error::Invalid(
+                    "measurement_source_id dimension order or suffix mismatch".into(),
+                ));
+            };
+            if !valid_id_segment_chars(ticket_seg) {
+                return Err(Error::Invalid(
+                    "invalid measurement_source_id ticket segment".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+pub const HOST_METER_TIMEOUT_SECS: u64 = 120;
+pub const HOST_METER_MAX_BODY_BYTES: usize = 512 * 1024;
+
+/// Failure categories reported on a single stderr line by the Host client when
+/// querying the registered resource meter (`plan2:D-121`, `plan2:H2-12`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostMeterFailureKind {
+    InvalidCaptureShape,
+    MeterCredentialMissingOrDigestMismatch,
+    ConnectFailed,
+    Timeout,
+    HttpNon2xx,
+    BodyOverLimit,
+    BodyNotJson,
+    BodyContainsSecret,
+}
+
+impl HostMeterFailureKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::InvalidCaptureShape => "invalid_capture_shape",
+            Self::MeterCredentialMissingOrDigestMismatch => {
+                "meter_credential_missing_or_digest_mismatch"
+            }
+            Self::ConnectFailed => "connect_failed",
+            Self::Timeout => "timeout",
+            Self::HttpNon2xx => "http_non_2xx",
+            Self::BodyOverLimit => "body_over_524288_bytes",
+            Self::BodyNotJson => "body_not_json",
+            Self::BodyContainsSecret => "body_contains_provider_key_or_meter_credential",
+        }
+    }
+}
+
+/// Error returned by the Host client meter fetch helper. Carries the exact
+/// single-line stderr diagnostic without any response body or credentials.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostMeterClientError {
+    pub kind: HostMeterFailureKind,
+    pub stderr_line: String,
+}
+
+pub fn format_host_meter_failure_stderr_line(
+    ticket_id: &str,
+    request_digest: &str,
+    now_unix_seconds: i64,
+    kind: HostMeterFailureKind,
+) -> String {
+    let tid = if identifier(ticket_id).is_ok() {
+        ticket_id
+    } else {
+        "invalid"
+    };
+    let dig = if request_digest.len() == 64
+        && request_digest
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        request_digest
+    } else {
+        "invalid"
+    };
+    format!(
+        "formal_meter_failure ticket_id={tid} request_digest={dig} time={now_unix_seconds} failure_kind={}",
+        kind.as_str()
+    )
+}
+
+pub fn validate_host_meter_response_bytes(
+    bytes: &[u8],
+    forbidden_secrets: &[&str],
+) -> std::result::Result<String, HostMeterFailureKind> {
+    if bytes.len() > HOST_METER_MAX_BODY_BYTES {
+        return Err(HostMeterFailureKind::BodyOverLimit);
+    }
+    let text = std::str::from_utf8(bytes).map_err(|_| HostMeterFailureKind::BodyNotJson)?;
+    validate_forbidden_secrets_list(forbidden_secrets)
+        .map_err(|_| HostMeterFailureKind::BodyContainsSecret)?;
+    match scan_json_text_for_secrets(text, 0, forbidden_secrets) {
+        Ok(()) => Ok(text.to_owned()),
+        Err(Error::Forbidden) => Err(HostMeterFailureKind::BodyContainsSecret),
+        Err(_) => Err(HostMeterFailureKind::BodyNotJson),
+    }
+}
+
+async fn fetch_host_meter_response_inner(
+    ticket_id: &str,
+    capture: &CaptureCostResponse,
+    endpoint: &str,
+    timeout: std::time::Duration,
+    meter_credential: Option<&str>,
+    forbidden_secrets: &[&str],
+    now_unix_seconds: i64,
+) -> std::result::Result<String, HostMeterClientError> {
+    let make_err = |kind: HostMeterFailureKind| HostMeterClientError {
+        kind,
+        stderr_line: format_host_meter_failure_stderr_line(
+            ticket_id,
+            &capture.request_digest,
+            now_unix_seconds,
+            kind,
+        ),
+    };
+    let Some(credential) = meter_credential else {
+        return Err(make_err(
+            HostMeterFailureKind::MeterCredentialMissingOrDigestMismatch,
+        ));
+    };
+    if credential.is_empty() || hash(credential.as_bytes()) != capture.meter.credential_principal {
+        return Err(make_err(
+            HostMeterFailureKind::MeterCredentialMissingOrDigestMismatch,
+        ));
+    }
+    if validate_forbidden_secrets_list(forbidden_secrets).is_err() {
+        return Err(make_err(HostMeterFailureKind::BodyContainsSecret));
+    }
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(timeout)
+        .build()
+        .map_err(|_| make_err(HostMeterFailureKind::ConnectFailed))?;
+    let mut response = client
+        .post(endpoint)
+        .bearer_auth(credential)
+        .json(&serde_json::json!({
+            "request": &capture.request,
+            "request_digest": &capture.request_digest,
+        }))
+        .send()
+        .await
+        .map_err(|err| {
+            if err.is_timeout() {
+                make_err(HostMeterFailureKind::Timeout)
+            } else {
+                make_err(HostMeterFailureKind::ConnectFailed)
+            }
+        })?;
+    if !response.status().is_success() {
+        return Err(make_err(HostMeterFailureKind::HttpNon2xx));
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|err| {
+        if err.is_timeout() {
+            make_err(HostMeterFailureKind::Timeout)
+        } else {
+            make_err(HostMeterFailureKind::ConnectFailed)
+        }
+    })? {
+        if bytes.len().saturating_add(chunk.len()) > HOST_METER_MAX_BODY_BYTES {
+            return Err(make_err(HostMeterFailureKind::BodyOverLimit));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let mut all_secrets = Vec::with_capacity(forbidden_secrets.len() + 1);
+    all_secrets.extend_from_slice(forbidden_secrets);
+    all_secrets.push(credential);
+    validate_host_meter_response_bytes(&bytes, &all_secrets).map_err(make_err)
+}
+
+pub async fn fetch_host_meter_response(
+    ticket_id: &str,
+    capture: &CaptureCostResponse,
+    meter_credential: Option<&str>,
+    forbidden_secrets: &[&str],
+    now_unix_seconds: i64,
+) -> std::result::Result<String, HostMeterClientError> {
+    if capture.validate_shape().is_err() {
+        return Err(HostMeterClientError {
+            kind: HostMeterFailureKind::InvalidCaptureShape,
+            stderr_line: format_host_meter_failure_stderr_line(
+                ticket_id,
+                &capture.request_digest,
+                now_unix_seconds,
+                HostMeterFailureKind::InvalidCaptureShape,
+            ),
+        });
+    }
+    fetch_host_meter_response_inner(
+        ticket_id,
+        capture,
+        &capture.meter.endpoint,
+        std::time::Duration::from_secs(HOST_METER_TIMEOUT_SECS),
+        meter_credential,
+        forbidden_secrets,
+        now_unix_seconds,
+    )
+    .await
+}
+
+#[cfg(test)]
+async fn fetch_host_meter_response_for_test(
+    ticket_id: &str,
+    capture: &CaptureCostResponse,
+    endpoint_override: &str,
+    timeout: std::time::Duration,
+    meter_credential: Option<&str>,
+    forbidden_secrets: &[&str],
+    now_unix_seconds: i64,
+) -> std::result::Result<String, HostMeterClientError> {
+    if capture.validate_shape().is_err() {
+        return Err(HostMeterClientError {
+            kind: HostMeterFailureKind::InvalidCaptureShape,
+            stderr_line: format_host_meter_failure_stderr_line(
+                ticket_id,
+                &capture.request_digest,
+                now_unix_seconds,
+                HostMeterFailureKind::InvalidCaptureShape,
+            ),
+        });
+    }
+    fetch_host_meter_response_inner(
+        ticket_id,
+        capture,
+        endpoint_override,
+        timeout,
+        meter_credential,
+        forbidden_secrets,
+        now_unix_seconds,
+    )
+    .await
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct CommitGradeInput {
     pub ticket_id: String,
@@ -5889,6 +6271,33 @@ impl PrincipalAuthorityService {
             }
             FormalOperatorCommand::SealBudget { ticket_id, reason } => {
                 crate::boxed(|| self.execute_seal_budget(store, ctx, ticket_id, reason)).await
+            }
+            FormalOperatorCommand::CaptureCost {
+                ticket_id,
+                profile_registration_id,
+                ..
+            } => {
+                crate::boxed(|| {
+                    self.execute_capture_cost(store, ctx, ticket_id, profile_registration_id)
+                })
+                .await
+            }
+            FormalOperatorCommand::RecordCost {
+                ticket_id,
+                profile_registration_id,
+                meter_response_utf8,
+                ..
+            } => {
+                crate::boxed(|| {
+                    self.execute_record_cost(
+                        store,
+                        ctx,
+                        ticket_id,
+                        profile_registration_id,
+                        meter_response_utf8,
+                    )
+                })
+                .await
             }
             other => OperatorOutcome::from(self.execute(store, ctx, other).await),
         }
@@ -9889,6 +10298,518 @@ impl PrincipalAuthorityService {
         })
         .await
     }
+    async fn execute_capture_cost(
+        &self,
+        store: &Store,
+        ctx: &Context,
+        ticket_id: String,
+        profile_registration_id: String,
+    ) -> OperatorOutcome {
+        crate::boxed(|| async move {
+            let Some(serving_host) = self.host.serving() else {
+                return OperatorOutcome::Error(Error::Forbidden);
+            };
+            if let Err(err) = ctx.require(&[Role::Host]) {
+                return OperatorOutcome::Error(err);
+            }
+            if let Err(err) = serving_host.validate(ctx) {
+                return OperatorOutcome::Error(err);
+            }
+            if let Err(err) = identifier(&ticket_id) {
+                return OperatorOutcome::Error(err);
+            }
+            if let Err(err) = identifier(&profile_registration_id) {
+                return OperatorOutcome::Error(err);
+            }
+
+            let mut s = match store.session().await {
+                Ok(s) => s,
+                Err(err) => return OperatorOutcome::Error(err),
+            };
+            let set = match principal_set(&mut s, ctx, &self.host).await {
+                Ok(set) => set,
+                Err(err) => return OperatorOutcome::Error(err),
+            };
+            if let Err(err) = set.validate_serving_host(serving_host) {
+                return OperatorOutcome::Error(err);
+            }
+            if ctx.actor() != set.host.actor {
+                return OperatorOutcome::Error(Error::Forbidden);
+            }
+            if let Err(err) =
+                verify_v3_host_operator_peer(ctx, &self.host, serving_host, &set, &self.observed)
+            {
+                return OperatorOutcome::Error(err);
+            }
+
+            // Registration Check 1: window host must match latest registration (plan2:UV-38).
+            if let Err(outcome) = check_latest_registration_for_new_fact(
+                &mut s,
+                ctx,
+                &self.host.id,
+                &self.host.snapshot.profile_id,
+                None,
+            )
+            .await
+            {
+                return outcome;
+            }
+
+            let ticket: crate::streaming_evaluator::ReadEvaluationTicket =
+                match crate::streaming_evaluator::need_record(
+                    &mut s,
+                    ctx,
+                    crate::streaming_evaluator::TICKET_KIND,
+                    &ticket_id,
+                )
+                .await
+                {
+                    Ok(ticket) => ticket,
+                    Err(err) => return OperatorOutcome::Error(err),
+                };
+            if ticket.id != ticket_id || ticket.executor_actor != ctx.actor() {
+                return OperatorOutcome::Error(Error::Forbidden);
+            }
+            let control: crate::streaming_evaluator::ReadRegisteredEvaluationControl =
+                match crate::streaming_evaluator::need_record(
+                    &mut s,
+                    ctx,
+                    "registered_evaluation_control_v41",
+                    &ticket.registration_id,
+                )
+                .await
+                {
+                    Ok(control) => control,
+                    Err(err) => return OperatorOutcome::Error(err),
+                };
+            let control_digest = match control.digest() {
+                Ok(digest) => digest,
+                Err(err) => return OperatorOutcome::Error(err),
+            };
+            if control.id != ticket.registration_id
+                || control_digest != ticket.registration_digest
+                || control.evidence_scope
+                    != crate::streaming_evaluator::EvaluationEvidenceScope::RegisteredExternalHost
+            {
+                return OperatorOutcome::Error(Error::Forbidden);
+            }
+
+            // Registration Check 2: candidate pinned profile must match latest registration.
+            let pinned_profile_id = match self
+                .check_ticket_pinned_registration_in_session(&mut s, ctx, &ticket)
+                .await
+            {
+                Ok(pid) => pid,
+                Err(outcome) => return outcome,
+            };
+
+            // Ticket lifecycle precondition precedes dedicated values (plan2:D-113).
+            if ticket.lifecycle != crate::streaming_evaluator::TicketLifecycle::ReadyForFinal {
+                return OperatorOutcome::Coded(FormalOperatorRefusal::StateConflict(
+                    ticket_lifecycle_conflict_state(ticket.lifecycle),
+                ));
+            }
+
+            // Dedicated check #1: profile_registration_id must equal candidate pinned profile.
+            if profile_registration_id != pinned_profile_id {
+                return OperatorOutcome::Coded(FormalOperatorRefusal::StateConflict(
+                    FormalStateConflictState::ProfileRegistrationMismatch,
+                ));
+            }
+
+            // Dedicated check #2: root must have a current monetary-complete seal.
+            let seal = match s
+                .sealed_root_budget_evidence(ctx, &control.billing_scope)
+                .await
+            {
+                Ok(Some(ev)) if ev.monetary_complete && ev.unresolved.is_empty() => ev,
+                Ok(_) => {
+                    return OperatorOutcome::Coded(FormalOperatorRefusal::StateConflict(
+                        FormalStateConflictState::SealMissing,
+                    ));
+                }
+                Err(err) => return OperatorOutcome::Error(err),
+            };
+
+            let profile: LoadedFrozenCompilerProfile =
+                match attested_read(&mut s, ctx, "artifact", &pinned_profile_id, Role::Admin).await
+                {
+                    Ok(p) => p,
+                    Err(err) => return OperatorOutcome::Error(err),
+                };
+            let host: LoadedRegisteredFormalHost = match attested_read(
+                &mut s,
+                ctx,
+                "artifact",
+                &profile.host_registration_id,
+                Role::Admin,
+            )
+            .await
+            {
+                Ok(h) => h,
+                Err(err) => return OperatorOutcome::Error(err),
+            };
+            let Some(meter_id) = profile.resource_instrumentation_id.as_deref() else {
+                return OperatorOutcome::Error(Error::Forbidden);
+            };
+            let meter: RegisteredResourceInstrumentation =
+                match attested_read(&mut s, ctx, "artifact", meter_id, Role::Admin).await {
+                    Ok(m) => m,
+                    Err(err) => return OperatorOutcome::Error(err),
+                };
+            if let Err(err) = meter.validate(ctx) {
+                return OperatorOutcome::Error(err);
+            }
+            if let Err(err) = host.validate(ctx) {
+                return OperatorOutcome::Error(err);
+            }
+            if meter.host_registration_id != host.id {
+                return OperatorOutcome::Error(Error::Forbidden);
+            }
+            if let Err(err) = observe_host_principal(&mut s, ctx, &host, &profile).await {
+                return OperatorOutcome::Error(err);
+            }
+
+            let resp = match build_episode_measurement_request_and_public_meter(
+                ctx.namespace(),
+                &ticket.id,
+                &control,
+                &seal,
+                &host,
+                &meter,
+            ) {
+                Ok(r) => r,
+                Err(err) => return OperatorOutcome::Error(err),
+            };
+            let val = match serde_json::to_value(resp) {
+                Ok(v) => v,
+                Err(_) => return OperatorOutcome::Error(Error::Internal),
+            };
+            // CaptureCost is strictly read-only: never commits any write.
+            drop(s);
+            OperatorOutcome::Complete(val)
+        })
+        .await
+    }
+    async fn execute_record_cost(
+        &self,
+        store: &Store,
+        ctx: &Context,
+        ticket_id: String,
+        profile_registration_id: String,
+        meter_response_utf8: String,
+    ) -> OperatorOutcome {
+        crate::boxed(|| async move {
+            let Some(serving_host) = self.host.serving() else {
+                return OperatorOutcome::Error(Error::Forbidden);
+            };
+            if let Err(err) = ctx.require(&[Role::Host]) {
+                return OperatorOutcome::Error(err);
+            }
+            if let Err(err) = serving_host.validate(ctx) {
+                return OperatorOutcome::Error(err);
+            }
+            if let Err(err) = identifier(&ticket_id) {
+                return OperatorOutcome::Error(err);
+            }
+            if let Err(err) = identifier(&profile_registration_id) {
+                return OperatorOutcome::Error(err);
+            }
+            if meter_response_utf8.len() > HOST_METER_MAX_BODY_BYTES {
+                return OperatorOutcome::Error(Error::Invalid(
+                    "meter_response_utf8 exceeds 512 KiB".into(),
+                ));
+            }
+
+            let mut s = match store.session().await {
+                Ok(s) => s,
+                Err(err) => return OperatorOutcome::Error(err),
+            };
+            let set = match principal_set(&mut s, ctx, &self.host).await {
+                Ok(set) => set,
+                Err(err) => return OperatorOutcome::Error(err),
+            };
+            if let Err(err) = set.validate_serving_host(serving_host) {
+                return OperatorOutcome::Error(err);
+            }
+            if ctx.actor() != set.host.actor {
+                return OperatorOutcome::Error(Error::Forbidden);
+            }
+            if let Err(err) =
+                verify_v3_host_operator_peer(ctx, &self.host, serving_host, &set, &self.observed)
+            {
+                return OperatorOutcome::Error(err);
+            }
+
+            // Registration Check 1: window host must match latest registration (plan2:UV-38).
+            if let Err(outcome) = check_latest_registration_for_new_fact(
+                &mut s,
+                ctx,
+                &self.host.id,
+                &self.host.snapshot.profile_id,
+                None,
+            )
+            .await
+            {
+                return outcome;
+            }
+
+            let ticket: crate::streaming_evaluator::ReadEvaluationTicket =
+                match crate::streaming_evaluator::need_record(
+                    &mut s,
+                    ctx,
+                    crate::streaming_evaluator::TICKET_KIND,
+                    &ticket_id,
+                )
+                .await
+                {
+                    Ok(ticket) => ticket,
+                    Err(err) => return OperatorOutcome::Error(err),
+                };
+            if ticket.id != ticket_id || ticket.executor_actor != ctx.actor() {
+                return OperatorOutcome::Error(Error::Forbidden);
+            }
+            let control: crate::streaming_evaluator::ReadRegisteredEvaluationControl =
+                match crate::streaming_evaluator::need_record(
+                    &mut s,
+                    ctx,
+                    "registered_evaluation_control_v41",
+                    &ticket.registration_id,
+                )
+                .await
+                {
+                    Ok(control) => control,
+                    Err(err) => return OperatorOutcome::Error(err),
+                };
+            let control_digest = match control.digest() {
+                Ok(digest) => digest,
+                Err(err) => return OperatorOutcome::Error(err),
+            };
+            if control.id != ticket.registration_id
+                || control_digest != ticket.registration_digest
+                || control.evidence_scope
+                    != crate::streaming_evaluator::EvaluationEvidenceScope::RegisteredExternalHost
+            {
+                return OperatorOutcome::Error(Error::Forbidden);
+            }
+
+            // Registration Check 2: candidate pinned profile must match latest registration.
+            let pinned_profile_id = match self
+                .check_ticket_pinned_registration_in_session(&mut s, ctx, &ticket)
+                .await
+            {
+                Ok(pid) => pid,
+                Err(outcome) => return outcome,
+            };
+
+            // Idempotent replay check precedes ticket lifecycle precondition (plan2:D-113):
+            // if a cost record already exists for this ticket, return the original response
+            // with zero writes when profile and response digest match, or return
+            // formal_idempotency_conflict when they differ.
+            let cost_id = format!("formal-cost-{}", ticket.id);
+            let source_ids: Vec<String> = EPISODE_COST_DIMENSIONS
+                .iter()
+                .map(|dim| format!("formal-meter-{}-{dim}", ticket.id))
+                .collect();
+            match s
+                .get::<evo_core::contract::StrictJsonValue>(ctx, "artifact", &cost_id)
+                .await
+            {
+                Ok(Some(_)) => {
+                    let existing: EpisodeCostRecord =
+                        match attested_read(&mut s, ctx, "artifact", &cost_id, Role::Host).await {
+                            Ok(r) => r,
+                            Err(err) => return OperatorOutcome::Error(err),
+                        };
+                    if existing.id != cost_id
+                        || existing.schema_version != "rsia.complete_episode_cost.v1"
+                        || existing.ticket_id != ticket.id
+                        || existing.profile_registration_id != pinned_profile_id
+                        || existing.measurement_sources.len() != EPISODE_COST_DIMENSIONS.len()
+                    {
+                        return OperatorOutcome::Error(Error::Forbidden);
+                    }
+                    let mut stored_response_digest: Option<String> = None;
+                    for ((sid, dim), src_ref) in source_ids
+                        .iter()
+                        .zip(EPISODE_COST_DIMENSIONS)
+                        .zip(&existing.measurement_sources)
+                    {
+                        if src_ref.kind != "artifact"
+                            || &src_ref.id != sid
+                            || src_ref.schema_version != "rsia.trusted_resource_meter.v1"
+                        {
+                            return OperatorOutcome::Error(Error::Forbidden);
+                        }
+                        let rec: ResourceMeasurementRecord =
+                            match attested_read(&mut s, ctx, "artifact", sid, Role::Host).await {
+                                Ok(r) => r,
+                                Err(err) => return OperatorOutcome::Error(err),
+                            };
+                        if &rec.id != sid
+                            || rec.ticket_id != ticket.id
+                            || rec.dimension != dim
+                            || content_digest(&rec).ok().as_deref()
+                                != Some(src_ref.content_digest.as_str())
+                        {
+                            return OperatorOutcome::Error(Error::Forbidden);
+                        }
+                        match &stored_response_digest {
+                            None => stored_response_digest = Some(rec.response_digest),
+                            Some(prev) if prev == &rec.response_digest => {}
+                            Some(_) => return OperatorOutcome::Error(Error::Forbidden),
+                        }
+                    }
+                    let incoming_digest = hash(meter_response_utf8.as_bytes());
+                    if existing.profile_registration_id == profile_registration_id
+                        && stored_response_digest.as_deref() == Some(incoming_digest.as_str())
+                    {
+                        let resp = RecordCostResponse {
+                            episode_cost_id: existing.id,
+                            measurement_source_ids: source_ids,
+                        };
+                        if let Err(err) = resp.validate_shape() {
+                            return OperatorOutcome::Error(err);
+                        }
+                        let val = match serde_json::to_value(resp) {
+                            Ok(v) => v,
+                            Err(_) => return OperatorOutcome::Error(Error::Internal),
+                        };
+                        drop(s);
+                        return OperatorOutcome::Complete(val);
+                    }
+                    drop(s);
+                    return OperatorOutcome::Coded(FormalOperatorRefusal::Code(
+                        FormalRefusalCode::FormalIdempotencyConflict,
+                    ));
+                }
+                Ok(None) => {}
+                Err(err) => return OperatorOutcome::Error(err),
+            }
+
+            // Ticket lifecycle precondition precedes dedicated values (plan2:D-113).
+            if ticket.lifecycle != crate::streaming_evaluator::TicketLifecycle::ReadyForFinal {
+                return OperatorOutcome::Coded(FormalOperatorRefusal::StateConflict(
+                    ticket_lifecycle_conflict_state(ticket.lifecycle),
+                ));
+            }
+
+            // Dedicated check #1: profile_registration_id must equal candidate pinned profile.
+            if profile_registration_id != pinned_profile_id {
+                return OperatorOutcome::Coded(FormalOperatorRefusal::StateConflict(
+                    FormalStateConflictState::ProfileRegistrationMismatch,
+                ));
+            }
+
+            // Dedicated check #2: root must have a current monetary-complete seal.
+            let seal = match s
+                .sealed_root_budget_evidence(ctx, &control.billing_scope)
+                .await
+            {
+                Ok(Some(ev)) if ev.monetary_complete && ev.unresolved.is_empty() => ev,
+                Ok(_) => {
+                    return OperatorOutcome::Coded(FormalOperatorRefusal::StateConflict(
+                        FormalStateConflictState::SealMissing,
+                    ));
+                }
+                Err(err) => return OperatorOutcome::Error(err),
+            };
+
+            let profile: LoadedFrozenCompilerProfile =
+                match attested_read(&mut s, ctx, "artifact", &pinned_profile_id, Role::Admin).await
+                {
+                    Ok(p) => p,
+                    Err(err) => return OperatorOutcome::Error(err),
+                };
+            let host: LoadedRegisteredFormalHost = match attested_read(
+                &mut s,
+                ctx,
+                "artifact",
+                &profile.host_registration_id,
+                Role::Admin,
+            )
+            .await
+            {
+                Ok(h) => h,
+                Err(err) => return OperatorOutcome::Error(err),
+            };
+            let Some(meter_id) = profile.resource_instrumentation_id.as_deref() else {
+                return OperatorOutcome::Error(Error::Forbidden);
+            };
+            let meter: RegisteredResourceInstrumentation =
+                match attested_read(&mut s, ctx, "artifact", meter_id, Role::Admin).await {
+                    Ok(m) => m,
+                    Err(err) => return OperatorOutcome::Error(err),
+                };
+            if let Err(err) = meter.validate(ctx) {
+                return OperatorOutcome::Error(err);
+            }
+            if let Err(err) = host.validate(ctx) {
+                return OperatorOutcome::Error(err);
+            }
+            if meter.host_registration_id != host.id {
+                return OperatorOutcome::Error(Error::Forbidden);
+            }
+            let observed = match observe_host_principal(&mut s, ctx, &host, &profile).await {
+                Ok(obs) => obs,
+                Err(err) => return OperatorOutcome::Error(err),
+            };
+
+            let expected_capture = match build_episode_measurement_request_and_public_meter(
+                ctx.namespace(),
+                &ticket.id,
+                &control,
+                &seal,
+                &host,
+                &meter,
+            ) {
+                Ok(c) => c,
+                Err(err) => return OperatorOutcome::Error(err),
+            };
+            let (measurements, records) = match parse_and_build_episode_meter_records(
+                &ticket.id,
+                &control,
+                &seal,
+                &host,
+                &meter,
+                &observed,
+                &expected_capture.request_digest,
+                meter_response_utf8.as_bytes(),
+            ) {
+                Ok(pair) => pair,
+                Err(err) => return OperatorOutcome::Error(err),
+            };
+
+            if let Err(err) = record_meter_sources_and_cost_in_session(
+                &mut s,
+                ctx,
+                &ticket.id,
+                &profile_registration_id,
+                measurements,
+                &records,
+            )
+            .await
+            {
+                return OperatorOutcome::Error(err);
+            }
+            let resp = RecordCostResponse {
+                episode_cost_id: cost_id,
+                measurement_source_ids: source_ids,
+            };
+            if let Err(err) = resp.validate_shape() {
+                return OperatorOutcome::Error(err);
+            }
+            let val = match serde_json::to_value(resp) {
+                Ok(v) => v,
+                Err(_) => return OperatorOutcome::Error(Error::Internal),
+            };
+            if let Err(err) = s.commit().await {
+                return OperatorOutcome::Error(err);
+            }
+            OperatorOutcome::Complete(val)
+        })
+        .await
+    }
     async fn execute_commit_grade_at(
         &self,
         store: &Store,
@@ -10316,7 +11237,7 @@ impl PrincipalAuthorityService {
         s: &mut Session,
         ctx: &Context,
         ticket: &crate::streaming_evaluator::ReadEvaluationTicket,
-    ) -> std::result::Result<(), OperatorOutcome> {
+    ) -> std::result::Result<String, OperatorOutcome> {
         let mut check_profile_id = self.host.snapshot.profile_id.clone();
 
         let candidate_raw_res: Result<Option<evo_core::contract::StrictJsonValue>> = {
@@ -10396,7 +11317,7 @@ impl PrincipalAuthorityService {
             }
         }
 
-        let Some(pinned_id) = pinned_profile_id.as_deref() else {
+        let Some(pinned_id) = pinned_profile_id else {
             return Err(OperatorOutcome::Error(Error::Forbidden));
         };
         check_latest_registration_for_new_fact(
@@ -10404,10 +11325,10 @@ impl PrincipalAuthorityService {
             ctx,
             &self.host.id,
             &check_profile_id,
-            Some(pinned_id),
+            Some(pinned_id.as_str()),
         )
         .await?;
-        Ok(())
+        Ok(pinned_id)
     }
     async fn execute_status(
         &self,
@@ -16005,6 +16926,135 @@ async fn record_meter_sources_and_cost_in_session(
     )
     .await
 }
+fn build_episode_measurement_request_and_public_meter(
+    namespace: &str,
+    ticket_id: &str,
+    control: &crate::streaming_evaluator::ReadRegisteredEvaluationControl,
+    seal: &evo_storage::budget::SealedRootBudgetEvidence,
+    host: &LoadedRegisteredFormalHost,
+    meter: &RegisteredResourceInstrumentation,
+) -> Result<CaptureCostResponse> {
+    let call_count = u64::try_from(seal.call_count).map_err(|_| Error::Internal)?;
+    let dispatch_group_count =
+        u64::try_from(seal.dispatch_group_count).map_err(|_| Error::Internal)?;
+    let mut stage_totals = Vec::with_capacity(seal.stage_totals.len());
+    for st in &seal.stage_totals {
+        stage_totals.push(CaptureCostStageTotal {
+            stage: st.stage,
+            call_count: u64::try_from(st.call_count).map_err(|_| Error::Internal)?,
+            known_actual_micros: st.known_actual_micros.clone(),
+            finalized_actual_micros: st.finalized_actual_micros.clone(),
+            held_reservation_micros: st.held_reservation_micros.clone(),
+            unknown_actual_call_count: u64::try_from(st.unknown_actual_call_count)
+                .map_err(|_| Error::Internal)?,
+        });
+    }
+    let request = EpisodeResourceMeasurementRequestV1 {
+        schema_version: "rsia.episode_resource_measurement_request.v1".into(),
+        namespace: namespace.into(),
+        ticket_id: ticket_id.into(),
+        episode_id: control.attempt_id.clone(),
+        billing_scope: control.billing_scope.clone(),
+        root_budget_id: seal.root.root_budget_id.clone(),
+        root_snapshot_digest: seal.snapshot_digest.clone(),
+        host_registration_id: host.id.clone(),
+        call_count,
+        dispatch_group_count,
+        stage_totals,
+    };
+    let request_digest = evo_core::canonical_fingerprint(&request)?;
+    let resp = CaptureCostResponse {
+        request,
+        request_digest,
+        meter: CaptureCostMeterPublic {
+            id: meter.id.clone(),
+            endpoint: meter.endpoint.clone(),
+            credential_environment_key: meter.credential_environment_key.clone(),
+            credential_principal: meter.credential_principal.clone(),
+            instrumentation_code_digest: meter.instrumentation_code_digest.clone(),
+        },
+    };
+    resp.validate_shape()?;
+    Ok(resp)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_and_build_episode_meter_records(
+    ticket_id: &str,
+    control: &crate::streaming_evaluator::ReadRegisteredEvaluationControl,
+    seal: &evo_storage::budget::SealedRootBudgetEvidence,
+    host: &LoadedRegisteredFormalHost,
+    meter: &RegisteredResourceInstrumentation,
+    observed: &crate::executor::ObservedProcessIdentity,
+    request_digest: &str,
+    bytes: &[u8],
+) -> Result<(
+    CompleteEpisodeCostMeasurements,
+    Vec<ResourceMeasurementRecord>,
+)> {
+    let reply: ResourceInstrumentationResponse =
+        strict_raw_object(bytes, HOST_METER_MAX_BODY_BYTES)?;
+    identifier(&reply.id)?;
+    if reply.schema_version != "rsia.episode_resource_measurements.v1"
+        || reply.request_digest != request_digest
+        || reply.episode_id != control.attempt_id
+        || reply.root_budget_id != seal.root.root_budget_id
+        || reply.root_snapshot_digest != seal.snapshot_digest
+        || !reply.complete_episode_root
+        || reply.instrumentation_code_digest != meter.instrumentation_code_digest
+    {
+        return Err(Error::Forbidden);
+    }
+    let measurements = CompleteEpisodeCostMeasurements {
+        episode_id: reply.episode_id,
+        cpu_nanoseconds: reply.cpu_nanoseconds,
+        storage_byte_seconds: reply.storage_byte_seconds,
+        retained_history_bytes: reply.retained_history_bytes,
+        human_nanoseconds: reply.human_nanoseconds,
+        gray_release_nanoseconds: reply.gray_release_nanoseconds,
+        measurement_sources: vec!["pending".into()],
+    };
+    measurements.validate_complete()?;
+    let response_utf8 = std::str::from_utf8(bytes)
+        .map_err(|_| Error::Forbidden)?
+        .to_owned();
+    let meter_registration_digest = fingerprint(meter)?;
+    let response_digest = hash(response_utf8.as_bytes());
+    let mut records = Vec::with_capacity(5);
+    for (dimension, amount, unit) in [
+        ("cpu", measurements.cpu_nanoseconds, "nanoseconds"),
+        ("storage", measurements.storage_byte_seconds, "byte_seconds"),
+        ("history", measurements.retained_history_bytes, "bytes"),
+        ("human", measurements.human_nanoseconds, "nanoseconds"),
+        (
+            "gray_release",
+            measurements.gray_release_nanoseconds,
+            "nanoseconds",
+        ),
+    ] {
+        records.push(ResourceMeasurementRecord {
+            id: format!("formal-meter-{ticket_id}-{dimension}"),
+            schema_version: "rsia.trusted_resource_meter.v1".into(),
+            episode_id: measurements.episode_id.clone(),
+            ticket_id: ticket_id.into(),
+            billing_scope: control.billing_scope.clone(),
+            root_snapshot_digest: seal.snapshot_digest.clone(),
+            host_registration_id: host.id.clone(),
+            meter_registration_id: meter.id.clone(),
+            meter_registration_digest: meter_registration_digest.clone(),
+            observed_pid: observed.pid,
+            observed_uid: observed.uid,
+            dimension: dimension.into(),
+            unit: unit.into(),
+            amount: amount.ok_or(Error::Forbidden)?,
+            response_digest: response_digest.clone(),
+            response_utf8: response_utf8.clone(),
+            request_digest: request_digest.into(),
+        });
+    }
+    Ok((measurements, records))
+}
+
 impl FormalAuthorityIssuer {
     /// One frozen instrumentation protocol, independent of candidate/model
     /// text. Its authenticated service must measure the entire episode/root.
@@ -16066,12 +17116,16 @@ impl FormalAuthorityIssuer {
             return Err(Error::Forbidden);
         }
         let observed = observe_host_principal(&mut s, ctx, &host, &profile).await?;
-        let request = serde_json::json!({"schema_version":"rsia.episode_resource_measurement_request.v1",
-            "namespace":ctx.namespace(),"ticket_id":ticket_id,"episode_id":control.attempt_id,
-            "billing_scope":control.billing_scope,"root_budget_id":seal.root.root_budget_id,
-            "root_snapshot_digest":seal.snapshot_digest,"host_registration_id":host.id,
-            "call_count":seal.call_count,"dispatch_group_count":seal.dispatch_group_count,"stage_totals":seal.stage_totals});
-        let request_digest = fingerprint(&request)?;
+        let capture = build_episode_measurement_request_and_public_meter(
+            ctx.namespace(),
+            ticket_id,
+            &control,
+            &seal,
+            &host,
+            &meter,
+        )?;
+        let request = serde_json::to_value(&capture.request).map_err(|_| Error::Internal)?;
+        let request_digest = capture.request_digest;
         s.commit().await?;
         let credential =
             std::env::var(&meter.credential_environment_key).map_err(|_| Error::Forbidden)?;
@@ -16080,7 +17134,7 @@ impl FormalAuthorityIssuer {
         }
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(std::time::Duration::from_secs(120))
+            .timeout(std::time::Duration::from_secs(HOST_METER_TIMEOUT_SECS))
             .build()
             .map_err(|_| Error::Internal)?;
         let mut response = client
@@ -16098,30 +17152,18 @@ impl FormalAuthorityIssuer {
         }
         let mut bytes = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(|_| Error::Internal)? {
-            append_bounded_body(&mut bytes, &chunk, 512 * 1024)?;
+            append_bounded_body(&mut bytes, &chunk, HOST_METER_MAX_BODY_BYTES)?;
         }
-        let reply: ResourceInstrumentationResponse = strict_raw_object(&bytes, 512 * 1024)?;
-        identifier(&reply.id)?;
-        if reply.schema_version != "rsia.episode_resource_measurements.v1"
-            || reply.request_digest != request_digest
-            || reply.episode_id != control.attempt_id
-            || reply.root_budget_id != seal.root.root_budget_id
-            || reply.root_snapshot_digest != seal.snapshot_digest
-            || !reply.complete_episode_root
-            || reply.instrumentation_code_digest != meter.instrumentation_code_digest
-        {
-            return Err(Error::Forbidden);
-        }
-        let measurements = CompleteEpisodeCostMeasurements {
-            episode_id: reply.episode_id,
-            cpu_nanoseconds: reply.cpu_nanoseconds,
-            storage_byte_seconds: reply.storage_byte_seconds,
-            retained_history_bytes: reply.retained_history_bytes,
-            human_nanoseconds: reply.human_nanoseconds,
-            gray_release_nanoseconds: reply.gray_release_nanoseconds,
-            measurement_sources: vec!["pending".into()],
-        };
-        measurements.validate_complete()?;
+        let (measurements, records) = parse_and_build_episode_meter_records(
+            ticket_id,
+            &control,
+            &seal,
+            &host,
+            &meter,
+            &observed,
+            &request_digest,
+            &bytes,
+        )?;
         let mut s = store.session().await?;
         let latest = s
             .sealed_root_budget_evidence(ctx, &control.billing_scope)
@@ -16136,40 +17178,6 @@ impl FormalAuthorityIssuer {
             attested_read(&mut s, ctx, "artifact", &meter.id, Role::Admin).await?;
         if fingerprint(&current_meter)? != fingerprint(&meter)? {
             return Err(Error::Forbidden);
-        }
-        let response_utf8 = String::from_utf8(bytes).map_err(|_| Error::Forbidden)?;
-        let mut records = Vec::new();
-        for (dimension, amount, unit) in [
-            ("cpu", measurements.cpu_nanoseconds, "nanoseconds"),
-            ("storage", measurements.storage_byte_seconds, "byte_seconds"),
-            ("history", measurements.retained_history_bytes, "bytes"),
-            ("human", measurements.human_nanoseconds, "nanoseconds"),
-            (
-                "gray_release",
-                measurements.gray_release_nanoseconds,
-                "nanoseconds",
-            ),
-        ] {
-            let record = ResourceMeasurementRecord {
-                id: format!("formal-meter-{ticket_id}-{dimension}"),
-                schema_version: "rsia.trusted_resource_meter.v1".into(),
-                episode_id: measurements.episode_id.clone(),
-                ticket_id: ticket_id.into(),
-                billing_scope: control.billing_scope.clone(),
-                root_snapshot_digest: seal.snapshot_digest.clone(),
-                host_registration_id: host.id.clone(),
-                meter_registration_id: meter.id.clone(),
-                meter_registration_digest: fingerprint(&meter)?,
-                observed_pid: observed.pid,
-                observed_uid: observed.uid,
-                dimension: dimension.into(),
-                unit: unit.into(),
-                amount: amount.ok_or(Error::Forbidden)?,
-                response_digest: hash(response_utf8.as_bytes()),
-                response_utf8: response_utf8.clone(),
-                request_digest: request_digest.clone(),
-            };
-            records.push(record);
         }
         record_meter_sources_and_cost_in_session(
             &mut s,
@@ -78553,6 +79561,2847 @@ mod socket_ancestor_validation_tests {
         validate_serving_socket_parent(&loaded_v2, &v2_parent.join("v2.sock")).unwrap();
         std::fs::set_permissions(&v2_gp, std::fs::Permissions::from_mode(0o700)).unwrap();
 
+        println!("{DONE}");
+    }
+}
+
+#[cfg(test)]
+mod capture_record_cost_tests {
+    use super::prepare_execution_preflight_tests::{
+        authorize_root_and_plan, decode_framed_wire, make_control,
+        register_holdout_and_issue_ticket, seed_source_run, seed_v3_host_store,
+    };
+    use super::prepare_execution_reserve_dispatch_tests::dump_sqlite_all_tables;
+    use evo_storage::budget::{
+        BudgetArtifact, BudgetCallFence, BudgetCallReservation, BudgetStage, E05TicketWitness,
+        StagePlanAttribution,
+    };
+
+    async fn exchange_frame(
+        service: &PrincipalAuthorityService,
+        store: &Store,
+        peer: crate::executor::ObservedPeerIdentity,
+        envelope_bytes: &[u8],
+    ) -> (Result<Value>, Vec<u8>) {
+        let (mut client, mut server) = tokio::net::UnixStream::pair().unwrap();
+        let framed = {
+            let mut out = (envelope_bytes.len() as u32).to_be_bytes().to_vec();
+            out.extend_from_slice(envelope_bytes);
+            out
+        };
+        let client_task = tokio::spawn(async move {
+            let _ = client.write_all(&framed).await;
+            let mut resp = Vec::new();
+            let _ = client.read_to_end(&mut resp).await;
+            resp
+        });
+        let result = service
+            .serve_connection_with_peer(store, &mut server, peer)
+            .await;
+        drop(server);
+        let raw = client_task.await.unwrap();
+        (result, raw)
+    }
+    use super::*;
+    use crate::streaming_evaluator::{ExecutionSide, TicketLifecycle};
+    use evo_core::contract::{
+        HostCapabilities, ImproverPatch, PatchOp, Profile, SkillPatch, SkillSnapshot,
+        SystemSnapshotV3,
+    };
+    use evo_core::evidence::Purpose;
+    use evo_core::{Strategy, hash};
+    use serde_json::{Value, json};
+    use std::path::Path;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn capture_record_cost_wire_conformance_vectors() {
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let cases: Value = serde_json::from_str(
+            &std::fs::read_to_string(
+                repo_root.join("conformance-vectors/formal-socket/cases.json"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let derived: Value = serde_json::from_str(
+            &std::fs::read_to_string(
+                repo_root.join("conformance-vectors/formal-socket/derived-ids.json"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+        let mut derived_checked = 0usize;
+        for item in derived["cases"].as_array().unwrap() {
+            match item["id"].as_str().unwrap() {
+                "episode_cost_id" => {
+                    let tid = item["input"]["ticket_id"].as_str().unwrap();
+                    assert_eq!(
+                        format!("formal-cost-{tid}"),
+                        item["expected"].as_str().unwrap()
+                    );
+                    derived_checked += 1;
+                }
+                "measurement_source_ids" => {
+                    let tid = item["input"]["ticket_id"].as_str().unwrap();
+                    let actual: Vec<String> =
+                        ["cpu", "storage", "history", "human", "gray_release"]
+                            .iter()
+                            .map(|d| format!("formal-meter-{tid}-{d}"))
+                            .collect();
+                    let expected: Vec<String> = item["expected"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|v| v.as_str().unwrap().to_owned())
+                        .collect();
+                    assert_eq!(actual, expected);
+                    derived_checked += 1;
+                }
+                "measurement_request_digest" => {
+                    let req: EpisodeResourceMeasurementRequestV1 =
+                        serde_json::from_value(item["input"].clone()).unwrap();
+                    let actual = evo_core::canonical_fingerprint(&req).unwrap();
+                    assert_eq!(actual, item["expected"].as_str().unwrap());
+                    derived_checked += 1;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(derived_checked, 3);
+
+        let parse_req = |inst: &Value| -> Result<FormalOperatorCommand> {
+            let bytes = serde_json::to_vec(inst).map_err(|_| Error::Internal)?;
+            let cmd: FormalOperatorCommand =
+                strict_raw_object(&bytes, MAX_RECORD_COST_REQUEST_FRAME_BYTES)?;
+            cmd.validate_request()?;
+            Ok(cmd)
+        };
+        let parse_capture_resp = |inst: &Value| -> Result<CaptureCostResponse> {
+            let bytes = serde_json::to_vec(inst).map_err(|_| Error::Internal)?;
+            let resp: CaptureCostResponse =
+                strict_raw_object(&bytes, MAX_DEFAULT_REQUEST_FRAME_BYTES)?;
+            resp.validate_shape()?;
+            Ok(resp)
+        };
+        let parse_record_resp = |inst: &Value| -> Result<RecordCostResponse> {
+            let bytes = serde_json::to_vec(inst).map_err(|_| Error::Internal)?;
+            let resp: RecordCostResponse =
+                strict_raw_object(&bytes, MAX_DEFAULT_REQUEST_FRAME_BYTES)?;
+            resp.validate_shape()?;
+            Ok(resp)
+        };
+
+        let mut counts = [0usize; 8];
+        for case in cases["valid"].as_array().unwrap() {
+            match case["schema"].as_str().unwrap() {
+                "capture-cost.request" => {
+                    let cmd = parse_req(&case["instance"]).unwrap();
+                    assert!(matches!(cmd, FormalOperatorCommand::CaptureCost { .. }));
+                    counts[0] += 1;
+                }
+                "capture-cost.response" => {
+                    let resp = parse_capture_resp(&case["instance"]).unwrap();
+                    assert_eq!(
+                        evo_core::canonical_fingerprint(&resp.request).unwrap(),
+                        resp.request_digest
+                    );
+                    counts[1] += 1;
+                }
+                "record-cost.request" => {
+                    let cmd = parse_req(&case["instance"]).unwrap();
+                    assert!(matches!(cmd, FormalOperatorCommand::RecordCost { .. }));
+                    counts[2] += 1;
+                }
+                "record-cost.response" => {
+                    let resp = parse_record_resp(&case["instance"]).unwrap();
+                    assert_eq!(resp.measurement_source_ids.len(), 5);
+                    counts[3] += 1;
+                }
+                _ => {}
+            }
+        }
+        for case in cases["invalid"].as_array().unwrap() {
+            match case["schema"].as_str().unwrap() {
+                "capture-cost.request" => {
+                    let ok = parse_req(&case["instance"])
+                        .ok()
+                        .is_some_and(|c| matches!(c, FormalOperatorCommand::CaptureCost { .. }));
+                    assert!(
+                        !ok,
+                        "capture-cost.request invalid case accepted: {}",
+                        case["id"]
+                    );
+                    counts[4] += 1;
+                }
+                "capture-cost.response" => {
+                    assert!(
+                        parse_capture_resp(&case["instance"]).is_err(),
+                        "capture-cost.response invalid case accepted: {}",
+                        case["id"]
+                    );
+                    counts[5] += 1;
+                }
+                "record-cost.request" => {
+                    let ok = parse_req(&case["instance"])
+                        .ok()
+                        .is_some_and(|c| matches!(c, FormalOperatorCommand::RecordCost { .. }));
+                    assert!(
+                        !ok,
+                        "record-cost.request invalid case accepted: {}",
+                        case["id"]
+                    );
+                    counts[6] += 1;
+                }
+                "record-cost.response" => {
+                    assert!(
+                        parse_record_resp(&case["instance"]).is_err(),
+                        "record-cost.response invalid case accepted: {}",
+                        case["id"]
+                    );
+                    counts[7] += 1;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(counts, [1, 1, 1, 1, 21, 107, 24, 26]);
+    }
+
+    async fn spawn_one_shot_http_server(
+        status: u16,
+        body: Vec<u8>,
+        stall_before_reply: Option<std::time::Duration>,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut req_buf = [0u8; 8192];
+                let _ = sock.read(&mut req_buf).await;
+                if let Some(delay) = stall_before_reply {
+                    tokio::time::sleep(delay).await;
+                }
+                let reason = if status == 200 {
+                    "OK"
+                } else {
+                    "Service Unavailable"
+                };
+                let head = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = sock.write_all(head.as_bytes()).await;
+                let _ = sock.write_all(&body).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        (
+            format!("http://127.0.0.1:{}/v1/measure", addr.port()),
+            handle,
+        )
+    }
+
+    async fn spawn_redirect_http_server(location: String) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut req_buf = [0u8; 8192];
+                let _ = sock.read(&mut req_buf).await;
+                let head = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = sock.write_all(head.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        (
+            format!("http://127.0.0.1:{}/v1/measure", addr.port()),
+            handle,
+        )
+    }
+
+    async fn spawn_counting_http_server(
+        status: u16,
+        body: Vec<u8>,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hit = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hit_clone = hit.clone();
+        let handle = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                hit_clone.store(true, std::sync::atomic::Ordering::SeqCst);
+                let mut req_buf = [0u8; 8192];
+                let _ = sock.read(&mut req_buf).await;
+                let reason = if status == 200 {
+                    "OK"
+                } else {
+                    "Service Unavailable"
+                };
+                let head = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = sock.write_all(head.as_bytes()).await;
+                let _ = sock.write_all(&body).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        (
+            format!("http://127.0.0.1:{}/v1/measure", addr.port()),
+            hit,
+            handle,
+        )
+    }
+
+    #[tokio::test]
+    async fn capture_record_cost_split_six_failures_replay_reregistration_and_refusals() {
+        const CHILD: &str = "RSIA_TEST_CAPTURE_RECORD_COST_CHILD";
+        const SERVING_KEY: &str = "RSIA_TEST_CRC_SERVING_KEY";
+        const SERVING_SECRET: &str = "serving-crc-secret-32bytes-00000001";
+        const V2_GRADER_KEY: &str = "RSIA_TEST_CRC_V2_GRADER_KEY";
+        const V2_GRADER_SECRET: &str = "v2-grader-crc-secret-32bytes-000001";
+        const DONE: &str = "CAPTURE-RECORD-COST-SUITE-OK";
+
+        if std::env::var_os(CHILD).is_none() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut perms = std::fs::metadata(dir.path()).unwrap().permissions();
+            std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o700);
+            std::fs::set_permissions(dir.path(), perms).unwrap();
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "formal_authority::capture_record_cost_tests::capture_record_cost_split_six_failures_replay_reregistration_and_refusals",
+                    "--nocapture",
+                ])
+                .current_dir(dir.path())
+                .env(CHILD, "1")
+                .env(SERVING_KEY, SERVING_SECRET)
+                .env(V2_GRADER_KEY, V2_GRADER_SECRET)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "stdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(String::from_utf8_lossy(&out.stdout).contains(DONE));
+            return;
+        }
+
+        let (left, _right) = tokio::net::UnixStream::pair().unwrap();
+        let self_uid = crate::executor::observe_kernel_peer(&left).unwrap().uid();
+        let cwd = std::env::current_dir().unwrap();
+        let cwd_str = cwd.to_string_lossy().into_owned();
+        let exe_digest = hash(&std::fs::read(std::env::current_exe().unwrap()).unwrap());
+
+        let admin_secret = "admin-secret-crc-32bytes-00000000001";
+        let worker_secret = "worker-secret-crc-32bytes-0000000001";
+        let grader_secret = "grader-secret-crc-32bytes-0000000001";
+        let host_secret = "host-secret-crc-32bytes-000000000001";
+        let provider_secret = "provider-secret-crc-32bytes-00000001";
+        let meter_secret = "meter-secret-crc-32bytes-00000000001";
+        let mandatory_context = "mandatory context for capture record cost test";
+        let mandatory_context_digest = hash(mandatory_context.as_bytes());
+        let profile_id = "prof-crc-1";
+
+        let principal = |uid: u32, actor: &str, secret: &str| RegisteredPrincipal {
+            uid,
+            actor: actor.into(),
+            principal: hash(secret.as_bytes()),
+            credential_digest: hash(secret.as_bytes()),
+        };
+        let serving = ServingPrincipal {
+            actor: "serving-crc".into(),
+            uid: self_uid,
+            principal: hash(SERVING_SECRET.as_bytes()),
+            code_digest: exe_digest.clone(),
+            workspace: cwd_str.clone(),
+            credential_environment_key: SERVING_KEY.into(),
+        };
+        let mut set = RegisteredPrincipalSet {
+            id: String::new(),
+            schema_version: PRINCIPALS_SCHEMA.into(),
+            namespace: "n".into(),
+            host_registration_id: String::new(),
+            version: 1,
+            host: RegisteredPrincipal {
+                uid: self_uid + 90,
+                actor: "host-crc".into(),
+                principal: hash(provider_secret.as_bytes()),
+                credential_digest: hash(host_secret.as_bytes()),
+            },
+            grader: principal(self_uid + 91, "grader-crc", grader_secret),
+            administrator: principal(self_uid + 92, "admin-crc", admin_secret),
+            worker: principal(self_uid, "worker-crc", worker_secret),
+        };
+        let snapshot = SystemSnapshotV3 {
+            schema_version: "rsia.system_snapshot.v3".into(),
+            profile_id: profile_id.into(),
+            host_id: "host-crc-id".into(),
+            host_version: "1.0.0-crc".into(),
+            model_id: "model-v3".into(),
+            tools: vec![],
+            mandatory_context_digest,
+            tool_source: evo_core::contract::ToolSourceV1 {
+                schema_version: evo_core::contract::TOOL_SOURCE_SCHEMA.into(),
+                domain: "registered_chat_wire_v1_adapter".into(),
+                producer_id: "evo-engine.RegisteredExternalTransport".into(),
+                producer_version: "rsia.chat_wire_v1.native_tool_contract.v1".into(),
+                definitions: vec![],
+            },
+        };
+        let caps = HostCapabilities {
+            available: Default::default(),
+            granted: Default::default(),
+        };
+        let mut host = RegisteredFormalHostV3 {
+            id: String::new(),
+            schema_version: HOST_SCHEMA_V3.into(),
+            namespace: "n".into(),
+            host_id: snapshot.host_id.clone(),
+            host_version: snapshot.host_version.clone(),
+            code_digest: hash(b"host-code-crc"),
+            grader_code_digest: hash(b"grader-code-crc"),
+            host_uid: set.host.uid,
+            grader_uid: set.grader.uid,
+            administrator_uid: set.administrator.uid,
+            host_workspace: "/opt/rsia/host-crc".into(),
+            grader_workspace: "/opt/rsia/grader-crc".into(),
+            grader_credential_environment_key: "RSIA_CRC_GRADER_KEY".into(),
+            host_principal: set.host.principal.clone(),
+            grader_principal: set.grader.principal.clone(),
+            administrator_principal: set.administrator.principal.clone(),
+            worker_principal: set.worker.principal.clone(),
+            credential_binding_digest: hash(b"placeholder"),
+            isolated_workspace_digest: hash(b"host-ws-crc"),
+            grader_workspace_digest: hash(b"grader-ws-crc"),
+            snapshot: snapshot.clone(),
+            capabilities: caps.clone(),
+            host_surface_digest: hash(b"surface-crc"),
+            adapter_digest: hash(b"adapter-crc"),
+            authorized_by: set.administrator.actor.clone(),
+            serving_principal: serving,
+        };
+        host.credential_binding_digest = set.credential_binding_digest_v2().unwrap();
+        host.id = host.recompute_id().unwrap();
+        set.host_registration_id = host.id.clone();
+        set.id = format!("formal-principals-{}", host.id);
+        let loaded: LoadedRegisteredFormalHost =
+            serde_json::from_value(serde_json::to_value(&host).unwrap()).unwrap();
+        let prov = RegisteredExternalProviderV3::from_configuration(RegisteredExternalProviderV2 {
+            id: "prov-crc-v3".into(),
+            schema_version: PROVIDER_CURRENT_SCHEMA.into(),
+            namespace: "n".into(),
+            host_registration_id: host.id.clone(),
+            endpoint: "https://provider.invalid/v1/chat/completions".into(),
+            provider_model: "model-v3".into(),
+            model_digest: hash(b"unused"),
+            transport_code_digest: hash(include_bytes!("bounded_chat.rs")),
+            credential_environment_key: "RSIA_CRC_PROVIDER_KEY".into(),
+            credential_principal: host.host_principal.clone(),
+            currency: "USD".into(),
+            pricing_version: "pricing-v1".into(),
+            input_micros_per_million_tokens: 1_000,
+            output_micros_per_million_tokens: 2_000,
+            max_output_tokens: 128,
+            authorized_by: set.administrator.actor.clone(),
+            service_category: ExternalServiceCategory::Model,
+            protocol_id: evo_core::model_protocol::ModelProtocolId::ChatCompletionsNonstreamV1,
+            sampling_profile: evo_core::model_protocol::SamplingProfileId::TemperatureZeroV1,
+            sampling_digest: evo_core::model_protocol::sampling_digest_v1(
+                evo_core::model_protocol::ModelProtocolId::ChatCompletionsNonstreamV1,
+                evo_core::model_protocol::SamplingProfileId::TemperatureZeroV1,
+            )
+            .unwrap(),
+            request_timeout_seconds: 30,
+        })
+        .unwrap();
+        let meter = RegisteredResourceInstrumentation {
+            id: "meter-crc-1".into(),
+            schema_version: METER_SCHEMA.into(),
+            namespace: "n".into(),
+            host_registration_id: host.id.clone(),
+            endpoint: "https://meter.invalid/v1/measure".into(),
+            credential_environment_key: "RSIA_CRC_METER_KEY".into(),
+            credential_principal: hash(meter_secret.as_bytes()),
+            instrumentation_code_digest: hash(b"meter-code-crc-1"),
+            authorized_by: set.administrator.actor.clone(),
+        };
+
+        let db_path = cwd.join("crc.sqlite3");
+        let store = Store::open(&db_path).await.unwrap();
+        let admin_ctx = Context::new("n", &set.administrator.actor, Role::Admin).unwrap();
+        let worker_ctx = Context::new("n", &set.worker.actor, Role::Worker).unwrap();
+        let grader_ctx = Context::new("n", &set.grader.actor, Role::Evaluator).unwrap();
+        let host_ctx = Context::new("n", &set.host.actor, Role::Host).unwrap();
+
+        let peer_for = |uid: u32, pid: u32| {
+            crate::executor::ObservedPeerIdentity::for_test(uid, 100, Some(pid))
+        };
+        let admin_peer = peer_for(set.administrator.uid, 92001);
+        let worker_peer = peer_for(set.worker.uid, 92002);
+        let grader_peer = peer_for(set.grader.uid, 92003);
+        let host_peer = peer_for(set.host.uid, 92004);
+
+        let src_1_id = "run-crc-src-1";
+        let src_1_digest = seed_source_run(&store, &host_ctx, src_1_id, "trusted crc src").await;
+        let watermark_seq = {
+            let mut s = store.session().await.unwrap();
+            let wm = s.bump_watermark(&host_ctx, &hash(b"crc-wm")).await.unwrap();
+            s.commit().await.unwrap();
+            u64::try_from(wm).unwrap()
+        };
+
+        crate::boxed(|| {
+            seed_v3_host_store(
+                &store,
+                &admin_ctx,
+                &host,
+                &loaded,
+                &set,
+                Some(&prov),
+                Some(&meter),
+                self_uid,
+                &exe_digest,
+                &cwd_str,
+            )
+        })
+        .await;
+        let service = std::sync::Arc::new(
+            PrincipalAuthorityService::new(loaded.clone(), set.clone()).unwrap(),
+        );
+
+        let mut prof = FrozenCompilerProfileV2 {
+            id: String::new(),
+            schema_version: PROFILE_SCHEMA_V2.into(),
+            namespace: "n".into(),
+            profile_id: profile_id.into(),
+            version: 1,
+            host_registration_id: host.id.clone(),
+            provider_registration_id: prov.id.clone(),
+            resource_instrumentation_id: Some(meter.id.clone()),
+            system_snapshot: host.snapshot.clone(),
+            capabilities: host.capabilities.clone(),
+            environment_digest: host
+                .snapshot
+                .environment_digest(&host.capabilities)
+                .unwrap(),
+            baseline_skill: SkillSnapshot::empty(),
+            baseline_strategy: Strategy::default(),
+            dependencies: vec![],
+            purpose: Purpose::Development,
+            application_order: vec!["mandatory_context".into(), "skill".into(), "task".into()],
+            authorized_by: set.administrator.actor.clone(),
+        };
+        prof.id = prof.recompute_id().unwrap();
+        let loaded_prof: LoadedFrozenCompilerProfile =
+            serde_json::from_value(serde_json::to_value(&prof).unwrap()).unwrap();
+        let root = EmptyRootAuthorization {
+            id: "empty-root-crc".into(),
+            schema_version: ROOT_SCHEMA.into(),
+            namespace: "n".into(),
+            profile_registration_id: prof.id.clone(),
+            profile_digest: fingerprint(&loaded_prof).unwrap(),
+            host_registration_id: prof.host_registration_id.clone(),
+            skill: SkillSnapshot::empty(),
+            strategy: empty_root_strategy(),
+            authorized_by: prof.authorized_by.clone(),
+        };
+        let send_wire_with = |svc: std::sync::Arc<PrincipalAuthorityService>,
+                              st: Store,
+                              peer: crate::executor::ObservedPeerIdentity,
+                              cred: &str,
+                              cmd: FormalOperatorCommand| {
+            let cred = cred.to_owned();
+            async move {
+                let bytes = serde_json::to_vec(&json!({
+                    "credential": cred,
+                    "command": cmd,
+                }))
+                .unwrap();
+                exchange_frame(&svc, &st, peer, &bytes).await
+            }
+        };
+        for cmd in [
+            FormalOperatorCommand::FreezeProfileComplete {
+                profile: Box::new(prof.clone()),
+            },
+            FormalOperatorCommand::EmptyRoot {
+                root: Box::new(root.clone()),
+            },
+        ] {
+            let (res, _) = send_wire_with(
+                service.clone(),
+                store.clone(),
+                admin_peer.clone(),
+                admin_secret,
+                cmd,
+            )
+            .await;
+            res.unwrap();
+        }
+
+        let stage_candidate = |cid: String, skill_text: &'static str, job_id: &'static str| {
+            let store = store.clone();
+            let service = service.clone();
+            let admin_ctx = admin_ctx.clone();
+            let worker_ctx = worker_ctx.clone();
+            let worker_peer = worker_peer.clone();
+            let set = set.clone();
+            let prof = prof.clone();
+            let loaded_prof = loaded_prof.clone();
+            let root = root.clone();
+            let src_1_digest = src_1_digest.clone();
+            async move {
+                let bundle = {
+                    let mut s = store.session().await.unwrap();
+                    let req = CompilerInputRequest {
+                        profile: Profile {
+                            id: prof.profile_id.clone(),
+                            evolution_enabled: true,
+                            parent_digest: root.digest().unwrap(),
+                            baseline_digest: loaded_prof.baseline_digest().unwrap(),
+                        },
+                        search_parent: SkillSnapshot::empty(),
+                        baseline: prof.baseline_skill.clone(),
+                        search_parent_strategy: empty_root_strategy(),
+                        expected_parent_strategy_digest: None,
+                        baseline_strategy: prof.baseline_strategy.clone(),
+                        capabilities: prof.capabilities.clone(),
+                        environment_digest: prof.environment_digest.clone(),
+                        purpose: Purpose::Development,
+                        revoke_watermark: watermark_seq,
+                    };
+                    let inputs =
+                        crate::boxed(|| resolve_current_compiler_inputs(&mut s, &worker_ctx, &req))
+                            .await
+                            .unwrap();
+                    let b = inputs
+                        .compile(
+                            &SkillPatch {
+                                content: PatchOp::Set {
+                                    value: skill_text.into(),
+                                },
+                                ..Default::default()
+                            },
+                            &ImproverPatch::default(),
+                        )
+                        .unwrap();
+                    s.commit().await.unwrap();
+                    b
+                };
+                let mut s = store.session().await.unwrap();
+                crate::release_store::ReleaseStore::stage_current_bundle_for_terminal_tx_in_session(
+                    &admin_ctx,
+                    &mut s,
+                    crate::release_store::CurrentStageBundleRequest {
+                        candidate_id: cid.clone(),
+                        bundle: bundle.clone(),
+                        environment_digest: prof.environment_digest.clone(),
+                        proposer_actor: set.worker.actor.clone(),
+                        sources: vec![crate::release_store::TypedSourceRef {
+                            kind: "run".into(),
+                            id: src_1_id.into(),
+                            content_digest: src_1_digest,
+                        }],
+                        revoke_watermark: watermark_seq,
+                    },
+                    job_id,
+                    1_000,
+                )
+                .await
+                .unwrap();
+                s.commit().await.unwrap();
+                let (res, _) = send_wire_with(
+                    service,
+                    store,
+                    worker_peer,
+                    worker_secret,
+                    FormalOperatorCommand::StageByReference {
+                        request: StageByReferenceRequest {
+                            schema_version: STAGE_BY_REFERENCE_SCHEMA.into(),
+                            candidate_id: cid.clone(),
+                            bundle_digest: bundle.digest.clone(),
+                        },
+                    },
+                )
+                .await;
+                let sbr: StageByReferenceResponse = serde_json::from_value(res.unwrap()).unwrap();
+                (cid, bundle, sbr)
+            }
+        };
+
+        let (cid_1, bundle_1, sbr_resp_1) = stage_candidate(
+            hash(b"cand-crc-1"),
+            "capture record cost candidate skill",
+            "job-crc-1",
+        )
+        .await;
+
+        let make_ticket =
+            |tag: &str, scope: &str, ctrl_id: &str, cid: &str, bundle_d: &str, base_d: &str| {
+                let store = store.clone();
+                let service = service.clone();
+                let admin_ctx = admin_ctx.clone();
+                let grader_ctx = grader_ctx.clone();
+                let grader_peer = grader_peer.clone();
+                let set = set.clone();
+                let tag = tag.to_owned();
+                let scope = scope.to_owned();
+                let ctrl_id = ctrl_id.to_owned();
+                let cid = cid.to_owned();
+                let root_d = root.digest().unwrap();
+                let bundle_d = bundle_d.to_owned();
+                let base_d = base_d.to_owned();
+                let env_d = prof.environment_digest.clone();
+                async move {
+                    let ctrl = make_control(
+                        &set,
+                        &ctrl_id,
+                        &format!("att-{tag}"),
+                        &scope,
+                        &format!("fam-{tag}"),
+                    );
+                    authorize_root_and_plan(&store, &admin_ctx, &ctrl, "USD", "pricing-v1", true)
+                        .await;
+                    let (res, _) = send_wire_with(
+                        service,
+                        store.clone(),
+                        grader_peer,
+                        grader_secret,
+                        FormalOperatorCommand::RegisterControlCurrent {
+                            control: Box::new(ctrl.clone()),
+                        },
+                    )
+                    .await;
+                    res.unwrap();
+                    let (ticket, _, _) = crate::boxed(|| {
+                        register_holdout_and_issue_ticket(
+                            &store,
+                            &grader_ctx,
+                            &ctrl,
+                            &tag,
+                            &cid,
+                            root_d,
+                            &bundle_d,
+                            &base_d,
+                            &env_d,
+                        )
+                    })
+                    .await;
+                    (ticket, ctrl)
+                }
+            };
+
+        let drive_to_ready = |ticket: &crate::streaming_evaluator::ReadEvaluationTicket,
+                              tag: &str,
+                              check_running_after_first: bool| {
+            let store = store.clone();
+            let service = service.clone();
+            let admin_ctx = admin_ctx.clone();
+            let host = host.clone();
+            let host_peer = host_peer.clone();
+            let grader_peer = grader_peer.clone();
+            let ticket_id = ticket.id.clone();
+            let tag = tag.to_owned();
+            let targets = ticket.targets.clone();
+            let mandatory_context = mandatory_context.to_owned();
+            async move {
+                for (t_idx, target) in targets.iter().enumerate() {
+                    let mut side_receipts = Vec::new();
+                    for (side, side_tag) in [
+                        (ExecutionSide::Candidate, "c"),
+                        (ExecutionSide::Baseline, "b"),
+                    ] {
+                        let (prep_res, _) = send_wire_with(
+                            service.clone(),
+                            store.clone(),
+                            host_peer.clone(),
+                            host_secret,
+                            FormalOperatorCommand::PrepareExecution {
+                                ticket_id: ticket_id.clone(),
+                                target_id: target.target_id.clone(),
+                                side,
+                                mandatory_context: mandatory_context.clone(),
+                                task_input_utf8: format!("task-input-{tag}-{}", target.target_id),
+                                max_cost_micros: 50,
+                                lease_seconds: 3_600,
+                                client_code_digest: host.code_digest.clone(),
+                                client_workspace: host.host_workspace.clone(),
+                            },
+                        )
+                        .await;
+                        let prep: PrepareExecutionResponse =
+                            serde_json::from_value(prep_res.unwrap()).unwrap();
+                        let provider_body = json!({
+                            "id": format!("chatcmpl-{tag}-{}-{side_tag}", target.target_id),
+                            "model": "model-v3",
+                            "choices": [{"message": {"role": "assistant", "content": r#"{"answer":"ok"}"#}}],
+                            "usage": {"prompt_tokens": 1000, "completion_tokens": 50}
+                        })
+                        .to_string();
+                        let (commit_res, _) = send_wire_with(
+                            service.clone(),
+                            store.clone(),
+                            host_peer.clone(),
+                            host_secret,
+                            FormalOperatorCommand::CommitExecution {
+                                ticket_id: ticket_id.clone(),
+                                target_id: target.target_id.clone(),
+                                side,
+                                dispatch_id: prep.dispatch_id,
+                                latency_micros: 500,
+                                client_code_digest: host.code_digest.clone(),
+                                client_workspace: host.host_workspace.clone(),
+                                outcome: CommitExecutionOutcome::Response {
+                                    response_utf8: provider_body,
+                                },
+                            },
+                        )
+                        .await;
+                        let commit: CommitExecutionResponse =
+                            serde_json::from_value(commit_res.unwrap()).unwrap();
+                        side_receipts.push(commit.receipt_id.unwrap());
+                    }
+                    let (cg_res, _) = send_wire_with(
+                        service.clone(),
+                        store.clone(),
+                        grader_peer.clone(),
+                        grader_secret,
+                        FormalOperatorCommand::CommitGrade {
+                            ticket_id: ticket_id.clone(),
+                            target_id: target.target_id.clone(),
+                            candidate_execution_receipt_id: side_receipts[0].clone(),
+                            baseline_execution_receipt_id: side_receipts[1].clone(),
+                            client_code_digest: host.grader_code_digest.clone(),
+                            client_workspace: host.grader_workspace.clone(),
+                        },
+                    )
+                    .await;
+                    cg_res.unwrap();
+                    if check_running_after_first && t_idx == 0 && targets.len() > 1 {
+                        let audit_mid = store.verify_audit(&admin_ctx).await.unwrap();
+                        for cmd in [
+                            FormalOperatorCommand::CaptureCost {
+                                ticket_id: ticket_id.clone(),
+                                profile_registration_id: "wrong-profile-id".into(),
+                                client_code_digest: host.code_digest.clone(),
+                                client_workspace: host.host_workspace.clone(),
+                            },
+                            FormalOperatorCommand::RecordCost {
+                                ticket_id: ticket_id.clone(),
+                                profile_registration_id: "wrong-profile-id".into(),
+                                meter_response_utf8: "{}".into(),
+                                client_code_digest: host.code_digest.clone(),
+                                client_workspace: host.host_workspace.clone(),
+                            },
+                        ] {
+                            let (res, raw) = send_wire_with(
+                                service.clone(),
+                                store.clone(),
+                                host_peer.clone(),
+                                host_secret,
+                                cmd,
+                            )
+                            .await;
+                            assert!(res.is_err());
+                            assert_eq!(
+                                decode_framed_wire(&raw)["error"]["code"],
+                                "formal_state_conflict"
+                            );
+                            assert_eq!(
+                                decode_framed_wire(&raw)["error"]["details"]["state"],
+                                "running"
+                            );
+                        }
+                        assert_eq!(store.verify_audit(&admin_ctx).await.unwrap(), audit_mid);
+                    }
+                }
+            }
+        };
+
+        // PART 1: Precondition ordering (Reserved/Running -> profile_registration_mismatch
+        // -> seal_missing) + role/PID/client_mismatch refusals (zero writes).
+        let (ticket_1, ctrl_1) = make_ticket(
+            "crc1",
+            "scope-crc-1",
+            "ctrl-crc-1",
+            &cid_1,
+            &bundle_1.digest,
+            &sbr_resp_1.baseline_bundle_digest,
+        )
+        .await;
+        let audit_reserved = store.verify_audit(&admin_ctx).await.unwrap();
+        for cmd in [
+            FormalOperatorCommand::CaptureCost {
+                ticket_id: ticket_1.id.clone(),
+                profile_registration_id: "wrong-profile-id".into(),
+                client_code_digest: host.code_digest.clone(),
+                client_workspace: host.host_workspace.clone(),
+            },
+            FormalOperatorCommand::RecordCost {
+                ticket_id: ticket_1.id.clone(),
+                profile_registration_id: "wrong-profile-id".into(),
+                meter_response_utf8: "{}".into(),
+                client_code_digest: host.code_digest.clone(),
+                client_workspace: host.host_workspace.clone(),
+            },
+        ] {
+            let (res, raw) = send_wire_with(
+                service.clone(),
+                store.clone(),
+                host_peer.clone(),
+                host_secret,
+                cmd,
+            )
+            .await;
+            assert!(res.is_err());
+            assert_eq!(
+                decode_framed_wire(&raw)["error"]["code"],
+                "formal_state_conflict"
+            );
+            assert_eq!(
+                decode_framed_wire(&raw)["error"]["details"]["state"],
+                "reserved"
+            );
+        }
+        assert_eq!(
+            store.verify_audit(&admin_ctx).await.unwrap(),
+            audit_reserved
+        );
+
+        drive_to_ready(&ticket_1, "crc1", true).await;
+        let audit_ready = store.verify_audit(&admin_ctx).await.unwrap();
+        let db_ready = dump_sqlite_all_tables(&db_path);
+
+        for cmd in [
+            FormalOperatorCommand::CaptureCost {
+                ticket_id: ticket_1.id.clone(),
+                profile_registration_id: "wrong-profile-id".into(),
+                client_code_digest: host.code_digest.clone(),
+                client_workspace: host.host_workspace.clone(),
+            },
+            FormalOperatorCommand::RecordCost {
+                ticket_id: ticket_1.id.clone(),
+                profile_registration_id: "wrong-profile-id".into(),
+                meter_response_utf8: "{}".into(),
+                client_code_digest: host.code_digest.clone(),
+                client_workspace: host.host_workspace.clone(),
+            },
+        ] {
+            let (res, raw) = send_wire_with(
+                service.clone(),
+                store.clone(),
+                host_peer.clone(),
+                host_secret,
+                cmd,
+            )
+            .await;
+            assert!(res.is_err());
+            assert_eq!(
+                decode_framed_wire(&raw)["error"]["code"],
+                "formal_state_conflict"
+            );
+            assert_eq!(
+                decode_framed_wire(&raw)["error"]["details"]["state"],
+                "profile_registration_mismatch"
+            );
+        }
+        for cmd in [
+            FormalOperatorCommand::CaptureCost {
+                ticket_id: ticket_1.id.clone(),
+                profile_registration_id: prof.id.clone(),
+                client_code_digest: host.code_digest.clone(),
+                client_workspace: host.host_workspace.clone(),
+            },
+            FormalOperatorCommand::RecordCost {
+                ticket_id: ticket_1.id.clone(),
+                profile_registration_id: prof.id.clone(),
+                meter_response_utf8: "{}".into(),
+                client_code_digest: host.code_digest.clone(),
+                client_workspace: host.host_workspace.clone(),
+            },
+        ] {
+            let (res, raw) = send_wire_with(
+                service.clone(),
+                store.clone(),
+                host_peer.clone(),
+                host_secret,
+                cmd,
+            )
+            .await;
+            assert!(res.is_err());
+            assert_eq!(
+                decode_framed_wire(&raw)["error"]["code"],
+                "formal_state_conflict"
+            );
+            assert_eq!(
+                decode_framed_wire(&raw)["error"]["details"]["state"],
+                "seal_missing"
+            );
+        }
+        for (peer, secret) in [
+            (admin_peer.clone(), admin_secret),
+            (grader_peer.clone(), grader_secret),
+        ] {
+            for cmd in [
+                FormalOperatorCommand::CaptureCost {
+                    ticket_id: ticket_1.id.clone(),
+                    profile_registration_id: prof.id.clone(),
+                    client_code_digest: host.code_digest.clone(),
+                    client_workspace: host.host_workspace.clone(),
+                },
+                FormalOperatorCommand::RecordCost {
+                    ticket_id: ticket_1.id.clone(),
+                    profile_registration_id: prof.id.clone(),
+                    meter_response_utf8: "{}".into(),
+                    client_code_digest: host.code_digest.clone(),
+                    client_workspace: host.host_workspace.clone(),
+                },
+            ] {
+                let (res, raw) =
+                    send_wire_with(service.clone(), store.clone(), peer.clone(), secret, cmd).await;
+                assert!(res.is_err());
+                assert_eq!(
+                    decode_framed_wire(&raw)["error"]["code"],
+                    "formal_peer_role_mismatch"
+                );
+            }
+        }
+        for (bad_code, bad_ws) in [
+            (hash(b"wrong-host-code"), host.host_workspace.clone()),
+            (host.code_digest.clone(), "/opt/rsia/wrong-host-ws".into()),
+        ] {
+            for cmd in [
+                FormalOperatorCommand::CaptureCost {
+                    ticket_id: ticket_1.id.clone(),
+                    profile_registration_id: prof.id.clone(),
+                    client_code_digest: bad_code.clone(),
+                    client_workspace: bad_ws.clone(),
+                },
+                FormalOperatorCommand::RecordCost {
+                    ticket_id: ticket_1.id.clone(),
+                    profile_registration_id: prof.id.clone(),
+                    meter_response_utf8: "{}".into(),
+                    client_code_digest: bad_code,
+                    client_workspace: bad_ws,
+                },
+            ] {
+                let (res, raw) = send_wire_with(
+                    service.clone(),
+                    store.clone(),
+                    host_peer.clone(),
+                    host_secret,
+                    cmd,
+                )
+                .await;
+                assert!(res.is_err());
+                assert_eq!(
+                    decode_framed_wire(&raw)["error"]["code"],
+                    "formal_client_mismatch"
+                );
+            }
+        }
+        let db_before_bad_pid_part1 = dump_sqlite_all_tables(&db_path);
+        for bad_pid in [0u32, std::process::id()] {
+            for cmd in [
+                FormalOperatorCommand::CaptureCost {
+                    ticket_id: ticket_1.id.clone(),
+                    profile_registration_id: prof.id.clone(),
+                    client_code_digest: host.code_digest.clone(),
+                    client_workspace: host.host_workspace.clone(),
+                },
+                FormalOperatorCommand::RecordCost {
+                    ticket_id: ticket_1.id.clone(),
+                    profile_registration_id: prof.id.clone(),
+                    meter_response_utf8: "{}".into(),
+                    client_code_digest: host.code_digest.clone(),
+                    client_workspace: host.host_workspace.clone(),
+                },
+            ] {
+                let (res, raw) = send_wire_with(
+                    service.clone(),
+                    store.clone(),
+                    peer_for(set.host.uid, bad_pid),
+                    host_secret,
+                    cmd,
+                )
+                .await;
+                assert!(
+                    matches!(res, Err(Error::Forbidden)),
+                    "host peer_pid={bad_pid} must be refused with Forbidden before precondition checks, got {res:?}"
+                );
+                if bad_pid == 0 {
+                    assert!(
+                        raw.is_empty(),
+                        "wire pre-auth peer_pid=0 must close silently with 0 bytes, got {} bytes",
+                        raw.len()
+                    );
+                } else {
+                    assert_eq!(
+                        decode_framed_wire(&raw),
+                        json!({"status": "refused"}),
+                        "host peer_pid={bad_pid} must produce an uncoded pre-execution refusal"
+                    );
+                }
+                assert_eq!(
+                    dump_sqlite_all_tables(&db_path),
+                    db_before_bad_pid_part1,
+                    "refused host peer_pid={bad_pid} call must perform zero writes"
+                );
+            }
+        }
+        assert_eq!(store.verify_audit(&admin_ctx).await.unwrap(), audit_ready);
+        assert_eq!(
+            dump_sqlite_all_tables(&db_path),
+            db_ready,
+            "pre-seal CaptureCost/RecordCost refusals must perform zero SQLite writes"
+        );
+
+        // PART 2: SealBudget -> read-only CaptureCost -> all 6+ meter failures.
+        {
+            let (res, _) = send_wire_with(
+                service.clone(),
+                store.clone(),
+                admin_peer.clone(),
+                admin_secret,
+                FormalOperatorCommand::SealBudget {
+                    ticket_id: ticket_1.id.clone(),
+                    reason: "seal before capture_cost".into(),
+                },
+            )
+            .await;
+            res.unwrap();
+        }
+        let audit_sealed = store.verify_audit(&admin_ctx).await.unwrap();
+        let db_sealed = dump_sqlite_all_tables(&db_path);
+        let capture: CaptureCostResponse = {
+            let (res, _) = send_wire_with(
+                service.clone(),
+                store.clone(),
+                host_peer.clone(),
+                host_secret,
+                FormalOperatorCommand::CaptureCost {
+                    ticket_id: ticket_1.id.clone(),
+                    profile_registration_id: prof.id.clone(),
+                    client_code_digest: host.code_digest.clone(),
+                    client_workspace: host.host_workspace.clone(),
+                },
+            )
+            .await;
+            let resp: CaptureCostResponse = serde_json::from_value(res.unwrap()).unwrap();
+            resp.validate_shape().unwrap();
+            resp
+        };
+        assert_eq!(store.verify_audit(&admin_ctx).await.unwrap(), audit_sealed);
+        assert_eq!(
+            dump_sqlite_all_tables(&db_path),
+            db_sealed,
+            "read-only CaptureCost must perform zero persistent SQLite writes across all tables"
+        );
+        assert_eq!(
+            capture.request.schema_version,
+            "rsia.episode_resource_measurement_request.v1"
+        );
+        assert_eq!(capture.request.ticket_id, ticket_1.id);
+        assert_eq!(capture.request.episode_id, ctrl_1.attempt_id);
+        assert_eq!(capture.request.billing_scope, ctrl_1.billing_scope);
+        assert_eq!(capture.request.host_registration_id, host.id);
+        assert_eq!(
+            capture.request_digest,
+            evo_core::canonical_fingerprint(&capture.request).unwrap()
+        );
+        assert_eq!(capture.meter.id, meter.id);
+        assert_eq!(capture.meter.endpoint, meter.endpoint);
+        assert_eq!(
+            capture.meter.credential_environment_key,
+            meter.credential_environment_key
+        );
+        assert_eq!(
+            capture.meter.credential_principal,
+            meter.credential_principal
+        );
+        assert_eq!(
+            capture.meter.instrumentation_code_digest,
+            meter.instrumentation_code_digest
+        );
+
+        let forbidden = [provider_secret, meter_secret];
+        let assert_stderr_sanitized = |err: &HostMeterClientError, body_needle: &str| {
+            assert_eq!(err.stderr_line.lines().count(), 1);
+            assert!(err.stderr_line.contains(&ticket_1.id));
+            assert!(err.stderr_line.contains(&capture.request_digest));
+            assert!(err.stderr_line.contains(err.kind.as_str()));
+            assert!(!err.stderr_line.contains(provider_secret));
+            assert!(!err.stderr_line.contains(meter_secret));
+            if !body_needle.is_empty() {
+                assert!(!err.stderr_line.contains(body_needle));
+            }
+        };
+
+        // Direct production fetch_host_meter_response shape, credential, and
+        // forbidden_secrets validation (plan2:D-113, plan2:D-121).
+        {
+            let mut bad_http = capture.clone();
+            bad_http.meter.endpoint = "http://127.0.0.1:1/v1/measure".into();
+            let mut bad_userinfo = capture.clone();
+            bad_userinfo.meter.endpoint = "https://user@meter.invalid/v1/measure".into();
+            let mut bad_digest = capture.clone();
+            bad_digest.request_digest = format!("not-a-64-hex-digest-{meter_secret}");
+            let mut bad_schema = capture.clone();
+            bad_schema.request.schema_version =
+                "rsia.episode_resource_measurement_request.v0".into();
+            let mut bad_decimal = capture.clone();
+            if let Some(first) = bad_decimal.request.stage_totals.first_mut() {
+                first.known_actual_micros = "01".into();
+            } else {
+                bad_decimal
+                    .request
+                    .stage_totals
+                    .push(CaptureCostStageTotal {
+                        stage: evo_storage::budget::BudgetStage::TaskExecution,
+                        call_count: 1,
+                        known_actual_micros: "01".into(),
+                        finalized_actual_micros: "0".into(),
+                        held_reservation_micros: "0".into(),
+                        unknown_actual_call_count: 0,
+                    });
+            }
+            for bad_cap in [
+                bad_http.clone(),
+                bad_userinfo,
+                bad_digest.clone(),
+                bad_schema,
+                bad_decimal,
+            ] {
+                let err = fetch_host_meter_response(
+                    &ticket_1.id,
+                    &bad_cap,
+                    Some(meter_secret),
+                    &forbidden,
+                    999,
+                )
+                .await
+                .unwrap_err();
+                assert_eq!(err.kind, HostMeterFailureKind::InvalidCaptureShape);
+                assert_ne!(err.kind, HostMeterFailureKind::ConnectFailed);
+                assert_eq!(err.stderr_line.lines().count(), 1);
+                assert!(err.stderr_line.contains(&ticket_1.id));
+                assert!(
+                    err.stderr_line
+                        .contains("failure_kind=invalid_capture_shape")
+                );
+                assert!(!err.stderr_line.contains("not-a-64-hex-digest"));
+                assert!(!err.stderr_line.contains("http://127.0.0.1"));
+                assert!(!err.stderr_line.contains("user@meter.invalid"));
+                assert!(!err.stderr_line.contains(meter_secret));
+                assert!(!err.stderr_line.contains(provider_secret));
+            }
+            let err_raw_dig = fetch_host_meter_response(
+                &ticket_1.id,
+                &bad_digest,
+                Some(meter_secret),
+                &forbidden,
+                999,
+            )
+            .await
+            .unwrap_err();
+            assert!(err_raw_dig.stderr_line.contains("request_digest=invalid"));
+            assert_eq!(
+                format_host_meter_failure_stderr_line(
+                    "bad\nticket secret",
+                    "raw-unvalidated-digest-secret",
+                    42,
+                    HostMeterFailureKind::InvalidCaptureShape,
+                ),
+                "formal_meter_failure ticket_id=invalid request_digest=invalid time=42 failure_kind=invalid_capture_shape"
+            );
+            // Test seam must also enforce capture.validate_shape() before dialing.
+            let (url, h) = spawn_one_shot_http_server(200, b"{}".to_vec(), None).await;
+            let err = fetch_host_meter_response_for_test(
+                &ticket_1.id,
+                &bad_http,
+                &url,
+                std::time::Duration::from_secs(2),
+                Some(meter_secret),
+                &forbidden,
+                999,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.kind, HostMeterFailureKind::InvalidCaptureShape);
+            h.abort();
+
+            for bad_cred in [None, Some(""), Some("wrong-meter-credential")] {
+                let err =
+                    fetch_host_meter_response(&ticket_1.id, &capture, bad_cred, &forbidden, 999)
+                        .await
+                        .unwrap_err();
+                assert_eq!(
+                    err.kind,
+                    HostMeterFailureKind::MeterCredentialMissingOrDigestMismatch
+                );
+                assert_stderr_sanitized(&err, "wrong-meter-credential");
+            }
+            // Empty or blank forbidden_secrets must fail closed before dialing network.
+            for empty_secrets in [&[][..], &[""][..]] {
+                let err = fetch_host_meter_response(
+                    &ticket_1.id,
+                    &capture,
+                    Some(meter_secret),
+                    empty_secrets,
+                    999,
+                )
+                .await
+                .unwrap_err();
+                assert_eq!(err.kind, HostMeterFailureKind::BodyContainsSecret);
+                assert_stderr_sanitized(&err, "");
+
+                let (url, h) = spawn_one_shot_http_server(200, b"{}".to_vec(), None).await;
+                let err_t = fetch_host_meter_response_for_test(
+                    &ticket_1.id,
+                    &capture,
+                    &url,
+                    std::time::Duration::from_secs(2),
+                    Some(meter_secret),
+                    empty_secrets,
+                    999,
+                )
+                .await
+                .unwrap_err();
+                assert_eq!(err_t.kind, HostMeterFailureKind::BodyContainsSecret);
+                h.abort();
+            }
+        }
+
+        for bad_cred in [None, Some(""), Some("wrong-meter-credential")] {
+            let err = fetch_host_meter_response_for_test(
+                &ticket_1.id,
+                &capture,
+                "http://127.0.0.1:1/unreachable",
+                std::time::Duration::from_millis(200),
+                bad_cred,
+                &forbidden,
+                1000,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                err.kind,
+                HostMeterFailureKind::MeterCredentialMissingOrDigestMismatch
+            );
+            assert_stderr_sanitized(&err, "wrong-meter-credential");
+        }
+        {
+            let tmp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let closed_port = tmp.local_addr().unwrap().port();
+            drop(tmp);
+            let err = fetch_host_meter_response_for_test(
+                &ticket_1.id,
+                &capture,
+                &format!("http://127.0.0.1:{closed_port}/v1/measure"),
+                std::time::Duration::from_secs(2),
+                Some(meter_secret),
+                &forbidden,
+                1001,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.kind, HostMeterFailureKind::ConnectFailed);
+            assert_stderr_sanitized(&err, "");
+        }
+        {
+            let (url, h) = spawn_one_shot_http_server(
+                200,
+                b"{}".to_vec(),
+                Some(std::time::Duration::from_millis(600)),
+            )
+            .await;
+            let err = fetch_host_meter_response_for_test(
+                &ticket_1.id,
+                &capture,
+                &url,
+                std::time::Duration::from_millis(120),
+                Some(meter_secret),
+                &forbidden,
+                1002,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.kind, HostMeterFailureKind::Timeout);
+            assert_stderr_sanitized(&err, "");
+            h.abort();
+        }
+        {
+            let secret_body = b"SENSITIVE_ERR_BODY_503".to_vec();
+            let (url, h) = spawn_one_shot_http_server(503, secret_body, None).await;
+            let err = fetch_host_meter_response_for_test(
+                &ticket_1.id,
+                &capture,
+                &url,
+                std::time::Duration::from_secs(2),
+                Some(meter_secret),
+                &forbidden,
+                1003,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.kind, HostMeterFailureKind::HttpNon2xx);
+            assert_stderr_sanitized(&err, "SENSITIVE_ERR_BODY_503");
+            let _ = h.await;
+        }
+        {
+            let over = vec![b'a'; HOST_METER_MAX_BODY_BYTES + 1];
+            let (url, h) = spawn_one_shot_http_server(200, over, None).await;
+            let err = fetch_host_meter_response_for_test(
+                &ticket_1.id,
+                &capture,
+                &url,
+                std::time::Duration::from_secs(2),
+                Some(meter_secret),
+                &forbidden,
+                1004,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.kind, HostMeterFailureKind::BodyOverLimit);
+            assert_stderr_sanitized(&err, "aaaaaaaa");
+            let _ = h.await;
+        }
+        // Streaming >512 KiB abort: server declares 1 MiB, writes 512 KiB + 1 byte,
+        // and stalls 5s vs 600ms client timeout; client must abort early with BodyOverLimit
+        // instead of waiting for Timeout (plan2:D-121).
+        {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let stream_handle = tokio::spawn(async move {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    let mut req_buf = [0u8; 8192];
+                    let _ = sock.read(&mut req_buf).await;
+                    let head = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 1048576\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(head.as_bytes()).await;
+                    let first_chunk = vec![b'a'; HOST_METER_MAX_BODY_BYTES + 1];
+                    let _ = sock.write_all(&first_chunk).await;
+                    let _ = sock.flush().await;
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                }
+            });
+            let url = format!("http://127.0.0.1:{}/v1/measure", addr.port());
+            let started = std::time::Instant::now();
+            let err = fetch_host_meter_response_for_test(
+                &ticket_1.id,
+                &capture,
+                &url,
+                std::time::Duration::from_millis(600),
+                Some(meter_secret),
+                &forbidden,
+                1004,
+            )
+            .await
+            .unwrap_err();
+            let elapsed = started.elapsed();
+            stream_handle.abort();
+            assert_eq!(
+                err.kind,
+                HostMeterFailureKind::BodyOverLimit,
+                "streaming body exceeding 512 KiB must abort early with BodyOverLimit, got {err:?}"
+            );
+            assert!(
+                elapsed < std::time::Duration::from_secs(3),
+                "streaming BodyOverLimit must abort promptly, elapsed={elapsed:?}"
+            );
+            assert_stderr_sanitized(&err, "aaaaaaaa");
+        }
+        // Direct validate_host_meter_response_bytes size check on >512 KiB valid JSON (plan2:D-121).
+        {
+            let over_valid_json =
+                format!("{{\"pad\":\"{}\"}}", "x".repeat(HOST_METER_MAX_BODY_BYTES));
+            assert!(over_valid_json.len() > HOST_METER_MAX_BODY_BYTES);
+            assert_eq!(
+                validate_host_meter_response_bytes(over_valid_json.as_bytes(), &forbidden),
+                Err(HostMeterFailureKind::BodyOverLimit)
+            );
+        }
+        {
+            let (url, h) =
+                spawn_one_shot_http_server(200, b"NOT_JSON_PAYLOAD_XYZ".to_vec(), None).await;
+            let err = fetch_host_meter_response_for_test(
+                &ticket_1.id,
+                &capture,
+                &url,
+                std::time::Duration::from_secs(2),
+                Some(meter_secret),
+                &forbidden,
+                1005,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.kind, HostMeterFailureKind::BodyNotJson);
+            assert_stderr_sanitized(&err, "NOT_JSON_PAYLOAD_XYZ");
+            let _ = h.await;
+        }
+
+        let make_meter_json = |id_raw: &str, missing_gray: bool, req_digest: &str| {
+            let mut obj = json!({
+                "id": id_raw,
+                "schema_version": "rsia.episode_resource_measurements.v1",
+                "request_digest": req_digest,
+                "episode_id": capture.request.episode_id,
+                "root_budget_id": capture.request.root_budget_id,
+                "root_snapshot_digest": capture.request.root_snapshot_digest,
+                "complete_episode_root": true,
+                "instrumentation_code_digest": meter.instrumentation_code_digest,
+                "cpu_nanoseconds": 1_000,
+                "storage_byte_seconds": 2_000,
+                "retained_history_bytes": 3_000,
+                "human_nanoseconds": 4_000,
+                "gray_release_nanoseconds": 5_000,
+            });
+            if missing_gray {
+                obj["gray_release_nanoseconds"] = Value::Null;
+            }
+            obj
+        };
+
+        for leaked in [provider_secret, meter_secret] {
+            let body = make_meter_json(&format!("m-{leaked}"), false, &capture.request_digest)
+                .to_string()
+                .into_bytes();
+            let (url, h) = spawn_one_shot_http_server(200, body, None).await;
+            let err = fetch_host_meter_response_for_test(
+                &ticket_1.id,
+                &capture,
+                &url,
+                std::time::Duration::from_secs(2),
+                Some(meter_secret),
+                &forbidden,
+                1006,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.kind, HostMeterFailureKind::BodyContainsSecret);
+            assert_stderr_sanitized(&err, "m-");
+            let _ = h.await;
+        }
+        {
+            let escaped_secret: String = meter_secret
+                .bytes()
+                .map(|b| format!("\\u{b:04x}"))
+                .collect();
+            let raw_json = format!(
+                "{{\"id\":\"{escaped_secret}\",\"schema_version\":\"rsia.episode_resource_measurements.v1\",\"request_digest\":\"{}\",\"episode_id\":\"{}\",\"root_budget_id\":\"{}\",\"root_snapshot_digest\":\"{}\",\"complete_episode_root\":true,\"instrumentation_code_digest\":\"{}\",\"cpu_nanoseconds\":1,\"storage_byte_seconds\":2,\"retained_history_bytes\":3,\"human_nanoseconds\":4,\"gray_release_nanoseconds\":5}}",
+                capture.request_digest,
+                capture.request.episode_id,
+                capture.request.root_budget_id,
+                capture.request.root_snapshot_digest,
+                meter.instrumentation_code_digest,
+            );
+            assert!(!raw_json.contains(meter_secret));
+            let (url, h) = spawn_one_shot_http_server(200, raw_json.into_bytes(), None).await;
+            let err = fetch_host_meter_response_for_test(
+                &ticket_1.id,
+                &capture,
+                &url,
+                std::time::Duration::from_secs(2),
+                Some(meter_secret),
+                &forbidden,
+                1007,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.kind, HostMeterFailureKind::BodyContainsSecret);
+            assert_stderr_sanitized(&err, "\\u00");
+            let _ = h.await;
+        }
+        // Redirects must be refused without following Location or forwarding bearer credentials.
+        {
+            let target_body =
+                make_meter_json("meter-redirect-target", false, &capture.request_digest)
+                    .to_string()
+                    .into_bytes();
+            let (target_url, target_hit, target_handle) =
+                spawn_counting_http_server(200, target_body).await;
+            let (redirect_url, redirect_handle) = spawn_redirect_http_server(target_url).await;
+            let err = fetch_host_meter_response_for_test(
+                &ticket_1.id,
+                &capture,
+                &redirect_url,
+                std::time::Duration::from_secs(2),
+                Some(meter_secret),
+                &forbidden,
+                1007,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.kind, HostMeterFailureKind::HttpNon2xx);
+            assert_stderr_sanitized(&err, "meter-redirect-target");
+            assert!(
+                !target_hit.load(std::sync::atomic::Ordering::SeqCst),
+                "meter client must not follow HTTP redirects"
+            );
+            let _ = redirect_handle.await;
+            target_handle.abort();
+        }
+        // Meter credential itself must always be merged into secret scanning even when the caller
+        // omits it from forbidden_secrets (raw and \\uXXXX-escaped forms).
+        {
+            let forbidden_without_meter = [provider_secret];
+            let raw_leak_body = make_meter_json(
+                &format!("m-auto-{meter_secret}"),
+                false,
+                &capture.request_digest,
+            )
+            .to_string()
+            .into_bytes();
+            let (url_raw, h_raw) = spawn_one_shot_http_server(200, raw_leak_body, None).await;
+            let err_raw = fetch_host_meter_response_for_test(
+                &ticket_1.id,
+                &capture,
+                &url_raw,
+                std::time::Duration::from_secs(2),
+                Some(meter_secret),
+                &forbidden_without_meter,
+                1007,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err_raw.kind, HostMeterFailureKind::BodyContainsSecret);
+            assert_stderr_sanitized(&err_raw, "m-auto-");
+            let _ = h_raw.await;
+
+            let escaped_secret: String = meter_secret
+                .bytes()
+                .map(|b| format!("\\u{b:04x}"))
+                .collect();
+            let escaped_leak_json = format!(
+                "{{\"id\":\"{escaped_secret}\",\"schema_version\":\"rsia.episode_resource_measurements.v1\",\"request_digest\":\"{}\",\"episode_id\":\"{}\",\"root_budget_id\":\"{}\",\"root_snapshot_digest\":\"{}\",\"complete_episode_root\":true,\"instrumentation_code_digest\":\"{}\",\"cpu_nanoseconds\":1,\"storage_byte_seconds\":2,\"retained_history_bytes\":3,\"human_nanoseconds\":4,\"gray_release_nanoseconds\":5}}",
+                capture.request_digest,
+                capture.request.episode_id,
+                capture.request.root_budget_id,
+                capture.request.root_snapshot_digest,
+                meter.instrumentation_code_digest,
+            );
+            let (url_esc, h_esc) =
+                spawn_one_shot_http_server(200, escaped_leak_json.into_bytes(), None).await;
+            let err_esc = fetch_host_meter_response_for_test(
+                &ticket_1.id,
+                &capture,
+                &url_esc,
+                std::time::Duration::from_secs(2),
+                Some(meter_secret),
+                &forbidden_without_meter,
+                1007,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err_esc.kind, HostMeterFailureKind::BodyContainsSecret);
+            assert_stderr_sanitized(&err_esc, "\\u00");
+            let _ = h_esc.await;
+        }
+        assert_eq!(
+            dump_sqlite_all_tables(&db_path),
+            db_sealed,
+            "all meter client failures must perform zero persistent SQLite writes across all tables"
+        );
+        // Verify streaming secret scanner parity on validate_host_meter_response_bytes
+        // (duplicate keys, escaped keys, nested JSON up to depth 4, empty secret list).
+        {
+            let secret = "meter-stream-secret-token";
+            let escaped: String = secret.bytes().map(|b| format!("\\u{b:04x}")).collect();
+            let dup_key_body = format!("{{\"k\":\"{escaped}\",\"k\":\"clean\"}}");
+            assert_eq!(
+                validate_host_meter_response_bytes(dup_key_body.as_bytes(), &[secret]),
+                Err(HostMeterFailureKind::BodyContainsSecret)
+            );
+            let escaped_key_body = format!("{{\"{escaped}\":\"clean\"}}");
+            assert_eq!(
+                validate_host_meter_response_bytes(escaped_key_body.as_bytes(), &[secret]),
+                Err(HostMeterFailureKind::BodyContainsSecret)
+            );
+            let inner = format!("{{\"s\":\"{escaped}\"}}");
+            let nested_d2 = serde_json::to_string(&json!({ "wrap": inner })).unwrap();
+            assert_eq!(
+                validate_host_meter_response_bytes(nested_d2.as_bytes(), &[secret]),
+                Err(HostMeterFailureKind::BodyContainsSecret)
+            );
+            let d4 = json!({"a": 1}).to_string();
+            let d3 = serde_json::to_string(&json!({"b": d4})).unwrap();
+            let d2 = serde_json::to_string(&json!({"c": d3})).unwrap();
+            let d1 = serde_json::to_string(&json!({"d": d2})).unwrap();
+            let d0 = serde_json::to_string(&json!({"e": d1})).unwrap();
+            assert_eq!(
+                validate_host_meter_response_bytes(d0.as_bytes(), &[secret]),
+                Err(HostMeterFailureKind::BodyContainsSecret)
+            );
+            assert_eq!(
+                validate_host_meter_response_bytes(b"{\"ok\":true}", &[]),
+                Err(HostMeterFailureKind::BodyContainsSecret)
+            );
+            assert_eq!(
+                validate_host_meter_response_bytes(b"{\"ok\":true}", &[""]),
+                Err(HostMeterFailureKind::BodyContainsSecret)
+            );
+            assert_eq!(
+                validate_host_meter_response_bytes(b"{not-json", &[secret]),
+                Err(HostMeterFailureKind::BodyNotJson)
+            );
+            assert!(validate_host_meter_response_bytes(b"{\"ok\":true}", &[secret]).is_ok());
+        }
+        let mut invalid_meter_bodies: Vec<String> = vec![
+            make_meter_json("meter-missing-dim", true, &capture.request_digest).to_string(),
+            make_meter_json("meter-bad-digest", false, &hash(b"wrong-req-digest")).to_string(),
+            {
+                let mut v = make_meter_json("meter-not-complete", false, &capture.request_digest);
+                v["complete_episode_root"] = json!(false);
+                v.to_string()
+            },
+            {
+                let mut v = make_meter_json("meter-bad-code", false, &capture.request_digest);
+                v["instrumentation_code_digest"] = json!(hash(b"wrong-meter-code"));
+                v.to_string()
+            },
+            {
+                let mut v = make_meter_json("meter-bad-schema", false, &capture.request_digest);
+                v["schema_version"] = json!("rsia.episode_resource_measurements.v0");
+                v.to_string()
+            },
+            {
+                let mut v = make_meter_json("meter-bad-episode", false, &capture.request_digest);
+                v["episode_id"] = json!("wrong-episode-id");
+                v.to_string()
+            },
+            {
+                let mut v = make_meter_json("meter-bad-root-id", false, &capture.request_digest);
+                v["root_budget_id"] = json!("wrong-root-budget-id");
+                v.to_string()
+            },
+            {
+                let mut v = make_meter_json("meter-bad-snap", false, &capture.request_digest);
+                v["root_snapshot_digest"] = json!(hash(b"wrong-root-snapshot-digest"));
+                v.to_string()
+            },
+            make_meter_json("bad id spaces", false, &capture.request_digest).to_string(),
+            format!(
+                "{{\"id\":\"dup-a\",\"id\":\"dup-b\",\"schema_version\":\"rsia.episode_resource_measurements.v1\",\"request_digest\":\"{}\",\"episode_id\":\"{}\",\"root_budget_id\":\"{}\",\"root_snapshot_digest\":\"{}\",\"complete_episode_root\":true,\"instrumentation_code_digest\":\"{}\",\"cpu_nanoseconds\":1,\"storage_byte_seconds\":2,\"retained_history_bytes\":3,\"human_nanoseconds\":4,\"gray_release_nanoseconds\":5}}",
+                capture.request_digest,
+                capture.request.episode_id,
+                capture.request.root_budget_id,
+                capture.request.root_snapshot_digest,
+                meter.instrumentation_code_digest,
+            ),
+        ];
+        for dim_field in [
+            "cpu_nanoseconds",
+            "storage_byte_seconds",
+            "retained_history_bytes",
+            "human_nanoseconds",
+        ] {
+            let mut v = make_meter_json("meter-missing-other-dim", false, &capture.request_digest);
+            v[dim_field] = Value::Null;
+            invalid_meter_bodies.push(v.to_string());
+        }
+        invalid_meter_bodies.push(format!(
+            "{{\"pad\":\"{}\"}}",
+            "x".repeat(HOST_METER_MAX_BODY_BYTES)
+        ));
+        for bad_body in invalid_meter_bodies {
+            let (res, raw) = send_wire_with(
+                service.clone(),
+                store.clone(),
+                host_peer.clone(),
+                host_secret,
+                FormalOperatorCommand::RecordCost {
+                    ticket_id: ticket_1.id.clone(),
+                    profile_registration_id: prof.id.clone(),
+                    meter_response_utf8: bad_body,
+                    client_code_digest: host.code_digest.clone(),
+                    client_workspace: host.host_workspace.clone(),
+                },
+            )
+            .await;
+            assert!(res.is_err());
+            if !raw.is_empty() {
+                assert_eq!(decode_framed_wire(&raw), json!({"status": "refused"}));
+            }
+        }
+        assert_eq!(store.verify_audit(&admin_ctx).await.unwrap(), audit_sealed);
+        assert_eq!(
+            dump_sqlite_all_tables(&db_path),
+            db_sealed,
+            "meter client failures and refused RecordCost inputs must perform zero persistent SQLite writes across all tables"
+        );
+
+        // PART 3: Recovery, happy RecordCost, Status, replay, idempotency conflict, Finalize.
+        let good_meter_body =
+            make_meter_json("meter-ok-1", false, &capture.request_digest).to_string();
+        let fetched_body = {
+            let (url, h) =
+                spawn_one_shot_http_server(200, good_meter_body.as_bytes().to_vec(), None).await;
+            let s = fetch_host_meter_response_for_test(
+                &ticket_1.id,
+                &capture,
+                &url,
+                std::time::Duration::from_secs(2),
+                Some(meter_secret),
+                &forbidden,
+                1008,
+            )
+            .await
+            .unwrap();
+            let _ = h.await;
+            s
+        };
+        assert_eq!(fetched_body, good_meter_body);
+
+        let rec_resp: RecordCostResponse = {
+            let (res, _) = send_wire_with(
+                service.clone(),
+                store.clone(),
+                host_peer.clone(),
+                host_secret,
+                FormalOperatorCommand::RecordCost {
+                    ticket_id: ticket_1.id.clone(),
+                    profile_registration_id: prof.id.clone(),
+                    meter_response_utf8: fetched_body.clone(),
+                    client_code_digest: host.code_digest.clone(),
+                    client_workspace: host.host_workspace.clone(),
+                },
+            )
+            .await;
+            let r: RecordCostResponse = serde_json::from_value(res.unwrap()).unwrap();
+            r.validate_shape().unwrap();
+            r
+        };
+        assert_eq!(
+            rec_resp.episode_cost_id,
+            format!("formal-cost-{}", ticket_1.id)
+        );
+        assert_eq!(
+            rec_resp.measurement_source_ids,
+            vec![
+                format!("formal-meter-{}-cpu", ticket_1.id),
+                format!("formal-meter-{}-storage", ticket_1.id),
+                format!("formal-meter-{}-history", ticket_1.id),
+                format!("formal-meter-{}-human", ticket_1.id),
+                format!("formal-meter-{}-gray_release", ticket_1.id),
+            ]
+        );
+        {
+            let mut s = store.session().await.unwrap();
+            let cost: EpisodeCostRecord = attested_read(
+                &mut s,
+                &admin_ctx,
+                "artifact",
+                &rec_resp.episode_cost_id,
+                Role::Host,
+            )
+            .await
+            .unwrap();
+            assert_eq!(cost.observed_by, set.host.actor);
+            assert_eq!(cost.observed_pid, 92004);
+            assert_eq!(cost.observed_uid, set.host.uid);
+            assert_eq!(cost.profile_registration_id, prof.id);
+        }
+        {
+            let (st_res, _) = send_wire_with(
+                service.clone(),
+                store.clone(),
+                host_peer.clone(),
+                host_secret,
+                FormalOperatorCommand::Status {
+                    ticket_id: Some(ticket_1.id.clone()),
+                    pointer_profile_id: None,
+                },
+            )
+            .await;
+            let st: StatusResponse = serde_json::from_value(st_res.unwrap()).unwrap();
+            let tv = st.ticket.unwrap();
+            assert_eq!(tv.lifecycle, TicketLifecycle::ReadyForFinal);
+            assert!(tv.root_sealed);
+            assert!(tv.cost_recorded);
+        }
+        let audit_after_cost = store.verify_audit(&admin_ctx).await.unwrap();
+        let db_after_cost = dump_sqlite_all_tables(&db_path);
+        {
+            let (res, _) = send_wire_with(
+                service.clone(),
+                store.clone(),
+                host_peer.clone(),
+                host_secret,
+                FormalOperatorCommand::RecordCost {
+                    ticket_id: ticket_1.id.clone(),
+                    profile_registration_id: prof.id.clone(),
+                    meter_response_utf8: fetched_body.clone(),
+                    client_code_digest: host.code_digest.clone(),
+                    client_workspace: host.host_workspace.clone(),
+                },
+            )
+            .await;
+            let replay: RecordCostResponse = serde_json::from_value(res.unwrap()).unwrap();
+            assert_eq!(replay, rec_resp);
+            assert_eq!(
+                store.verify_audit(&admin_ctx).await.unwrap(),
+                audit_after_cost
+            );
+            assert_eq!(dump_sqlite_all_tables(&db_path), db_after_cost);
+        }
+        {
+            let other_body =
+                make_meter_json("meter-ok-different", false, &capture.request_digest).to_string();
+            let (res, raw) = send_wire_with(
+                service.clone(),
+                store.clone(),
+                host_peer.clone(),
+                host_secret,
+                FormalOperatorCommand::RecordCost {
+                    ticket_id: ticket_1.id.clone(),
+                    profile_registration_id: prof.id.clone(),
+                    meter_response_utf8: other_body,
+                    client_code_digest: host.code_digest.clone(),
+                    client_workspace: host.host_workspace.clone(),
+                },
+            )
+            .await;
+            assert!(res.is_err());
+            assert_eq!(
+                decode_framed_wire(&raw)["error"]["code"],
+                "formal_idempotency_conflict"
+            );
+            assert_eq!(
+                store.verify_audit(&admin_ctx).await.unwrap(),
+                audit_after_cost
+            );
+            assert_eq!(dump_sqlite_all_tables(&db_path), db_after_cost);
+        }
+        {
+            let (res, raw) = send_wire_with(
+                service.clone(),
+                store.clone(),
+                host_peer.clone(),
+                host_secret,
+                FormalOperatorCommand::RecordCost {
+                    ticket_id: ticket_1.id.clone(),
+                    profile_registration_id: "other-profile-id".into(),
+                    meter_response_utf8: fetched_body.clone(),
+                    client_code_digest: host.code_digest.clone(),
+                    client_workspace: host.host_workspace.clone(),
+                },
+            )
+            .await;
+            assert!(res.is_err());
+            assert_eq!(
+                decode_framed_wire(&raw)["error"]["code"],
+                "formal_idempotency_conflict"
+            );
+            assert_eq!(
+                store.verify_audit(&admin_ctx).await.unwrap(),
+                audit_after_cost
+            );
+            assert_eq!(dump_sqlite_all_tables(&db_path), db_after_cost);
+        }
+        // RecordCost replay must still enforce host peer PID checks before returning cached result (plan2:D-113).
+        {
+            let db_before_replay_pid = dump_sqlite_all_tables(&db_path);
+            for bad_pid in [0u32, std::process::id()] {
+                let (res, raw) = send_wire_with(
+                    service.clone(),
+                    store.clone(),
+                    peer_for(set.host.uid, bad_pid),
+                    host_secret,
+                    FormalOperatorCommand::RecordCost {
+                        ticket_id: ticket_1.id.clone(),
+                        profile_registration_id: prof.id.clone(),
+                        meter_response_utf8: fetched_body.clone(),
+                        client_code_digest: host.code_digest.clone(),
+                        client_workspace: host.host_workspace.clone(),
+                    },
+                )
+                .await;
+                assert!(
+                    matches!(res, Err(Error::Forbidden)),
+                    "RecordCost replay with host peer_pid={bad_pid} must fail Forbidden, got {res:?}"
+                );
+                if bad_pid == 0 {
+                    assert!(
+                        raw.is_empty(),
+                        "wire pre-auth peer_pid=0 must close silently with 0 bytes, got {} bytes",
+                        raw.len()
+                    );
+                } else {
+                    assert_eq!(
+                        decode_framed_wire(&raw),
+                        json!({"status": "refused"}),
+                        "RecordCost replay with host peer_pid={bad_pid} must return bare refusal"
+                    );
+                }
+                assert_eq!(
+                    dump_sqlite_all_tables(&db_path),
+                    db_before_replay_pid,
+                    "refused RecordCost replay with bad host peer_pid must perform zero writes"
+                );
+            }
+        }
+        {
+            let finalize_cap = OperatorCredential {
+                namespace: "n".into(),
+                role: Role::Evaluator,
+                actor: set.grader.actor.clone(),
+                operation: "finalize".into(),
+                request_digest: hash(b"finalize-crc-1"),
+                host_digest: fingerprint(&loaded).unwrap(),
+                principals: set.clone(),
+                peer: grader_peer.clone(),
+                authority: crate::executor::ObservedProcessIdentity {
+                    pid: std::process::id(),
+                    uid: self_uid,
+                    executable_digest: exe_digest.clone(),
+                    workspace: cwd_str.clone(),
+                },
+                client_self_report: None,
+                v3_serving_host: true,
+            };
+            let formal = OPERATOR_CREDENTIAL
+                .scope(finalize_cap, async {
+                    crate::streaming_evaluator::IndependentEvaluationControl::finalize_complete(
+                        &grader_ctx,
+                        &store,
+                        &ticket_1.id,
+                        evo_core::now().unwrap(),
+                    )
+                    .await
+                })
+                .await
+                .unwrap();
+            assert!(matches!(
+                formal,
+                crate::streaming_evaluator::FormalEvaluationV2::CompleteBatch { .. }
+            ));
+        }
+        let audit_after_finalize = store.verify_audit(&admin_ctx).await.unwrap();
+        {
+            let (res, _) = send_wire_with(
+                service.clone(),
+                store.clone(),
+                host_peer.clone(),
+                host_secret,
+                FormalOperatorCommand::RecordCost {
+                    ticket_id: ticket_1.id.clone(),
+                    profile_registration_id: prof.id.clone(),
+                    meter_response_utf8: fetched_body.clone(),
+                    client_code_digest: host.code_digest.clone(),
+                    client_workspace: host.host_workspace.clone(),
+                },
+            )
+            .await;
+            let replay: RecordCostResponse = serde_json::from_value(res.unwrap()).unwrap();
+            assert_eq!(replay, rec_resp);
+            assert_eq!(
+                store.verify_audit(&admin_ctx).await.unwrap(),
+                audit_after_finalize
+            );
+        }
+        // CaptureCost has no replay bypass: CompleteBatch ticket returns formal_state_conflict(complete_batch).
+        {
+            let (res, raw) = send_wire_with(
+                service.clone(),
+                store.clone(),
+                host_peer.clone(),
+                host_secret,
+                FormalOperatorCommand::CaptureCost {
+                    ticket_id: ticket_1.id.clone(),
+                    profile_registration_id: prof.id.clone(),
+                    client_code_digest: host.code_digest.clone(),
+                    client_workspace: host.host_workspace.clone(),
+                },
+            )
+            .await;
+            assert!(res.is_err());
+            assert_eq!(
+                decode_framed_wire(&raw)["error"]["code"],
+                "formal_state_conflict"
+            );
+            assert_eq!(
+                decode_framed_wire(&raw)["error"]["details"]["state"],
+                "complete_batch"
+            );
+            assert_eq!(
+                store.verify_audit(&admin_ctx).await.unwrap(),
+                audit_after_finalize
+            );
+        }
+
+        // PART 3.5: RecordCost replay must verify Role::Host content witnesses on both
+        // EpisodeCostRecord and all 5 ResourceMeasurementRecord artifacts (plan2:D-113).
+        {
+            let (cid_wit, bundle_wit, sbr_wit) = stage_candidate(
+                hash(b"cand-crc-wit"),
+                "capture record cost witness candidate skill",
+                "job-crc-wit",
+            )
+            .await;
+            let (ticket_wit, ctrl_wit) = make_ticket(
+                "crcwit",
+                "scope-crc-wit",
+                "ctrl-crc-wit",
+                &cid_wit,
+                &bundle_wit.digest,
+                &sbr_wit.baseline_bundle_digest,
+            )
+            .await;
+            let wit_body =
+                make_meter_json("meter-wit-1", false, &capture.request_digest).to_string();
+            let wit_body_digest = hash(wit_body.as_bytes());
+            let wit_cost_id = format!("formal-cost-{}", ticket_wit.id);
+            let wit_meter_digest = fingerprint(&meter).unwrap();
+            let mut wit_records = Vec::new();
+            let mut wit_sources = Vec::new();
+            for (dim, unit, amount) in [
+                ("cpu", "nanoseconds", 1_000u64),
+                ("storage", "byte_seconds", 2_000u64),
+                ("history", "bytes", 3_000u64),
+                ("human", "nanoseconds", 4_000u64),
+                ("gray_release", "nanoseconds", 5_000u64),
+            ] {
+                let rec = ResourceMeasurementRecord {
+                    id: format!("formal-meter-{}-{dim}", ticket_wit.id),
+                    schema_version: "rsia.trusted_resource_meter.v1".into(),
+                    episode_id: ctrl_wit.attempt_id.clone(),
+                    ticket_id: ticket_wit.id.clone(),
+                    billing_scope: ctrl_wit.billing_scope.clone(),
+                    root_snapshot_digest: capture.request.root_snapshot_digest.clone(),
+                    host_registration_id: host.id.clone(),
+                    meter_registration_id: meter.id.clone(),
+                    meter_registration_digest: wit_meter_digest.clone(),
+                    observed_pid: 92004,
+                    observed_uid: set.host.uid,
+                    dimension: dim.into(),
+                    unit: unit.into(),
+                    amount,
+                    response_digest: wit_body_digest.clone(),
+                    response_utf8: wit_body.clone(),
+                    request_digest: capture.request_digest.clone(),
+                };
+                wit_sources.push(TypedContentRef {
+                    kind: "artifact".into(),
+                    id: rec.id.clone(),
+                    schema_version: rec.schema_version.clone(),
+                    content_digest: content_digest(&rec).unwrap(),
+                });
+                wit_records.push(rec);
+            }
+            let wit_cost = EpisodeCostRecord {
+                id: wit_cost_id.clone(),
+                schema_version: "rsia.complete_episode_cost.v1".into(),
+                ticket_id: ticket_wit.id.clone(),
+                profile_registration_id: prof.id.clone(),
+                measurements: CompleteEpisodeCostMeasurements {
+                    episode_id: ctrl_wit.attempt_id.clone(),
+                    cpu_nanoseconds: Some(1_000),
+                    storage_byte_seconds: Some(2_000),
+                    retained_history_bytes: Some(3_000),
+                    human_nanoseconds: Some(4_000),
+                    gray_release_nanoseconds: Some(5_000),
+                    measurement_sources: wit_sources.iter().map(|r| r.id.clone()).collect(),
+                },
+                measurement_sources: wit_sources.clone(),
+                observed_by: set.host.actor.clone(),
+                observed_pid: 92004,
+                observed_uid: set.host.uid,
+            };
+            // (a) All 5 meter records carry genuine Role::Host witnesses while
+            // EpisodeCostRecord has ONLY a wrong-role Admin witness -> must refuse
+            // so the EpisodeCostRecord Role::Host witness check is isolated (plan2:D-113).
+            {
+                let mut s = store.session().await.unwrap();
+                for rec in &wit_records {
+                    s.put(&host_ctx, "artifact", &rec.id, &rec.schema_version, rec)
+                        .await
+                        .unwrap();
+                    attest_content(&mut s, &host_ctx, "artifact", &rec.id, rec)
+                        .await
+                        .unwrap();
+                }
+                s.put(
+                    &host_ctx,
+                    "artifact",
+                    &wit_cost.id,
+                    &wit_cost.schema_version,
+                    &wit_cost,
+                )
+                .await
+                .unwrap();
+                attest_content(&mut s, &admin_ctx, "artifact", &wit_cost.id, &wit_cost)
+                    .await
+                    .unwrap();
+                s.commit().await.unwrap();
+            }
+            let db_wit_a = dump_sqlite_all_tables(&db_path);
+            {
+                let (res, raw) = send_wire_with(
+                    service.clone(),
+                    store.clone(),
+                    host_peer.clone(),
+                    host_secret,
+                    FormalOperatorCommand::RecordCost {
+                        ticket_id: ticket_wit.id.clone(),
+                        profile_registration_id: prof.id.clone(),
+                        meter_response_utf8: wit_body.clone(),
+                        client_code_digest: host.code_digest.clone(),
+                        client_workspace: host.host_workspace.clone(),
+                    },
+                )
+                .await;
+                assert!(res.is_err());
+                assert_eq!(decode_framed_wire(&raw), json!({"status": "refused"}));
+                assert_eq!(dump_sqlite_all_tables(&db_path), db_wit_a);
+            }
+
+            // (b) Separate Reserved ticket where EpisodeCostRecord + 4 meter records
+            // carry genuine Role::Host witnesses, while the 5th meter record (gray_release)
+            // has only a wrong-role Admin witness -> must refuse with zero writes.
+            let (cid_wit2, bundle_wit2, sbr_wit2) = stage_candidate(
+                hash(b"cand-crc-wit2"),
+                "capture record cost second witness candidate skill",
+                "job-crc-wit2",
+            )
+            .await;
+            let (ticket_wit2, ctrl_wit2) = make_ticket(
+                "crcwit2",
+                "scope-crc-wit2",
+                "ctrl-crc-wit2",
+                &cid_wit2,
+                &bundle_wit2.digest,
+                &sbr_wit2.baseline_bundle_digest,
+            )
+            .await;
+            let wit2_cost_id = format!("formal-cost-{}", ticket_wit2.id);
+            let mut wit2_records = Vec::new();
+            let mut wit2_sources = Vec::new();
+            for (dim, unit, amount) in [
+                ("cpu", "nanoseconds", 1_000u64),
+                ("storage", "byte_seconds", 2_000u64),
+                ("history", "bytes", 3_000u64),
+                ("human", "nanoseconds", 4_000u64),
+                ("gray_release", "nanoseconds", 5_000u64),
+            ] {
+                let rec = ResourceMeasurementRecord {
+                    id: format!("formal-meter-{}-{dim}", ticket_wit2.id),
+                    schema_version: "rsia.trusted_resource_meter.v1".into(),
+                    episode_id: ctrl_wit2.attempt_id.clone(),
+                    ticket_id: ticket_wit2.id.clone(),
+                    billing_scope: ctrl_wit2.billing_scope.clone(),
+                    root_snapshot_digest: capture.request.root_snapshot_digest.clone(),
+                    host_registration_id: host.id.clone(),
+                    meter_registration_id: meter.id.clone(),
+                    meter_registration_digest: wit_meter_digest.clone(),
+                    observed_pid: 92004,
+                    observed_uid: set.host.uid,
+                    dimension: dim.into(),
+                    unit: unit.into(),
+                    amount,
+                    response_digest: wit_body_digest.clone(),
+                    response_utf8: wit_body.clone(),
+                    request_digest: capture.request_digest.clone(),
+                };
+                wit2_sources.push(TypedContentRef {
+                    kind: "artifact".into(),
+                    id: rec.id.clone(),
+                    schema_version: rec.schema_version.clone(),
+                    content_digest: content_digest(&rec).unwrap(),
+                });
+                wit2_records.push(rec);
+            }
+            let wit2_cost = EpisodeCostRecord {
+                id: wit2_cost_id.clone(),
+                schema_version: "rsia.complete_episode_cost.v1".into(),
+                ticket_id: ticket_wit2.id.clone(),
+                profile_registration_id: prof.id.clone(),
+                measurements: CompleteEpisodeCostMeasurements {
+                    episode_id: ctrl_wit2.attempt_id.clone(),
+                    cpu_nanoseconds: Some(1_000),
+                    storage_byte_seconds: Some(2_000),
+                    retained_history_bytes: Some(3_000),
+                    human_nanoseconds: Some(4_000),
+                    gray_release_nanoseconds: Some(5_000),
+                    measurement_sources: wit2_sources.iter().map(|r| r.id.clone()).collect(),
+                },
+                measurement_sources: wit2_sources.clone(),
+                observed_by: set.host.actor.clone(),
+                observed_pid: 92004,
+                observed_uid: set.host.uid,
+            };
+            {
+                let mut s = store.session().await.unwrap();
+                for rec in &wit2_records {
+                    s.put(&host_ctx, "artifact", &rec.id, &rec.schema_version, rec)
+                        .await
+                        .unwrap();
+                }
+                s.put(
+                    &host_ctx,
+                    "artifact",
+                    &wit2_cost.id,
+                    &wit2_cost.schema_version,
+                    &wit2_cost,
+                )
+                .await
+                .unwrap();
+                attest_content(&mut s, &host_ctx, "artifact", &wit2_cost.id, &wit2_cost)
+                    .await
+                    .unwrap();
+                for rec in &wit2_records[..4] {
+                    attest_content(&mut s, &host_ctx, "artifact", &rec.id, rec)
+                        .await
+                        .unwrap();
+                }
+                attest_content(
+                    &mut s,
+                    &admin_ctx,
+                    "artifact",
+                    &wit2_records[4].id,
+                    &wit2_records[4],
+                )
+                .await
+                .unwrap();
+                s.commit().await.unwrap();
+            }
+            let db_wit_b = dump_sqlite_all_tables(&db_path);
+            {
+                let (res, raw) = send_wire_with(
+                    service.clone(),
+                    store.clone(),
+                    host_peer.clone(),
+                    host_secret,
+                    FormalOperatorCommand::RecordCost {
+                        ticket_id: ticket_wit2.id.clone(),
+                        profile_registration_id: prof.id.clone(),
+                        meter_response_utf8: wit_body.clone(),
+                        client_code_digest: host.code_digest.clone(),
+                        client_workspace: host.host_workspace.clone(),
+                    },
+                )
+                .await;
+                assert!(res.is_err());
+                assert_eq!(decode_framed_wire(&raw), json!({"status": "refused"}));
+                assert_eq!(dump_sqlite_all_tables(&db_path), db_wit_b);
+            }
+            // (c) Adding genuine Role::Host witness on the 5th meter record unlocks zero-write replay.
+            {
+                let mut s = store.session().await.unwrap();
+                attest_content(
+                    &mut s,
+                    &host_ctx,
+                    "artifact",
+                    &wit2_records[4].id,
+                    &wit2_records[4],
+                )
+                .await
+                .unwrap();
+                s.commit().await.unwrap();
+            }
+            let db_wit_c = dump_sqlite_all_tables(&db_path);
+            {
+                let (res, _) = send_wire_with(
+                    service.clone(),
+                    store.clone(),
+                    host_peer.clone(),
+                    host_secret,
+                    FormalOperatorCommand::RecordCost {
+                        ticket_id: ticket_wit2.id.clone(),
+                        profile_registration_id: prof.id.clone(),
+                        meter_response_utf8: wit_body.clone(),
+                        client_code_digest: host.code_digest.clone(),
+                        client_workspace: host.host_workspace.clone(),
+                    },
+                )
+                .await;
+                let replay: RecordCostResponse = serde_json::from_value(res.unwrap()).unwrap();
+                assert_eq!(replay.episode_cost_id, wit2_cost_id);
+                assert_eq!(
+                    replay.measurement_source_ids,
+                    wit2_sources
+                        .iter()
+                        .map(|r| r.id.clone())
+                        .collect::<Vec<_>>()
+                );
+                assert_eq!(dump_sqlite_all_tables(&db_path), db_wit_c);
+            }
+        }
+
+        // PART 3.6: Incomplete root budget seal (monetary_complete == false / non-empty
+        // unresolved) must be refused by BOTH CaptureCost and RecordCost as
+        // formal_state_conflict(seal_missing) with zero writes (plan2:D-113).
+        {
+            let (cid_inc, bundle_inc, sbr_inc) = stage_candidate(
+                hash(b"cand-crc-incomp"),
+                "capture record cost incomplete seal candidate skill",
+                "job-crc-incomp",
+            )
+            .await;
+            let (ticket_inc, ctrl_inc) = make_ticket(
+                "crcinc",
+                "scope-crc-incomp",
+                "ctrl-crc-incomp",
+                &cid_inc,
+                &bundle_inc.digest,
+                &sbr_inc.baseline_bundle_digest,
+            )
+            .await;
+            drive_to_ready(&ticket_inc, "crcinc", false).await;
+            let inc_call_id = "sibling-unres-crc-incomp";
+            let inc_input_digest = hash(b"sibling-unres-crc-incomp");
+            let inc_now = evo_core::now().unwrap();
+            let (inc_fence, inc_disp_id) = {
+                let mut s = store.session().await.unwrap();
+                let witness = StagePlanAttribution::E05Ticket(E05TicketWitness {
+                    ticket_kind: crate::streaming_evaluator::TICKET_KIND.into(),
+                    ticket_id: ticket_inc.id.clone(),
+                    ticket_storage_id: crate::streaming_evaluator::storage_id(
+                        crate::streaming_evaluator::TICKET_KIND,
+                        &ticket_inc.id,
+                    )
+                    .unwrap(),
+                    ticket_digest: stored_formal_ticket_digest(&mut s, &host_ctx, &ticket_inc.id)
+                        .await
+                        .unwrap(),
+                });
+                let resv = BudgetCallReservation {
+                    billing_scope: ctrl_inc.billing_scope.clone(),
+                    call_id: inc_call_id.into(),
+                    dispatch_group_id: "sibling-group-crc-incomp".into(),
+                    stage: BudgetStage::TaskExecution,
+                    actual_input_digest: inc_input_digest.clone(),
+                    request_artifact: Some(
+                        BudgetArtifact::from_serializable(
+                            "rsia.test_request.v1",
+                            &json!({"call_id": inc_call_id}),
+                        )
+                        .unwrap(),
+                    ),
+                    max_cost_micros: 10,
+                    lease_token: "tok-crc-incomp-unres".into(),
+                    lease_until: inc_now + 3_600,
+                    now: inc_now,
+                };
+                let call = s
+                    .reserve_budget_call_with_stage_plan_typed(
+                        &host_ctx,
+                        &resv,
+                        &[src_1_id.to_owned()],
+                        &witness,
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let fence = BudgetCallFence {
+                    billing_scope: ctrl_inc.billing_scope.clone(),
+                    call_id: inc_call_id.into(),
+                    actual_input_digest: inc_input_digest,
+                    lease_token: call.lease_token.clone(),
+                    lease_epoch: call.lease_epoch,
+                    now: inc_now,
+                };
+                let disp = s.begin_budget_dispatch(&host_ctx, &fence).await.unwrap();
+                s.commit().await.unwrap();
+                (fence, disp.call.dispatch_id.unwrap())
+            };
+            store
+                .mark_budget_call_uncertain(&host_ctx, &inc_fence, "transport_lost")
+                .await
+                .unwrap();
+            store
+                .close_budget_call_execution(
+                    &host_ctx,
+                    &ctrl_inc.billing_scope,
+                    inc_call_id,
+                    &inc_disp_id,
+                    "transport_lost",
+                    inc_now,
+                )
+                .await
+                .unwrap();
+            {
+                let mut s = store.session().await.unwrap();
+                s.stop_dispatch_group(
+                    &admin_ctx,
+                    &ctrl_inc.billing_scope,
+                    &ticket_inc.id,
+                    "stop-for-incomplete-seal-fixture",
+                    inc_now,
+                )
+                .await
+                .unwrap();
+                let ev = s
+                    .seal_root_budget(
+                        &admin_ctx,
+                        &ctrl_inc.billing_scope,
+                        "incomplete-seal-fixture",
+                        inc_now,
+                    )
+                    .await
+                    .unwrap();
+                assert!(
+                    !ev.monetary_complete && !ev.unresolved.is_empty(),
+                    "fixture must produce an incomplete root seal, got {ev:?}"
+                );
+                s.commit().await.unwrap();
+            }
+            let db_before_incomp = dump_sqlite_all_tables(&db_path);
+            for cmd in [
+                FormalOperatorCommand::CaptureCost {
+                    ticket_id: ticket_inc.id.clone(),
+                    profile_registration_id: prof.id.clone(),
+                    client_code_digest: host.code_digest.clone(),
+                    client_workspace: host.host_workspace.clone(),
+                },
+                FormalOperatorCommand::RecordCost {
+                    ticket_id: ticket_inc.id.clone(),
+                    profile_registration_id: prof.id.clone(),
+                    meter_response_utf8: good_meter_body.clone(),
+                    client_code_digest: host.code_digest.clone(),
+                    client_workspace: host.host_workspace.clone(),
+                },
+            ] {
+                let (res, raw) = send_wire_with(
+                    service.clone(),
+                    store.clone(),
+                    host_peer.clone(),
+                    host_secret,
+                    cmd,
+                )
+                .await;
+                assert!(res.is_err());
+                let decoded = decode_framed_wire(&raw);
+                assert_eq!(decoded["error"]["code"], "formal_state_conflict");
+                assert_eq!(decoded["error"]["details"]["state"], "seal_missing");
+                assert_eq!(dump_sqlite_all_tables(&db_path), db_before_incomp);
+            }
+        }
+
+        // PART 4: Meter reregistration after seal -> registration_stale (0 writes, 0 ledger events)
+        // + Check 1 registration_not_latest (including missing ticket_id).
+        let (cid_2, bundle_2, sbr_resp_2) = stage_candidate(
+            hash(b"cand-crc-2"),
+            "capture record cost second candidate skill",
+            "job-crc-2",
+        )
+        .await;
+        let (ticket_2, ctrl_2) = make_ticket(
+            "crc2",
+            "scope-crc-2",
+            "ctrl-crc-2",
+            &cid_2,
+            &bundle_2.digest,
+            &sbr_resp_2.baseline_bundle_digest,
+        )
+        .await;
+        drive_to_ready(&ticket_2, "crc2", false).await;
+        {
+            let (res, _) = send_wire_with(
+                service.clone(),
+                store.clone(),
+                admin_peer.clone(),
+                admin_secret,
+                FormalOperatorCommand::SealBudget {
+                    ticket_id: ticket_2.id.clone(),
+                    reason: "seal before meter reregistration".into(),
+                },
+            )
+            .await;
+            res.unwrap();
+        }
+        let ledger_before_rereg = {
+            let mut s = store.session().await.unwrap();
+            s.sealed_root_budget_evidence(&admin_ctx, &ctrl_2.billing_scope)
+                .await
+                .unwrap()
+                .unwrap()
+                .ledger_event_count
+        };
+        let mut meter_v2 = meter.clone();
+        meter_v2.id = "meter-crc-2".into();
+        meter_v2.instrumentation_code_digest = hash(b"meter-code-crc-2");
+        {
+            let (res, _) = send_wire_with(
+                service.clone(),
+                store.clone(),
+                admin_peer.clone(),
+                admin_secret,
+                FormalOperatorCommand::RegisterMeter {
+                    meter: Box::new(meter_v2.clone()),
+                },
+            )
+            .await;
+            res.unwrap();
+        }
+        let mut prof_v2 = prof.clone();
+        prof_v2.version = 2;
+        prof_v2.resource_instrumentation_id = Some(meter_v2.id.clone());
+        prof_v2.id = prof_v2.recompute_id().unwrap();
+        {
+            let (res, _) = send_wire_with(
+                service.clone(),
+                store.clone(),
+                admin_peer.clone(),
+                admin_secret,
+                FormalOperatorCommand::FreezeProfileComplete {
+                    profile: Box::new(prof_v2.clone()),
+                },
+            )
+            .await;
+            res.unwrap();
+        }
+        let audit_after_v2 = store.verify_audit(&admin_ctx).await.unwrap();
+        for cmd in [
+            FormalOperatorCommand::CaptureCost {
+                ticket_id: ticket_2.id.clone(),
+                profile_registration_id: prof.id.clone(),
+                client_code_digest: host.code_digest.clone(),
+                client_workspace: host.host_workspace.clone(),
+            },
+            FormalOperatorCommand::RecordCost {
+                ticket_id: ticket_2.id.clone(),
+                profile_registration_id: prof.id.clone(),
+                meter_response_utf8: "{}".into(),
+                client_code_digest: host.code_digest.clone(),
+                client_workspace: host.host_workspace.clone(),
+            },
+            // Check 2 (registration_stale) must precede RecordCost replay on already-recorded ticket_1.
+            FormalOperatorCommand::RecordCost {
+                ticket_id: ticket_1.id.clone(),
+                profile_registration_id: prof.id.clone(),
+                meter_response_utf8: fetched_body.clone(),
+                client_code_digest: host.code_digest.clone(),
+                client_workspace: host.host_workspace.clone(),
+            },
+        ] {
+            let (res, raw) = send_wire_with(
+                service.clone(),
+                store.clone(),
+                host_peer.clone(),
+                host_secret,
+                cmd,
+            )
+            .await;
+            assert!(res.is_err());
+            assert_eq!(
+                decode_framed_wire(&raw)["error"]["details"]["state"],
+                "registration_stale"
+            );
+        }
+        assert_eq!(
+            store.verify_audit(&admin_ctx).await.unwrap(),
+            audit_after_v2
+        );
+        let ledger_after_rereg = {
+            let mut s = store.session().await.unwrap();
+            s.sealed_root_budget_evidence(&admin_ctx, &ctrl_2.billing_scope)
+                .await
+                .unwrap()
+                .unwrap()
+                .ledger_event_count
+        };
+        assert_eq!(ledger_after_rereg, ledger_before_rereg);
+
+        {
+            let mut host_v3 = host.clone();
+            host_v3.host_version = "2.0.0-crc".into();
+            host_v3.snapshot.host_version = "2.0.0-crc".into();
+            host_v3.id = host_v3.recompute_id().unwrap();
+            let mut set_v3 = set.clone();
+            set_v3.host_registration_id = host_v3.id.clone();
+            set_v3.id = format!("formal-principals-{}", host_v3.id);
+            let loaded_v3: LoadedRegisteredFormalHost =
+                serde_json::from_value(serde_json::to_value(&host_v3).unwrap()).unwrap();
+            let mut prov_v3_cfg = prov.parameters_v2();
+            prov_v3_cfg.id = "prov-crc-v3-2".into();
+            prov_v3_cfg.host_registration_id = host_v3.id.clone();
+            let prov_v3 = RegisteredExternalProviderV3::from_configuration(prov_v3_cfg).unwrap();
+            let mut meter_v3 = meter.clone();
+            meter_v3.id = "meter-crc-3".into();
+            meter_v3.host_registration_id = host_v3.id.clone();
+            crate::boxed(|| {
+                seed_v3_host_store(
+                    &store,
+                    &admin_ctx,
+                    &host_v3,
+                    &loaded_v3,
+                    &set_v3,
+                    Some(&prov_v3),
+                    Some(&meter_v3),
+                    self_uid,
+                    &exe_digest,
+                    &cwd_str,
+                )
+            })
+            .await;
+            let svc_v3 =
+                std::sync::Arc::new(PrincipalAuthorityService::new(loaded_v3, set_v3).unwrap());
+            let mut prof_v3 = prof_v2.clone();
+            prof_v3.version = 3;
+            prof_v3.host_registration_id = host_v3.id.clone();
+            prof_v3.provider_registration_id = prov_v3.id.clone();
+            prof_v3.resource_instrumentation_id = Some(meter_v3.id.clone());
+            prof_v3.system_snapshot = host_v3.snapshot.clone();
+            prof_v3.environment_digest = host_v3
+                .snapshot
+                .environment_digest(&host_v3.capabilities)
+                .unwrap();
+            prof_v3.id = prof_v3.recompute_id().unwrap();
+            let (res, _) = send_wire_with(
+                svc_v3,
+                store.clone(),
+                admin_peer.clone(),
+                admin_secret,
+                FormalOperatorCommand::FreezeProfileComplete {
+                    profile: Box::new(prof_v3),
+                },
+            )
+            .await;
+            res.unwrap();
+            let audit_after_v3 = store.verify_audit(&admin_ctx).await.unwrap();
+            for cmd in [
+                FormalOperatorCommand::CaptureCost {
+                    ticket_id: "ticket-missing-crc".into(),
+                    profile_registration_id: prof.id.clone(),
+                    client_code_digest: host.code_digest.clone(),
+                    client_workspace: host.host_workspace.clone(),
+                },
+                FormalOperatorCommand::RecordCost {
+                    ticket_id: "ticket-missing-crc".into(),
+                    profile_registration_id: prof.id.clone(),
+                    meter_response_utf8: "{}".into(),
+                    client_code_digest: host.code_digest.clone(),
+                    client_workspace: host.host_workspace.clone(),
+                },
+            ] {
+                let (res, raw) = send_wire_with(
+                    service.clone(),
+                    store.clone(),
+                    host_peer.clone(),
+                    host_secret,
+                    cmd,
+                )
+                .await;
+                assert!(res.is_err());
+                assert_eq!(
+                    decode_framed_wire(&raw)["error"]["details"]["state"],
+                    "registration_not_latest"
+                );
+            }
+            assert_eq!(
+                store.verify_audit(&admin_ctx).await.unwrap(),
+                audit_after_v3
+            );
+        }
+
+        // PART 5: V2 host invariance (CaptureCost & RecordCost refused uncoded, 0 writes).
+        let v2_store = Store::open(&cwd.join("crc-v2.sqlite3")).await.unwrap();
+        let mut v2_set = RegisteredPrincipalSet {
+            id: String::new(),
+            schema_version: PRINCIPALS_SCHEMA.into(),
+            namespace: "n".into(),
+            host_registration_id: String::new(),
+            version: 1,
+            host: principal(
+                self_uid + 95,
+                "host-crc-v2",
+                "host-secret-crc-v2-32bytes-00001",
+            ),
+            grader: principal(self_uid, "grader-crc-v2", V2_GRADER_SECRET),
+            administrator: principal(
+                self_uid + 96,
+                "admin-crc-v2",
+                "admin-secret-crc-v2-32bytes-0001",
+            ),
+            worker: principal(
+                self_uid + 97,
+                "worker-crc-v2",
+                "worker-secret-crc-v2-32bytes-001",
+            ),
+        };
+        let mut v2_host = RegisteredFormalHostV2 {
+            id: String::new(),
+            schema_version: HOST_SCHEMA_V2.into(),
+            namespace: "n".into(),
+            host_id: snapshot.host_id.clone(),
+            host_version: snapshot.host_version.clone(),
+            code_digest: hash(b"host-code-crc-v2"),
+            grader_code_digest: exe_digest,
+            host_uid: v2_set.host.uid,
+            grader_uid: v2_set.grader.uid,
+            administrator_uid: v2_set.administrator.uid,
+            host_workspace: "/opt/rsia/host-crc-v2".into(),
+            grader_workspace: cwd_str,
+            grader_credential_environment_key: V2_GRADER_KEY.into(),
+            host_principal: v2_set.host.principal.clone(),
+            grader_principal: v2_set.grader.principal.clone(),
+            administrator_principal: v2_set.administrator.principal.clone(),
+            worker_principal: v2_set.worker.principal.clone(),
+            credential_binding_digest: hash(b"placeholder"),
+            isolated_workspace_digest: hash(b"host-ws-crc-v2"),
+            grader_workspace_digest: hash(b"grader-ws-crc-v2"),
+            snapshot,
+            capabilities: caps,
+            host_surface_digest: hash(b"surface-crc-v2"),
+            adapter_digest: hash(b"adapter-crc-v2"),
+            authorized_by: v2_set.administrator.actor.clone(),
+        };
+        v2_host.credential_binding_digest = v2_set.credential_binding_digest_v2().unwrap();
+        v2_host.id = v2_host.recompute_id().unwrap();
+        v2_set.host_registration_id = v2_host.id.clone();
+        v2_set.id = format!("formal-principals-{}", v2_host.id);
+        let v2_loaded: LoadedRegisteredFormalHost =
+            serde_json::from_value(serde_json::to_value(&v2_host).unwrap()).unwrap();
+        let v2_service =
+            std::sync::Arc::new(PrincipalAuthorityService::new(v2_loaded, v2_set.clone()).unwrap());
+        let v2_admin_ctx = Context::new("n", &v2_set.administrator.actor, Role::Admin).unwrap();
+        let before_v2 = v2_store.verify_audit(&v2_admin_ctx).await.unwrap();
+        for cmd in [
+            FormalOperatorCommand::CaptureCost {
+                ticket_id: ticket_1.id.clone(),
+                profile_registration_id: prof.id.clone(),
+                client_code_digest: v2_host.code_digest.clone(),
+                client_workspace: v2_host.host_workspace.clone(),
+            },
+            FormalOperatorCommand::RecordCost {
+                ticket_id: ticket_1.id,
+                profile_registration_id: prof.id,
+                meter_response_utf8: "{}".into(),
+                client_code_digest: v2_host.code_digest.clone(),
+                client_workspace: v2_host.host_workspace.clone(),
+            },
+        ] {
+            let (res, raw) = send_wire_with(
+                v2_service.clone(),
+                v2_store.clone(),
+                peer_for(v2_set.host.uid, 92500),
+                "host-secret-crc-v2-32bytes-00001",
+                cmd,
+            )
+            .await;
+            assert!(res.is_err());
+            assert_eq!(decode_framed_wire(&raw), json!({"status": "refused"}));
+        }
+        assert_eq!(
+            v2_store.verify_audit(&v2_admin_ctx).await.unwrap(),
+            before_v2
+        );
+        v2_store.close().await;
+
+        store.close().await;
         println!("{DONE}");
     }
 }
