@@ -5,9 +5,9 @@
 //! `commit`, no internal pool/transaction/connection accessors, and no
 //! `Deref`/`AsRef`/`Into` escapes to [`Store`] or [`Session`].
 //!
-//! Compile-time boundary checks (each `compile_fail` example is paired with a
-//! `no_run` twin that differs by only the forbidden line; full `trybuild` UI
-//! tests are added when `plan2:H1-09` completes):
+//! Compile-time boundary checks (`plan2:H1-09`): each `compile_fail` doctest is
+//! paired with a `no_run` positive twin that differs only by the forbidden
+//! operation and is executed by `cargo test --doc`:
 //!
 //! Positive twin (opens a read transaction):
 //! ```no_run
@@ -40,6 +40,42 @@
 //! let ro = evo_storage::views::ReadOnlyStore::from_store(store);
 //! let mut tx = ro.begin_read(ctx.namespace()).await?;
 //! let _row = tx.put(ctx, "artifact", "a1", "admin", &serde_json::json!({"id": "a1"})).await?;
+//! # Ok(()) }
+//! ```
+//!
+//! Forbidden: calling `put_edge()` on [`ReadOnlyTx`]:
+//! ```compile_fail
+//! # async fn check(store: &evo_storage::Store, ctx: &evo_core::Context) -> evo_core::Result<()> {
+//! let ro = evo_storage::views::ReadOnlyStore::from_store(store);
+//! let mut tx = ro.begin_read(ctx.namespace()).await?;
+//! tx.put_edge(ctx, "artifact", "a1", "run", "r1").await?;
+//! # Ok(()) }
+//! ```
+//!
+//! Forbidden: calling `audit()` on [`ReadOnlyTx`]:
+//! ```compile_fail
+//! # async fn check(store: &evo_storage::Store, ctx: &evo_core::Context) -> evo_core::Result<()> {
+//! let ro = evo_storage::views::ReadOnlyStore::from_store(store);
+//! let mut tx = ro.begin_read(ctx.namespace()).await?;
+//! tx.audit(ctx, "op", "e1").await?;
+//! # Ok(()) }
+//! ```
+//!
+//! Forbidden: calling `bump_watermark()` on [`ReadOnlyTx`]:
+//! ```compile_fail
+//! # async fn check(store: &evo_storage::Store, ctx: &evo_core::Context) -> evo_core::Result<()> {
+//! let ro = evo_storage::views::ReadOnlyStore::from_store(store);
+//! let mut tx = ro.begin_read(ctx.namespace()).await?;
+//! let _seq = tx.bump_watermark(ctx, "0000000000000000000000000000000000000000000000000000000000000000").await?;
+//! # Ok(()) }
+//! ```
+//!
+//! Forbidden: calling `delete_stale_finding_acks_in_namespace()` on [`ReadOnlyTx`]:
+//! ```compile_fail
+//! # async fn check(store: &evo_storage::Store, ctx: &evo_core::Context) -> evo_core::Result<()> {
+//! let ro = evo_storage::views::ReadOnlyStore::from_store(store);
+//! let mut tx = ro.begin_read(ctx.namespace()).await?;
+//! let _deleted = tx.delete_stale_finding_acks_in_namespace(ctx.namespace(), &std::collections::BTreeSet::new()).await?;
 //! # Ok(()) }
 //! ```
 //!

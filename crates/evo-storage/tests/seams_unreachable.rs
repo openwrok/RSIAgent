@@ -115,20 +115,40 @@ fn shipped_sources_do_not_open_a_store_with_seams() {
         let text = std::fs::read_to_string(&file).unwrap();
         // Only the cfg-gated seam definitions themselves may name these symbols.
         if relative != "crates/evo-storage/src/lib.rs" {
-            assert!(
-                !text.contains("open_with_seams"),
-                "{relative} names open_with_seams"
-            );
-            assert!(
-                !text.contains("install_snapshot_seam"),
-                "{relative} names install_snapshot_seam"
-            );
+            for symbol in [
+                "open_with_seams",
+                "arm_post_commit_timeout",
+                "arm_after_commit_return_delay",
+                "install_snapshot_seam",
+            ] {
+                assert!(!text.contains(symbol), "{relative} names {symbol}");
+            }
         } else {
-            assert_eq!(
-                text.matches("open_with_seams").count(),
-                1,
-                "only the cfg-gated definition in {relative} may name open_with_seams"
-            );
+            for symbol in [
+                "open_with_seams",
+                "arm_post_commit_timeout",
+                "arm_after_commit_return_delay",
+            ] {
+                assert_eq!(
+                    text.matches(symbol).count(),
+                    1,
+                    "only the cfg-gated definition in {relative} may name {symbol}"
+                );
+            }
+            let lines: Vec<&str> = text.lines().collect();
+            for (idx, line) in lines.iter().enumerate() {
+                if line.contains("fn arm_post_commit_timeout")
+                    || line.contains("fn arm_after_commit_return_delay")
+                    || line.contains("fn install_snapshot_seam")
+                {
+                    let window = lines[idx.saturating_sub(25)..idx].join("\n");
+                    assert!(
+                        window.contains("#[cfg(feature = \"test-seams\")]"),
+                        "{relative}:{} must be gated by #[cfg(feature = \"test-seams\")]",
+                        idx + 1
+                    );
+                }
+            }
         }
         if relative != "crates/evo-core/src/clock.rs" {
             assert!(
