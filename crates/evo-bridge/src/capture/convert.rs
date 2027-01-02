@@ -535,9 +535,7 @@ pub fn convert_codex_hook(raw: &[u8]) -> Result<ConvertedHookPayload, CaptureErr
 #[must_use]
 pub fn antigravity_tool_class(tool_name: &str) -> ToolClass {
     match tool_name {
-        "run_command" | "command_status" | "send_command_input" | "bash" | "Bash" => {
-            ToolClass::Exec
-        }
+        "run_command" => ToolClass::Exec,
         "edit_file"
         | "write_file"
         | "replace_file_content"
@@ -588,6 +586,12 @@ pub fn convert_antigravity_hook(raw: &[u8]) -> Result<ConvertedHookPayload, Capt
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .ok_or(CaptureError::PayloadSchemaChanged)?;
+    if matches!(
+        tool_name,
+        "command_status" | "send_command_input" | "bash" | "Bash"
+    ) {
+        return Err(CaptureError::PayloadSchemaChanged);
+    }
     let call_id = tool_call
         .get("id")
         .and_then(Value::as_str)
@@ -621,8 +625,11 @@ pub fn convert_antigravity_hook(raw: &[u8]) -> Result<ConvertedHookPayload, Capt
     let tool_class = antigravity_tool_class(tool_name);
     let (outcome, exit_code, content) = if let Some(err_str) = error_field.filter(|s| !s.is_empty())
     {
-        let code = parse_antigravity_error_exit_code(err_str)
-            .or_else(|| result_field.and_then(parse_antigravity_result_exit_code));
+        let code = parse_antigravity_error_exit_code(err_str).or_else(|| {
+            (tool_name == "run_command")
+                .then(|| result_field.and_then(parse_antigravity_result_exit_code))
+                .flatten()
+        });
         let content = match result_field.filter(|s| !s.is_empty()) {
             Some(res_str) => Some(format!("{res_str}\n{err_str}")),
             None => Some(err_str.to_owned()),
@@ -630,10 +637,10 @@ pub fn convert_antigravity_hook(raw: &[u8]) -> Result<ConvertedHookPayload, Capt
         (Outcome::Error, code, content)
     } else {
         let res_str = result_field.ok_or(CaptureError::PayloadSchemaChanged)?;
-        if tool_class == ToolClass::Exec {
-            // Never guess command success when `error` is empty; Antigravity
-            // reports command exit codes inside `result` (plan2:D-96,
-            // plan2:AM-24).
+        if tool_name == "run_command" {
+            // Never guess command success when `error` is empty; only
+            // `run_command` parses line 1 of `result` for an exit code
+            // (plan2:D-96, plan2:AM-24).
             let code = parse_antigravity_result_exit_code(res_str)
                 .ok_or(CaptureError::PayloadSchemaChanged)?;
             let outcome = if code == 0 {
@@ -642,6 +649,8 @@ pub fn convert_antigravity_hook(raw: &[u8]) -> Result<ConvertedHookPayload, Capt
                 Outcome::Error
             };
             (outcome, Some(code), Some(res_str.to_owned()))
+        } else if tool_class == ToolClass::Exec {
+            return Err(CaptureError::PayloadSchemaChanged);
         } else {
             (Outcome::Ok, None, Some(res_str.to_owned()))
         }

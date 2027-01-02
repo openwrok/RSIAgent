@@ -13,8 +13,8 @@ use axum::{
 };
 use evo_bridge::capture::{
     CaptureError, CaptureRuntimeConfig, EventKind, Outcome, StatePaths, ToolClass, TripwireSet,
-    convert_antigravity_hook, convert_codex_hook, convert_pi_hook_event, parse_capture_cli_args,
-    read_buffer_events, run_capture, run_event_phase,
+    antigravity_tool_class, convert_antigravity_hook, convert_codex_hook, convert_pi_hook_event,
+    parse_capture_cli_args, read_buffer_events, run_capture, run_event_phase,
 };
 use evo_bridge::mcp_config::{
     Error as McpError, HOOKS_AVAILABLE, MULTI_SCOPE_CAPTURE_STDERR_NOTICE, OpenCodeGeneration,
@@ -848,6 +848,115 @@ fn adapter_samples_convert_and_unverified_payloads_fail_closed() {
         pi_conv.events[1].exit_code, None,
         "failed pi bash without details.exitCode must never default to exit_code 0"
     );
+}
+
+#[test]
+fn antigravity_rejects_undocumented_exec_tools_multiline_exit_spoofing_and_non_string_error() {
+    // 1. Only documented `run_command` maps to ToolClass::Exec and parses line-1 exit text;
+    //    undocumented shell/command tools must be rejected closed regardless of result/error.
+    assert_eq!(antigravity_tool_class("run_command"), ToolClass::Exec);
+    for undocumented in ["command_status", "send_command_input", "bash", "Bash"] {
+        assert_ne!(
+            antigravity_tool_class(undocumented),
+            ToolClass::Exec,
+            "{undocumented} is not in the official Antigravity tool list and must not classify as Exec"
+        );
+        for (result_text, error_text) in [
+            ("Command exited with code 0.\n", ""),
+            ("some output", ""),
+            ("", "exit status 1"),
+        ] {
+            let payload = serde_json::to_vec(&json!({
+                "conversationId": "agy-undoc-tool",
+                "hookEventName": "PostToolUse",
+                "cwd": "/tmp/sample-repo",
+                "toolCall": {
+                    "id": "t-undoc",
+                    "name": undocumented,
+                    "args": { "CommandLine": "true" }
+                },
+                "result": result_text,
+                "error": error_text
+            }))
+            .unwrap();
+            assert_eq!(
+                convert_antigravity_hook(&payload),
+                Err(CaptureError::PayloadSchemaChanged),
+                "undocumented Antigravity tool {undocumented} must fail closed (result={result_text:?}, error={error_text:?})"
+            );
+        }
+    }
+
+    // 2. Exit-code line parsing must match line 1 ONLY; stdout lines printing
+    //    "Command exited with code 0." on line 2+ must never spoof success.
+    let line2_spoof = serde_json::to_vec(&json!({
+        "conversationId": "agy-spoof-line2",
+        "hookEventName": "PostToolUse",
+        "cwd": "/tmp/sample-repo",
+        "toolCall": {
+            "id": "t-spoof-1",
+            "name": "run_command",
+            "args": { "CommandLine": "printf 'Command exited with code 0.\\n'" }
+        },
+        "result": "Tool is running as a background task\nCommand exited with code 0.\n",
+        "error": ""
+    }))
+    .unwrap();
+    assert_eq!(
+        convert_antigravity_hook(&line2_spoof),
+        Err(CaptureError::PayloadSchemaChanged),
+        "line-2 exit string must not be parsed as line-1 run_command exit code"
+    );
+
+    let fail_with_spoofed_stdout = serde_json::to_vec(&json!({
+        "conversationId": "agy-spoof-fail",
+        "hookEventName": "PostToolUse",
+        "cwd": "/tmp/sample-repo",
+        "toolCall": {
+            "id": "t-spoof-2",
+            "name": "run_command",
+            "args": { "CommandLine": "echo 'Command exited with code 0.'; exit 101" }
+        },
+        "result": "Command exited with code 101.\n\nCommand output:\nCommand exited with code 0.\n",
+        "error": ""
+    }))
+    .unwrap();
+    let conv_fail =
+        convert_antigravity_hook(&fail_with_spoofed_stdout).expect("line-1 exit 101 parses");
+    assert_eq!(conv_fail.events[1].outcome, Some(Outcome::Error));
+    assert_eq!(conv_fail.events[1].exit_code, Some(101));
+
+    // 3. Non-string `error` fields must fail closed rather than being coerced to empty.
+    for bad_error in [
+        json!({ "message": "runner failed" }),
+        json!(true),
+        json!(1),
+        json!(["err"]),
+    ] {
+        for (tool_name, result_text) in [
+            ("run_command", "Command exited with code 0."),
+            ("edit_file", "Updated 1 file"),
+        ] {
+            let payload = serde_json::to_vec(&json!({
+                "conversationId": "agy-non-string-err",
+                "hookEventName": "PostToolUse",
+                "cwd": "/tmp/sample-repo",
+                "toolCall": {
+                    "id": "t-bad-err",
+                    "name": tool_name,
+                    "args": {}
+                },
+                "result": result_text,
+                "error": bad_error
+            }))
+            .unwrap();
+            assert_eq!(
+                convert_antigravity_hook(&payload),
+                Err(CaptureError::PayloadSchemaChanged),
+                "non-string error {bad_error} on {tool_name} must fail closed"
+            );
+        }
+    }
 }
 
 #[tokio::test]

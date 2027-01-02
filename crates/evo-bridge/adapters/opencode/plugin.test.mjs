@@ -352,3 +352,130 @@ test("OpenCode V1 plugin enforces subprocess timeout on hung child via defaultEx
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("OpenCode V1 plugin refreshes recall on every new chat.message turn in the same session and ignores events missing sessionID", async () => {
+  const recallCalls = [];
+  const captureFlushCalls = [];
+
+  const hooks = createRsiaOpenCodePlugin(
+    { worktree: "/tmp/repo-opencode" },
+    {
+      endpoint: "http://127.0.0.1:7788",
+      agentTokenFile: "/tmp/agent.tok",
+      hostTokenFile: "/tmp/host.tok",
+      stateDir: "/tmp/state",
+      runCommand: async (_bin, args, stdin) => {
+        const parsed = JSON.parse(stdin);
+        if (args[0] === "recall") {
+          recallCalls.push({
+            sessionId: parsed.session_id,
+            event: parsed.event,
+            prompt: parsed.prompt,
+          });
+          if (parsed.prompt === "Turn 3 empty") {
+            return { code: 0, stdout: "", stderr: "" };
+          }
+          return {
+            code: 0,
+            stdout: `CTX:${parsed.session_id}:${parsed.prompt}:#${recallCalls.length}`,
+            stderr: "",
+          };
+        }
+        if (args[0] === "capture" && args[4] === "flush") {
+          captureFlushCalls.push({ sessionId: parsed.sessionID, event: parsed.event });
+        }
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    },
+  );
+
+  // Turn 1: chat.message triggers recall #1; multiple system.transform calls reuse #1.
+  await hooks["chat.message"](
+    { sessionID: "oc-sess-turns" },
+    { parts: [{ type: "text", text: "Turn 1" }] },
+  );
+  assert.equal(recallCalls.length, 1);
+  assert.equal(recallCalls[0].prompt, "Turn 1");
+  for (let i = 0; i < 2; i += 1) {
+    const out = { system: ["Base"] };
+    await hooks["experimental.chat.system.transform"]({ sessionID: "oc-sess-turns" }, out);
+    assert.deepEqual(out.system, ["Base", "CTX:oc-sess-turns:Turn 1:#1"]);
+  }
+  assert.equal(recallCalls.length, 1);
+
+  // Turn 2 (same session, without intermediate session.idle): MUST re-recall and replace turn cache.
+  await hooks["chat.message"](
+    { sessionID: "oc-sess-turns" },
+    { parts: [{ type: "text", text: "Turn 2" }] },
+  );
+  assert.equal(recallCalls.length, 2, "second turn in same session must invoke recall again");
+  assert.equal(recallCalls[1].prompt, "Turn 2");
+  for (let i = 0; i < 2; i += 1) {
+    const out = { system: ["Base"] };
+    await hooks["experimental.chat.system.transform"]({ sessionID: "oc-sess-turns" }, out);
+    assert.deepEqual(
+      out.system,
+      ["Base", "CTX:oc-sess-turns:Turn 2:#2"],
+      "second turn must inject fresh recall rather than reusing previous turn text",
+    );
+  }
+  assert.equal(recallCalls.length, 2);
+
+  // Turn 3 (after event session.idle, returning empty recall): overwrites cache with "".
+  await hooks.event({
+    event: { type: "session.idle", properties: { sessionID: "oc-sess-turns" } },
+  });
+  assert.equal(captureFlushCalls.length, 1);
+  await hooks["chat.message"](
+    { sessionID: "oc-sess-turns" },
+    { parts: [{ type: "text", text: "Turn 3 empty" }] },
+  );
+  assert.equal(recallCalls.length, 3);
+  const outTurn3 = { system: ["Base"] };
+  await hooks["experimental.chat.system.transform"]({ sessionID: "oc-sess-turns" }, outTurn3);
+  assert.deepEqual(outTurn3.system, ["Base"]);
+  assert.equal(recallCalls.length, 3);
+
+  // Turn 4 (after direct session.idle): fresh recall #4 cached and reused.
+  await hooks["session.idle"]({ sessionID: "oc-sess-turns" });
+  assert.equal(captureFlushCalls.length, 2);
+  await hooks["chat.message"](
+    { sessionID: "oc-sess-turns" },
+    { parts: [{ type: "text", text: "Turn 4" }] },
+  );
+  assert.equal(recallCalls.length, 4);
+  const outTurn4 = { system: ["Base"] };
+  await hooks["experimental.chat.system.transform"]({ sessionID: "oc-sess-turns" }, outTurn4);
+  assert.deepEqual(outTurn4.system, ["Base", "CTX:oc-sess-turns:Turn 4:#4"]);
+  assert.equal(recallCalls.length, 4);
+
+  // Missing or empty sessionID on `event` (session.idle / session.compacted) and direct
+  // `"session.idle"` MUST NOT fall back to the active session, flush it, compact it, or clear its cache.
+  await hooks.event({ event: { type: "session.idle", properties: {} } });
+  await hooks.event({ event: { type: "session.idle" } });
+  await hooks.event({ event: { type: "session.compacted", properties: {} } });
+  await hooks["session.idle"]({});
+  await hooks["session.idle"]({ sessionID: "" });
+
+  assert.equal(
+    captureFlushCalls.length,
+    2,
+    "idle events without sessionID must never flush an active session",
+  );
+  assert.equal(
+    recallCalls.length,
+    4,
+    "compacted events without sessionID must never run post_compact for an active session",
+  );
+  const outAfterMissingEvents = { system: ["Base"] };
+  await hooks["experimental.chat.system.transform"](
+    { sessionID: "oc-sess-turns" },
+    outAfterMissingEvents,
+  );
+  assert.deepEqual(
+    outAfterMissingEvents.system,
+    ["Base", "CTX:oc-sess-turns:Turn 4:#4"],
+    "missing-sessionID idle events must never clear an active session turn cache",
+  );
+  assert.equal(recallCalls.length, 4);
+});
