@@ -3320,8 +3320,29 @@ impl IndependentEvaluationControl {
         if ticket.executor_actor != ctx.actor() || is_stopping(ticket.lifecycle) {
             return Err(Error::Forbidden);
         }
+        // Compute iterative source set L before closure/candidate validation so
+        // corrupt or unreadable lineage surfaces `source_lineage_unreadable`
+        // consistently with PrepareExecution (plan2:D-113, plan2:D-124).
+        let formal_sources = crate::boxed(|| {
+            crate::formal_authority::compute_candidate_source_set_l(
+                session,
+                ctx,
+                &ticket.candidate_digest,
+                Some(&ticket.candidate_bundle_digest),
+                Some(&ticket.baseline_digest),
+            )
+        })
+        .await
+        .map_err(crate::formal_authority::map_source_lineage_error_to_engine_error)?;
+        validate_status_closure(session, ctx, &ticket, None).await?;
         ticket.require_current_new_use()?;
+        // Dispatch spends holdout exposure, as ticket issue does.
+        if let Some(binding) = &ticket.candidate_dependency_binding {
+            crate::formal_authority::require_current_provider_sources(session, ctx, &binding.nodes)
+                .await?;
+        }
         let view = broker_view(&ticket, &request.target_id, request.side)?;
+        let (_candidate, _) = live_task_candidate_in_session(ctx, session, &view).await?;
         if request.fence.billing_scope != control.billing_scope
             || request.fence.actual_input_digest != view.request_digest
         {
@@ -3342,27 +3363,6 @@ impl IndependentEvaluationControl {
                 "budget call is not a reserved member of this ticket".into(),
             ));
         }
-        // Compute iterative source set L before closure/candidate validation so
-        // corrupt or unreadable lineage surfaces `source_lineage_unreadable`
-        // consistently with PrepareExecution (plan2:D-113, plan2:D-124).
-        let formal_sources = crate::boxed(|| {
-            crate::formal_authority::compute_candidate_source_set_l(
-                session,
-                ctx,
-                &ticket.candidate_digest,
-                Some(&ticket.candidate_bundle_digest),
-                Some(&ticket.baseline_digest),
-            )
-        })
-        .await
-        .map_err(crate::formal_authority::map_source_lineage_error_to_engine_error)?;
-        validate_status_closure(session, ctx, &ticket, None).await?;
-        // Dispatch spends holdout exposure, as ticket issue does.
-        if let Some(binding) = &ticket.candidate_dependency_binding {
-            crate::formal_authority::require_current_provider_sources(session, ctx, &binding.nodes)
-                .await?;
-        }
-        let (_candidate, _) = live_task_candidate_in_session(ctx, session, &view).await?;
         session
             .ensure_budget_call_sources_before_dispatch(
                 ctx,

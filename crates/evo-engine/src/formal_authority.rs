@@ -64933,6 +64933,7 @@ if hits:
                     operation: "dispatch_formal_task".into(),
                     request_digest: cmd_for_cap.authentication_digest().unwrap(),
                     client_self_report: cmd_for_cap.client_self_report(),
+                    v3_serving_host: service.host.serving().is_some(),
                 };
                 let receipt = OPERATOR_CREDENTIAL
                     .scope(host_cap, broker.dispatch_formal_task("n", formal_req))
@@ -65655,6 +65656,7 @@ if hits:
                             code_digest: host.grader_code_digest.clone(),
                             workspace: host.grader_workspace.clone(),
                         }),
+                        v3_serving_host: service.host.serving().is_some(),
                     };
                     crate::boxed(|| {
                         OPERATOR_CREDENTIAL.scope(
@@ -65779,6 +65781,7 @@ if hits:
                         code_digest: host.code_digest.clone(),
                         workspace: host.host_workspace.clone(),
                     }),
+                    v3_serving_host: service.host.serving().is_some(),
                 };
                 {
                     let mut s = store.session().await.unwrap();
@@ -65810,6 +65813,7 @@ if hits:
                     operation: "finalize".into(),
                     request_digest: hash(b"finalize-g2gen1"),
                     client_self_report: None,
+                    v3_serving_host: service.host.serving().is_some(),
                 };
                 crate::boxed(|| {
                     OPERATOR_CREDENTIAL.scope(
@@ -66202,6 +66206,7 @@ if hits:
                         operation: "dispatch_formal_task".into(),
                         request_digest: cmd_for_cap.authentication_digest().unwrap(),
                         client_self_report: cmd_for_cap.client_self_report(),
+                        v3_serving_host: service.host.serving().is_some(),
                     };
                     crate::boxed(|| {
                         OPERATOR_CREDENTIAL.scope(host_cap, broker.dispatch_formal_task("n", req))
@@ -67148,6 +67153,14 @@ if hits:
             })
             .await
             .unwrap();
+            super::prepare_execution_preflight_tests::ensure_v3_test_candidate_episode_job(
+                &store,
+                &grader_ctx,
+                &ctrl_early,
+                &cid_early,
+                &prof.environment_digest,
+            )
+            .await;
             let ticket_early = crate::boxed(|| {
                 IndependentEvaluationControl::issue_ticket(
                     &grader_ctx,
@@ -67367,6 +67380,7 @@ if hits:
                     code_digest: loaded.grader_code_digest.clone(),
                     workspace: loaded.grader_workspace.clone(),
                 }),
+                v3_serving_host: service.host.serving().is_some(),
             };
             let early_now = evo_core::now().unwrap() + 10;
             crate::boxed(|| {
