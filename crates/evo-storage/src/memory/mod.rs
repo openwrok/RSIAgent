@@ -2,6 +2,7 @@
 //! the storage of memory banks.
 pub mod banks;
 pub mod cleanup;
+pub mod correct;
 pub mod error;
 pub mod ids;
 pub mod ingest;

@@ -20,7 +20,7 @@ fn bounded(value: &str) -> bool {
     !value.is_empty() && value.chars().count() <= 128 && !value.contains('\0')
 }
 
-fn map_memory_error(error: MemoryError) -> CommandError {
+pub(super) fn map_memory_error(error: MemoryError) -> CommandError {
     match error {
         MemoryError::Refused(refusal) => {
             let details = match refusal.details {
@@ -116,7 +116,7 @@ async fn apply_command(
     }
 }
 
-async fn execute_within_deadline<A, AFut, E, EFut>(
+pub(super) async fn execute_within_deadline<A, AFut, E, EFut>(
     acquire: A,
     execute: E,
 ) -> std::result::Result<Value, CommandError>
