@@ -1,6 +1,7 @@
 //! Removal of text this system injected and a host echoed back, so that it is
 //! never extracted as memory again (plan2:AM-32). Pure functions; offsets and
 //! lengths are bytes of the original UTF-8.
+use crate::capacity::MAX_ECHO_SPANS_BYTES;
 use crate::{Error, Result, hash};
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
@@ -8,7 +9,6 @@ use unicode_normalization::UnicodeNormalization;
 
 const NAMES: [&str; 3] = ["rsia_memory_context", "rsia_skill_context", "rsia_notice"];
 const DIGEST_ATTRIBUTE: &str = " watermark=\"rsia-derived:";
-const SPANS_MAX_BYTES: usize = 16_384;
 const FILE_HEADER: &str = "diff --git ";
 
 /// Streams Unicode NFKC normalization followed by character case folding
@@ -109,7 +109,7 @@ pub fn echo_spans_json(spans: &[EchoSpan]) -> Result<(String, bool)> {
     for span in spans {
         let element = serde_json::to_string(span).map_err(|_| Error::Internal)?;
         let comma = usize::from(out.len() > 1);
-        if out.len() + comma + element.len() + 1 > SPANS_MAX_BYTES {
+        if out.len() + comma + element.len() + 1 > MAX_ECHO_SPANS_BYTES {
             truncated = true;
             break;
         }

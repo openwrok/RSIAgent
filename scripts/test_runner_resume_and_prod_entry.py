@@ -14,7 +14,9 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -25,7 +27,12 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 RUNNER_DIR = ROOT / "eval" / "runner"
+SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
 HOST_CONFIG_PATHS_FILE = ROOT / "governance" / "host-config-paths.txt"
+
+from test_validate_budget_authorization import BudgetGitHub
 
 
 def _load_mod(name: str, path: Path) -> Any:
@@ -74,6 +81,13 @@ def _sample_prices() -> dict[str, Any]:
     }
 
 
+def _sync_origin_main(repo: Path) -> str:
+    """Push current main to local bare origin and fetch so refs/remotes/origin/main is fresh."""
+    _git(repo, "push", "-q", "origin", "main")
+    _git(repo, "fetch", "-q", "origin")
+    return _git(repo, "rev-parse", "refs/remotes/origin/main")
+
+
 def _make_git_auth_repo(
     root: Path,
     *,
@@ -83,7 +97,10 @@ def _make_git_auth_repo(
     part_main: int = 40_000_000,
 ) -> tuple[Path, str, str]:
     repo = root / "auth-repo"
+    bare = root / "auth-origin.git"
     repo.mkdir(parents=True, exist_ok=True)
+    bare.mkdir(parents=True, exist_ok=True)
+    _git(bare, "init", "--bare", "-b", "main", "-q")
     _git(repo, "init", "-b", "main")
     (repo / "governance").mkdir()
     (repo / "governance" / "host-config-paths.txt").write_bytes(
@@ -109,9 +126,29 @@ def _make_git_auth_repo(
     auth_path.write_text(json.dumps(auth_doc, indent=2) + "\n", encoding="utf-8")
     _git(repo, "add", ".")
     _git(repo, "commit", "-m", "initial budget auth")
-    sha = _git(repo, "rev-parse", "HEAD")
-    _git(repo, "update-ref", "refs/remotes/origin/main", sha)
+    _git(repo, "remote", "add", "origin", str(bare))
+    sha = _sync_origin_main(repo)
     return repo, sha, auth_rel
+
+
+def _commit_marker_for_ledger(auth_repo: Path, dl_mod: Any, ledger: Any) -> str:
+    """Commit rsia.ledger_init.v1 matching ledger's WAL header onto auth_repo origin/main."""
+    cfg = ledger.config
+    inst_id = ledger.ledger_instance_id
+    assert isinstance(inst_id, str)
+    rel = dl_mod.expected_ledger_init_marker_rel_path(cfg.budget_line, cfg.registration_id)
+    doc = dl_mod.build_ledger_init_marker_payload(
+        cfg,
+        ledger_instance_id=inst_id,
+        authorization_seq=ledger.wal_header_authorization_seq,
+        limit_digest=ledger.wal_header_limit_sha256,
+    )
+    target = auth_repo / rel
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(dl_mod.canonical_jcs_bytes(doc) + b"\n")
+    _git(auth_repo, "add", rel)
+    _git(auth_repo, "commit", "-m", f"commit ledger-init marker for {cfg.registration_id}")
+    return _sync_origin_main(auth_repo)
 
 
 def _make_task_repo(root: Path, name: str = "task-repo") -> tuple[Path, str]:
@@ -248,13 +285,163 @@ def _post_model_call(proxy_url: str, host_port: str, model: str = "syn-model-v1"
 
 
 class RunnerResumePerArmAuthAndProdEntryTests(unittest.TestCase):
+    _REAL_HOST_GUARDED_PATHS = (
+        Path("/var/lib/rsia-eval-ledger"),
+        Path("/var/lib/rsia-eval-ledger-init"),
+        Path("/var/tmp/rsia-eval-root/ledger"),
+    )
+
     @classmethod
     def setUpClass(cls) -> None:
+        cls._initial_host_root_existence = {
+            p: os.path.lexists(p) for p in cls._REAL_HOST_GUARDED_PATHS
+        }
         cls.runner = _load_mod("rsia_two_arm_runner", RUNNER_DIR / "runner.py")
         cls.mp = cls.runner.metering_proxy
         cls.dl = cls.runner.dispatch_ledger
         cls.sb = cls.runner.sandbox_mod
         cls.run_eval = _load_mod("rsia_run_eval", RUNNER_DIR / "run_eval.py")
+        cls._orig_run_eval_main = staticmethod(cls.run_eval.main)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        after = {p: os.path.lexists(p) for p in cls._REAL_HOST_GUARDED_PATHS}
+        assert after == cls._initial_host_root_existence, (
+            f"test suite modified real host fixed roots: before={cls._initial_host_root_existence}, after={after}"
+        )
+
+    def setUp(self) -> None:
+        orig_main = self._orig_run_eval_main
+
+        def _guarded_main(*args: Any, **kwargs: Any) -> int:
+            for name, actual, forbidden_default in (
+                ("run_eval.FIXED_EVAL_ROOT", self.run_eval.FIXED_EVAL_ROOT, Path("/var/tmp/rsia-eval-root")),
+                ("dispatch_ledger.FIXED_LEDGER_ROOT", self.dl.FIXED_LEDGER_ROOT, Path("/var/lib/rsia-eval-ledger")),
+                ("dispatch_ledger.FIXED_LEDGER_INIT_ROOT", self.dl.FIXED_LEDGER_INIT_ROOT, Path("/var/lib/rsia-eval-ledger-init")),
+                ("dispatch_ledger.LOOPBACK_EVAL_ROOT", self.dl.LOOPBACK_EVAL_ROOT, Path("/var/tmp/rsia-eval-loopback")),
+                ("dispatch_ledger.LOOPBACK_LEDGER_ROOT", self.dl.LOOPBACK_LEDGER_ROOT, Path("/var/tmp/rsia-eval-loopback/ledger")),
+            ):
+                if actual == forbidden_default or actual.resolve() == forbidden_default.resolve():
+                    raise AssertionError(
+                        f"refusing to invoke run_eval.main while {name} still points to real default {forbidden_default}"
+                    )
+            return orig_main(*args, **kwargs)
+
+        p = mock.patch.object(self.run_eval, "main", side_effect=_guarded_main)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def _make_owned_temp_base(self, prefix: str) -> Path:
+        """Create a 0700 temp directory whose entire ancestor chain passes ownership/mode checks on macOS and Linux CI."""
+        euid = os.geteuid()
+
+        def _ancestors_ok(candidate: Path) -> bool:
+            try:
+                resolved = candidate.resolve()
+            except (OSError, RuntimeError):
+                return False
+            if resolved != candidate or not resolved.is_dir() or resolved.is_symlink():
+                return False
+            for node in (resolved, *resolved.parents):
+                try:
+                    st = os.lstat(node)
+                except OSError:
+                    return False
+                if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                    return False
+                if st.st_uid not in (0, euid):
+                    return False
+                if (stat.S_IMODE(st.st_mode) & 0o022) != 0:
+                    return False
+            return True
+
+        candidates: list[Path] = [Path(tempfile.gettempdir()).resolve()]
+        runner_tmp = os.environ.get("RUNNER_TEMP")
+        if runner_tmp:
+            candidates.append(Path(runner_tmp).resolve())
+        candidates.append(Path.home().resolve())
+        candidates.append(ROOT.resolve().parent)
+
+        parent_dir: Path | None = None
+        for cand in candidates:
+            if _ancestors_ok(cand) and os.access(cand, os.W_OK | os.X_OK):
+                parent_dir = cand
+                break
+        if parent_dir is None:
+            self.fail("could not locate writable parent directory with non-group/world-writable ancestors")
+        tmp = tempfile.TemporaryDirectory(prefix=prefix, dir=str(parent_dir))
+        self.addCleanup(tmp.cleanup)
+        base = Path(tmp.name).resolve()
+        os.chmod(base, 0o700)
+        return base
+
+    def _patch_budget_github(self, repo_getter: Any) -> tuple[Any, Any]:
+        """Patch validate_budget_authorization's owner_approval._run_gh with offline BudgetGitHub."""
+        vba = self.runner.main_dispatch_verify_mod._load_budget_validator_module()
+        gh = BudgetGitHub(repo_getter)
+        return mock.patch.object(vba.owner_approval, "_run_gh", gh), gh
+
+    def _patch_fixed_roots(
+        self,
+        root: Path,
+        *,
+        create_persistent_roots: bool = True,
+    ) -> tuple[Any, dict[str, Path]]:
+        import contextlib
+
+        paths = {
+            "fixed_eval_root": root / "fixed-eval-root",
+            "fixed_ledger_root": root / "fixed-ledger-root",
+            "fixed_init_root": root / "fixed-ledger-init-root",
+            "loopback_eval_root": root / "loopback-eval-root",
+            "loopback_ledger_root": root / "loopback-eval-root" / "ledger",
+        }
+        if create_persistent_roots:
+            for k in ("fixed_ledger_root", "fixed_init_root"):
+                paths[k].mkdir(mode=0o700, exist_ok=True)
+                os.chmod(paths[k], 0o700)
+        stack = contextlib.ExitStack()
+        stack.enter_context(mock.patch.object(self.run_eval, "FIXED_EVAL_ROOT", paths["fixed_eval_root"]))
+        stack.enter_context(mock.patch.object(self.dl, "FIXED_LEDGER_ROOT", paths["fixed_ledger_root"]))
+        stack.enter_context(mock.patch.object(self.dl, "FIXED_LEDGER_INIT_ROOT", paths["fixed_init_root"]))
+        stack.enter_context(mock.patch.object(self.dl, "LOOPBACK_EVAL_ROOT", paths["loopback_eval_root"]))
+        stack.enter_context(mock.patch.object(self.dl, "LOOPBACK_LEDGER_ROOT", paths["loopback_ledger_root"]))
+        return stack, paths
+
+    def _record_direct_spend(
+        self,
+        ledger_cfg: Any,
+        *,
+        cluster_id: str = "c-direct",
+        cost_usd_micros: int = 18_000,
+    ) -> int:
+        """Record one settled call directly against a HardStopDispatchLedger (zero network calls)."""
+        with self.dl.HardStopDispatchLedger(ledger_cfg) as ledger:
+            ledger.recover()
+            bound_ctx = self.mp.BoundDispatchContext(
+                budget_line=ledger_cfg.budget_line,
+                registration_id=ledger_cfg.registration_id,
+                preimage=self.mp.ArmRunPreimage(
+                    ledger_cfg.registration_id or "no-reg", cluster_id, "No-Mem-Matched", None, 0, 0
+                ),
+                part="main",
+                attempt_no=0,
+                c_cap_usd_micros=ledger_cfg.part_limits_usd_micros["main"],
+            )
+            pre_ctx = self.mp.PreForwardContext(
+                bound_context=bound_ctx,
+                reserve_u=cost_usd_micros,
+            )
+            dec = ledger.before_forward(pre_ctx)
+            self.assertTrue(dec.allowed, f"expected allowed on direct spend, got {dec}")
+            ledger.after_settle(
+                pre_ctx,
+                dec.token,
+                settled_usd_micros=cost_usd_micros,
+                settled_by="usage",
+                terminal_reason="completed",
+            )
+            return int(ledger.settled_total_current)
 
     def _make_ledger(
         self,
@@ -304,6 +491,7 @@ class RunnerResumePerArmAuthAndProdEntryTests(unittest.TestCase):
         up = _ScriptedUpstream([{"mode": "json", "status": 200}])
         self.addCleanup(up.close)
         ledger = self._make_ledger(root)
+        main_sha = _commit_marker_for_ledger(auth_repo, self.dl, ledger)
         pf = self.runner.make_loopback_test_proxy_factory(
             model_endpoint=f"http://{up.host}:{up.port}/v1/messages",
             network_allowlist=(f"{up.host}:{up.port}",),
@@ -577,6 +765,7 @@ class RunnerResumePerArmAuthAndProdEntryTests(unittest.TestCase):
         up = _ScriptedUpstream([{"mode": "json", "status": 200}])
         self.addCleanup(up.close)
         ledger = self._make_ledger(root, reg_id="g0-reauth-1")
+        main_sha = _commit_marker_for_ledger(auth_repo, self.dl, ledger)
 
         # Fake validator controlled by state file: effective=True at startup and Arm 1, then False before Arm 2!
         state_file = root / "validator_state.json"
@@ -718,6 +907,7 @@ raise SystemExit(int(st["rc"]))
         )
         self.addCleanup(up_503.close)
         ledger1 = self._make_ledger(root / "l1", reg_id="g0-pre5xx-1")
+        main_sha1 = _commit_marker_for_ledger(auth_repo, self.dl, ledger1)
         pf1 = self.runner.make_loopback_test_proxy_factory(
             model_endpoint=f"http://{up_503.host}:{up_503.port}/v1/messages",
             network_allowlist=(f"{up_503.host}:{up_503.port}",),
@@ -725,7 +915,7 @@ raise SystemExit(int(st["rc"]))
             profile_max_output_tokens=2000,
             ledger=ledger1,
             repo_root=auth_repo,
-            expected_main_commit=main_sha,
+            expected_main_commit=main_sha1,
             expected_model_version=up_503.model,
             allowed_request_body_keys=("model", "max_tokens"),
             allowed_request_headers=("content-type",),
@@ -776,6 +966,7 @@ raise SystemExit(int(st["rc"]))
         )
         self.addCleanup(up_drop.close)
         ledger2 = self._make_ledger(root / "l2", reg_id="g0-pre5xx-1")
+        main_sha2 = _commit_marker_for_ledger(auth_repo, self.dl, ledger2)
         pf2 = self.runner.make_loopback_test_proxy_factory(
             model_endpoint=f"http://{up_drop.host}:{up_drop.port}/v1/messages",
             network_allowlist=(f"{up_drop.host}:{up_drop.port}",),
@@ -783,7 +974,7 @@ raise SystemExit(int(st["rc"]))
             profile_max_output_tokens=2000,
             ledger=ledger2,
             repo_root=auth_repo,
-            expected_main_commit=main_sha,
+            expected_main_commit=main_sha2,
             expected_model_version=up_drop.model,
             allowed_request_body_keys=("model", "max_tokens"),
             allowed_request_headers=("content-type",),
@@ -833,6 +1024,7 @@ raise SystemExit(int(st["rc"]))
                 up_nc = _ScriptedUpstream([resp_spec])
                 self.addCleanup(up_nc.close)
                 ld_nc = self._make_ledger(root / f"l-{label}", reg_id="g0-pre5xx-1")
+                main_sha_nc = _commit_marker_for_ledger(auth_repo, self.dl, ld_nc)
                 pf_nc = self.runner.make_loopback_test_proxy_factory(
                     model_endpoint=f"http://{up_nc.host}:{up_nc.port}/v1/messages",
                     network_allowlist=(f"{up_nc.host}:{up_nc.port}",),
@@ -840,7 +1032,7 @@ raise SystemExit(int(st["rc"]))
                     profile_max_output_tokens=2000,
                     ledger=ld_nc,
                     repo_root=auth_repo,
-                    expected_main_commit=main_sha,
+                    expected_main_commit=main_sha_nc,
                     expected_model_version=up_nc.model,
                     allowed_request_body_keys=("model", "max_tokens"),
                     allowed_request_headers=("content-type",),
@@ -924,6 +1116,7 @@ raise SystemExit(int(st["rc"]))
         agent_tok.write_text("tok\n", encoding="utf-8")
         os.chmod(agent_tok, 0o600)
         ledger = self._make_ledger(root, reg_id="g0-prod-1")
+        main_sha = _commit_marker_for_ledger(auth_repo, self.dl, ledger)
         subtask = self.runner.SubtaskSpec(subtask_id="s1", prompt="p1", test_command=["/usr/bin/true"])
         plan = [
             self.runner.ArmRunSpec("syn/r", "c1", "No-Mem-Matched", 0, task_repo, base_commit, (subtask,))
@@ -1141,6 +1334,7 @@ raise SystemExit(int(st["rc"]))
         up = _ScriptedUpstream(responses)
         self.addCleanup(up.close)
         ledger = self._make_ledger(root / "inrun", reg_id="g0-spend-1")
+        main_sha_1 = _commit_marker_for_ledger(auth_repo, self.dl, ledger)
         pf = self.runner.make_loopback_test_proxy_factory(
             model_endpoint=f"http://{up.host}:{up.port}/v1/messages",
             network_allowlist=(f"{up.host}:{up.port}",),
@@ -1148,7 +1342,7 @@ raise SystemExit(int(st["rc"]))
             profile_max_output_tokens=2000,
             ledger=ledger,
             repo_root=auth_repo,
-            expected_main_commit=main_sha,
+            expected_main_commit=main_sha_1,
             expected_model_version=up.model,
             allowed_request_body_keys=("model", "max_tokens"),
             allowed_request_headers=("content-type",),
@@ -1258,6 +1452,7 @@ raise SystemExit(int(st["rc"]))
         up2 = _ScriptedUpstream(responses)
         self.addCleanup(up2.close)
         ledger2 = self._make_ledger(root / "crashres", reg_id="g0-spend-1")
+        main_sha_2 = _commit_marker_for_ledger(auth_repo, self.dl, ledger2)
         pf2 = self.runner.make_loopback_test_proxy_factory(
             model_endpoint=f"http://{up2.host}:{up2.port}/v1/messages",
             network_allowlist=(f"{up2.host}:{up2.port}",),
@@ -1265,7 +1460,7 @@ raise SystemExit(int(st["rc"]))
             profile_max_output_tokens=2000,
             ledger=ledger2,
             repo_root=auth_repo,
-            expected_main_commit=main_sha,
+            expected_main_commit=main_sha_2,
             expected_model_version=up2.model,
             allowed_request_body_keys=("model", "max_tokens"),
             allowed_request_headers=("content-type",),
@@ -1387,6 +1582,7 @@ raise SystemExit(int(st["rc"]))
         )
         self.addCleanup(up.close)
         ledger = self._make_ledger(root / "l", reg_id="g0-inloop503-1")
+        main_sha = _commit_marker_for_ledger(auth_repo, self.dl, ledger)
         pf = self.runner.make_loopback_test_proxy_factory(
             model_endpoint=f"http://{up.host}:{up.port}/v1/messages",
             network_allowlist=(f"{up.host}:{up.port}",),
@@ -1510,6 +1706,10 @@ raise SystemExit(int(st["rc"]))
         up = _ScriptedUpstream([{"mode": "json", "status": 200}])
         self.addCleanup(up.close)
         ledger = self._make_ledger(root / "l-main", reg_id="g0-intwire-1")
+        main_sha = _commit_marker_for_ledger(auth_repo, self.dl, ledger)
+        st_doc = json.loads(st_file.read_text(encoding="utf-8"))
+        st_doc["history"]["main_commit"] = main_sha
+        st_file.write_text(json.dumps(st_doc), encoding="utf-8")
         executed_clusters_main: list[str] = []
 
         def _exec_tie(ctx: Any) -> Any:
@@ -1599,6 +1799,10 @@ raise SystemExit(int(st["rc"]))
         # Negative control: part='pilot' MUST NOT attach InterimStopMonitor or require k/seed!
         pilot_plan = plan[:10]
         ledger_p = self._make_ledger(root / "l-pilot", reg_id="g0-intwire-1")
+        main_sha_p = _commit_marker_for_ledger(auth_repo, self.dl, ledger_p)
+        st_doc_p = json.loads(st_file.read_text(encoding="utf-8"))
+        st_doc_p["history"]["main_commit"] = main_sha_p
+        st_file.write_text(json.dumps(st_doc_p), encoding="utf-8")
         up_p = _ScriptedUpstream([{"mode": "json", "status": 200}])
         self.addCleanup(up_p.close)
         seen_cb: list[str] = []
@@ -1688,6 +1892,7 @@ raise SystemExit(int(st["rc"]))
         up1 = _ScriptedUpstream([{"mode": "json", "status": 200}])
         self.addCleanup(up1.close)
         ld1 = self._make_ledger(root / "l1", reg_id="g0-halt-1")
+        main_sha1 = _commit_marker_for_ledger(auth_repo, self.dl, ld1)
         pf1 = self.runner.make_loopback_test_proxy_factory(
             model_endpoint=f"http://{up1.host}:{up1.port}/v1/messages",
             network_allowlist=(f"{up1.host}:{up1.port}",),
@@ -1695,7 +1900,7 @@ raise SystemExit(int(st["rc"]))
             profile_max_output_tokens=2000,
             ledger=ld1,
             repo_root=auth_repo,
-            expected_main_commit=main_sha,
+            expected_main_commit=main_sha1,
             expected_model_version=up1.model,
             allowed_request_body_keys=("model", "max_tokens"),
             allowed_request_headers=("content-type",),
@@ -1829,6 +2034,7 @@ raise SystemExit(int(st["rc"]))
         up2 = _ScriptedUpstream([{"mode": "json", "status": 200}])
         self.addCleanup(up2.close)
         ld2 = self._make_ledger(root / "l2", reg_id="g0-halt-1", limit_total=1, part_main=1)
+        main_sha2 = _commit_marker_for_ledger(auth_repo, self.dl, ld2)
         pf2 = self.runner.make_loopback_test_proxy_factory(
             model_endpoint=f"http://{up2.host}:{up2.port}/v1/messages",
             network_allowlist=(f"{up2.host}:{up2.port}",),
@@ -1836,7 +2042,7 @@ raise SystemExit(int(st["rc"]))
             profile_max_output_tokens=2000,
             ledger=ld2,
             repo_root=auth_repo,
-            expected_main_commit=main_sha,
+            expected_main_commit=main_sha2,
             expected_model_version=up2.model,
             allowed_request_body_keys=("model", "max_tokens"),
             allowed_request_headers=("content-type",),
@@ -1926,6 +2132,7 @@ raise SystemExit(int(st["rc"]))
         up3 = _ScriptedUpstream([{"mode": "json", "status": 200}])
         self.addCleanup(up3.close)
         ld3 = self._make_ledger(root / "l3", reg_id="g0-halt-1")
+        main_sha3 = _commit_marker_for_ledger(auth_repo, self.dl, ld3)
         pf3 = self.runner.make_loopback_test_proxy_factory(
             model_endpoint=f"http://{up3.host}:{up3.port}/v1/messages",
             network_allowlist=(f"{up3.host}:{up3.port}",),
@@ -1933,7 +2140,7 @@ raise SystemExit(int(st["rc"]))
             profile_max_output_tokens=2000,
             ledger=ld3,
             repo_root=auth_repo,
-            expected_main_commit=main_sha,
+            expected_main_commit=main_sha3,
             expected_model_version=up3.model,
             allowed_request_body_keys=("model", "max_tokens"),
             allowed_request_headers=("content-type",),
@@ -2060,6 +2267,8 @@ raise SystemExit(int(st["rc"]))
         )
         self.addCleanup(up.close)
         ledger = self._make_ledger(root / "l", reg_id="g0-authrerun-1")
+        main_sha = _commit_marker_for_ledger(auth_repo, self.dl, ledger)
+        _write_state(True)
         pf, _ = self.runner.make_verified_bound_proxy_factory(
             ledger=ledger,
             repo_root=auth_repo,
@@ -2174,6 +2383,7 @@ raise SystemExit(int(st["rc"]))
         up = _ScriptedUpstream(responses)
         self.addCleanup(up.close)
         ledger = self._make_ledger(root / "l", reg_id="g0-manrec-1")
+        main_sha = _commit_marker_for_ledger(auth_repo, self.dl, ledger)
         pf = self.runner.make_loopback_test_proxy_factory(
             model_endpoint=f"http://{up.host}:{up.port}/v1/messages",
             network_allowlist=(f"{up.host}:{up.port}",),
@@ -2319,6 +2529,2239 @@ raise SystemExit(int(st["rc"]))
         reconciled3 = self.runner.reconcile_manifest_spend_with_ledger(man_p, dispatches_p)
         self.assertEqual(reconciled3["manifest_total_usd_micros"], 42_000)
         self.assertEqual(reconciled3["ledger_total_usd_micros"], 42_000)
+
+    def _base_cli_run_config(
+        self,
+        *,
+        work_dir: Path,
+        auth_repo: Path,
+        main_sha: str,
+        auth_rel: str,
+        task_repo: Path,
+        base_commit: str,
+        cfg_dir: Path,
+        hook_sha: str,
+        agent_tok: Path,
+        exp_ans: Path,
+        endpoint: str,
+        allowlist: list[str],
+        reg_id: str = "g0-fixedroot-1",
+        budget_line: str = "B-01",
+        limit_total: int = 25_000,
+        part_main: int = 25_000,
+    ) -> dict[str, Any]:
+        return {
+            "ledger": {
+                "budget_line": budget_line,
+                "registration_id": reg_id,
+                "authorization_seq": 1,
+                "limit_total_usd_micros": limit_total,
+                "part_limits_usd_micros": {
+                    "smoke": 2_000_000 if limit_total >= 10_000_000 else 0,
+                    "pilot": 4_000_000 if limit_total >= 10_000_000 else 0,
+                    "canary": 4_000_000 if limit_total >= 10_000_000 else 0,
+                    "main": part_main,
+                },
+            },
+            "repo_root": str(auth_repo),
+            "authorization_file": auth_rel,
+            "model_endpoint": endpoint,
+            "network_allowlist": allowlist,
+            "prices": _sample_prices(),
+            "profile_max_output_tokens": 2000,
+            "expected_model_version": "syn-model-v1",
+            "allowed_request_body_keys": ["model", "max_tokens"],
+            "allowed_request_headers": ["content-type"],
+            "registration_id": reg_id,
+            "level": "gate0",
+            "outcomes_path": str(work_dir / "out" / "outcomes.jsonl"),
+            "transcript_manifest_path": str(work_dir / "out" / "manifest.json"),
+            "registration_commit": main_sha,
+            "shared_host_config_dir": str(cfg_dir),
+            "expected_hook_config_sha256": hook_sha,
+            "arm_loopback_port": 18981,
+            "agent_token_source": str(agent_tok),
+            "budget_line": budget_line,
+            "part": "main",
+            "c_cap_usd_micros": part_main,
+            "expected_runs_per_arm": 1,
+            "interim_seed": 7,
+            "require_bwrap_isolation": False,
+            "require_grader_bwrap_isolation": False,
+            "plan": [
+                {
+                    "repo": "syn/r",
+                    "cluster_id": "c1",
+                    "arm": "No-Mem-Matched",
+                    "run_index": 0,
+                    "repo_source": str(task_repo),
+                    "base_commit": base_commit,
+                    "subtasks": [
+                        {
+                            "subtask_id": "s1",
+                            "prompt": "p1",
+                            "answer_file": "ans.txt",
+                            "expected_answer_path": str(exp_ans),
+                        }
+                    ],
+                }
+            ],
+        }
+
+    def test_run_eval_cli_rejects_config_ledger_and_eval_root_overrides(self) -> None:
+        """Run config MUST NOT specify eval_root, ledger_root, dispatches_path, or inflight_log_path (plan2:P0-5, plan2:D-79)."""
+        self.assertEqual(self.run_eval.FIXED_EVAL_ROOT, Path("/var/tmp/rsia-eval-root"))
+        self.assertEqual(self.dl.FIXED_LEDGER_ROOT, Path("/var/lib/rsia-eval-ledger"))
+        self.assertEqual(self.dl.FIXED_LEDGER_INIT_ROOT, Path("/var/lib/rsia-eval-ledger-init"))
+        self.assertEqual(self.dl.LOOPBACK_EVAL_ROOT, Path("/var/tmp/rsia-eval-loopback"))
+        self.assertEqual(self.dl.LOOPBACK_LEDGER_ROOT, Path("/var/tmp/rsia-eval-loopback/ledger"))
+        prod_src = (RUNNER_DIR / "run_eval.py").read_text(encoding="utf-8")
+        self.assertNotIn('cfg["eval_root"]', prod_src)
+        self.assertNotIn('ledger_cfg_raw["ledger_root"]', prod_src)
+        self.assertNotIn('ledger_cfg_raw["dispatches_path"]', prod_src)
+        self.assertNotIn('ledger_cfg_raw["inflight_log_path"]', prod_src)
+        self.assertNotIn("os.environ", prod_src)
+
+        root = self._make_owned_temp_base("rsia-fixedroot-refuse-")
+        auth_repo, main_sha, auth_rel = _make_git_auth_repo(
+            root, registration_id="g0-fixedroot-1", limit_total=25_000, part_main=25_000
+        )
+        task_repo, base_commit = _make_task_repo(root)
+        cfg_dir, hook_sha = _make_host_config_dir(root, self.sb)
+        agent_tok = root / "agent.tok"
+        agent_tok.write_text("tok\n", encoding="utf-8")
+        os.chmod(agent_tok, 0o600)
+        exp_ans = root / "expected" / "ans.txt"
+        exp_ans.parent.mkdir()
+        exp_ans.write_text("ok\n", encoding="utf-8")
+
+        base_cfg = self._base_cli_run_config(
+            work_dir=root / "work",
+            auth_repo=auth_repo,
+            main_sha=main_sha,
+            auth_rel=auth_rel,
+            task_repo=task_repo,
+            base_commit=base_commit,
+            cfg_dir=cfg_dir,
+            hook_sha=hook_sha,
+            agent_tok=agent_tok,
+            exp_ans=exp_ans,
+            endpoint="https://api.example.invalid/v1/messages",
+            allowlist=["api.example.invalid"],
+        )
+
+        patch_stack, roots = self._patch_fixed_roots(root, create_persistent_roots=True)
+        fixed_eval_root = roots["fixed_eval_root"]
+        fixed_ledger_root = roots["fixed_ledger_root"]
+        derived_series = fixed_ledger_root / "reports" / "gate0" / "g0-fixedroot-1"
+        bad_cases: list[tuple[str, Any]] = [
+            ("ledger.ledger_root_alt", lambda c: c["ledger"].__setitem__("ledger_root", str(root / "alt-ledger"))),
+            ("ledger.ledger_root_derived", lambda c: c["ledger"].__setitem__("ledger_root", str(fixed_ledger_root))),
+            ("ledger.ledger_root_none", lambda c: c["ledger"].__setitem__("ledger_root", None)),
+            ("ledger.dispatches_path_alt", lambda c: c["ledger"].__setitem__("dispatches_path", str(root / "d" / "dispatches.jsonl"))),
+            ("ledger.dispatches_path_derived", lambda c: c["ledger"].__setitem__("dispatches_path", str(derived_series / "dispatches.jsonl"))),
+            ("ledger.inflight_log_path_alt", lambda c: c["ledger"].__setitem__("inflight_log_path", str(derived_series / "inflight.jsonl"))),
+            ("ledger.eval_root", lambda c: c["ledger"].__setitem__("eval_root", str(root / "other-eval"))),
+            ("ledger.unknown_key", lambda c: c["ledger"].__setitem__("extra_root", str(root / "x"))),
+            ("top.eval_root_alt", lambda c: c.__setitem__("eval_root", str(root / "other-eval"))),
+            ("top.eval_root_fixed", lambda c: c.__setitem__("eval_root", str(fixed_eval_root))),
+            ("top.eval_root_none", lambda c: c.__setitem__("eval_root", None)),
+            ("top.ledger_root", lambda c: c.__setitem__("ledger_root", str(root / "alt-ledger"))),
+            ("top.dispatches_path", lambda c: c.__setitem__("dispatches_path", str(derived_series / "dispatches.jsonl"))),
+            ("top.inflight_log_path", lambda c: c.__setitem__("inflight_log_path", str(derived_series / "inflight.jsonl"))),
+            ("prior.dispatches_path", lambda c: c["ledger"].update({
+                "authorization_seq": 2,
+                "prior_authorizations": [{"authorization_seq": 1, "dispatches_path": str(derived_series / "dispatches.jsonl")}],
+            })),
+            ("prior.inflight_log_path", lambda c: c["ledger"].update({
+                "authorization_seq": 2,
+                "prior_authorizations": [{"authorization_seq": 1, "inflight_log_path": str(derived_series / "inflight.jsonl")}],
+            })),
+            ("mismatched_budget_line", lambda c: c.__setitem__("budget_line", "B-06")),
+            ("mismatched_registration_id", lambda c: c.__setitem__("registration_id", "g0-other-9")),
+            ("bool_auth_seq", lambda c: c["ledger"].__setitem__("authorization_seq", True)),
+        ]
+
+        with (
+            patch_stack,
+            mock.patch.object(self.run_eval, "run_production_evaluation") as spy_run,
+        ):
+            for label, mutator in bad_cases:
+                with self.subTest(refuse=label):
+                    cfg_copy = json.loads(json.dumps(base_cfg))
+                    mutator(cfg_copy)
+                    cfg_path = root / f"cfg-{label.replace('.', '_')}.json"
+                    cfg_path.write_text(json.dumps(cfg_copy), encoding="utf-8")
+                    with self.assertRaises(self.runner.PreDispatchCheckError) as err_ctx:
+                        self.run_eval.main(["--config", str(cfg_path)])
+                    if any(
+                        tok in label
+                        for tok in ("eval_root", "ledger_root", "dispatches_path", "inflight_log_path")
+                    ):
+                        self.assertIn("must not specify", str(err_ctx.exception))
+                    self.assertEqual(spy_run.call_count, 0)
+                    self.assertEqual(list(fixed_ledger_root.iterdir()), [])
+                    self.assertFalse(fixed_eval_root.exists())
+
+            # Unknown CLI flags (e.g. --eval-root / --ledger-root) MUST be rejected by argparse.
+            import contextlib, io
+
+            valid_cfg_path = root / "cfg-valid-for-flag.json"
+            valid_cfg_path.write_text(json.dumps(base_cfg), encoding="utf-8")
+            for bad_flag in ("--eval-root", "--ledger-root", "--dispatches-path"):
+                with self.subTest(cli_flag=bad_flag):
+                    with contextlib.redirect_stderr(io.StringIO()):
+                        with self.assertRaises(SystemExit) as cm:
+                            self.run_eval.main(["--config", str(valid_cfg_path), bad_flag, str(root / "override")])
+                    self.assertNotEqual(cm.exception.code, 0)
+            self.assertEqual(spy_run.call_count, 0)
+
+            # Symlink at FIXED_EVAL_ROOT or derived dispatches.jsonl MUST be refused fail-closed.
+            real_target = root / "real-target"
+            real_target.mkdir()
+            sym_eval_root = root / "sym-eval-root"
+            sym_eval_root.symlink_to(real_target)
+            with mock.patch.object(self.run_eval, "FIXED_EVAL_ROOT", sym_eval_root):
+                with self.assertRaises(self.runner.PreDispatchCheckError):
+                    self.run_eval.main(["--config", str(valid_cfg_path)])
+
+            derived_series.mkdir(parents=True)
+            (derived_series / "dispatches.jsonl").symlink_to(real_target / "fake.jsonl")
+            with self.assertRaises(self.runner.PreDispatchCheckError):
+                self.run_eval.main(["--config", str(valid_cfg_path)])
+            (derived_series / "dispatches.jsonl").unlink()
+            shutil.rmtree(fixed_ledger_root / "reports")
+
+            # repo_root enclosing FIXED_EVAL_ROOT / FIXED_LEDGER_ROOT MUST be refused fail-closed.
+            bad_repo_cfg = json.loads(json.dumps(base_cfg))
+            bad_repo_cfg["repo_root"] = str(root)
+            bad_repo_path = root / "cfg-bad-repo.json"
+            bad_repo_path.write_text(json.dumps(bad_repo_cfg), encoding="utf-8")
+            with self.assertRaises(self.runner.PreDispatchCheckError):
+                self.run_eval.main(["--config", str(bad_repo_path)])
+
+        # Direct Python non-loopback call to run_production_evaluation MUST also reject
+        # custom eval_root before calling make_verified_bound_proxy_factory, and custom
+        # ledger_root before running the budget validator script.
+        alt_ledger = self._make_ledger(root / "alt-direct-ledger", reg_id="g0-fixedroot-1")
+        subtask_direct = self.runner.SubtaskSpec(
+            subtask_id="s1", prompt="p1", test_command=["/usr/bin/true"]
+        )
+        plan_direct = [
+            self.runner.ArmRunSpec(
+                "syn/r", "c1", "No-Mem-Matched", 0, task_repo, base_commit, (subtask_direct,)
+            )
+        ]
+        direct_kw: dict[str, Any] = {
+            "ledger": alt_ledger,
+            "repo_root": auth_repo,
+            "authorization_file": auth_rel,
+            "model_endpoint": "https://api.example.invalid/v1/messages",
+            "network_allowlist": ("api.example.invalid",),
+            "prices": _sample_prices(),
+            "profile_max_output_tokens": 2000,
+            "expected_model_version": "syn-model-v1",
+            "allowed_request_body_keys": ("model", "max_tokens"),
+            "allowed_request_headers": ("content-type",),
+            "registration_id": "g0-fixedroot-1",
+            "level": "gate0",
+            "eval_root": root / "custom-direct-eval",
+            "outcomes_path": root / "out-direct" / "outcomes.jsonl",
+            "transcript_manifest_path": root / "out-direct" / "manifest.json",
+            "registration_commit": main_sha,
+            "shared_host_config_dir": cfg_dir,
+            "expected_hook_config_sha256": hook_sha,
+            "arm_loopback_port": 18980,
+            "agent_token_source": agent_tok,
+            "budget_line": "B-01",
+            "part": "main",
+            "c_cap_usd_micros": 25_000,
+            "plan": plan_direct,
+            "expected_runs_per_arm": 1,
+            "interim_seed": 7,
+            "require_bwrap_isolation": True,
+            "require_grader_bwrap_isolation": True,
+            "bwrap_executor_argv": ("/usr/bin/true",),
+        }
+        patch_stack2, roots2 = self._patch_fixed_roots(root, create_persistent_roots=True)
+        with (
+            patch_stack2,
+            mock.patch.object(
+                self.run_eval.runner_mod,
+                "make_verified_bound_proxy_factory",
+                wraps=self.run_eval.runner_mod.make_verified_bound_proxy_factory,
+            ) as spy_direct_pf,
+            mock.patch.object(
+                self.run_eval.runner_mod,
+                "_verify_authorization_online",
+            ) as spy_online_val,
+        ):
+            with self.assertRaisesRegex(self.runner.PreDispatchCheckError, "eval_root"):
+                self.run_eval.run_production_evaluation(**direct_kw)
+            self.assertEqual(spy_direct_pf.call_count, 0)
+            self.assertEqual(spy_online_val.call_count, 0)
+
+            direct_kw_fixed_eval = dict(direct_kw, eval_root=roots2["fixed_eval_root"])
+            with self.assertRaisesRegex(self.runner.PreDispatchCheckError, "ledger_root"):
+                self.run_eval.run_production_evaluation(**direct_kw_fixed_eval)
+            self.assertEqual(spy_online_val.call_count, 0)
+
+        # Subprocess end-to-end check: env vars and config overrides cannot bypass FIXED_EVAL_ROOT.
+        sub_cfg = json.loads(json.dumps(base_cfg))
+        sub_cfg["eval_root"] = str(root / "sub-eval")
+        sub_cfg_path = root / "sub-bad.json"
+        sub_cfg_path.write_text(json.dumps(sub_cfg), encoding="utf-8")
+        sub_env = dict(os.environ)
+        sub_env["RSIA_EVAL_ROOT"] = str(root / "env-eval")
+        sub_env["EVAL_ROOT"] = str(root / "env-eval")
+        sub_env["LEDGER_ROOT"] = str(root / "env-ledger")
+        proc = subprocess.run(
+            [sys.executable, str(RUNNER_DIR / "run_eval.py"), "--config", str(sub_cfg_path)],
+            cwd=root,
+            env=sub_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("eval_root", proc.stderr)
+        self.assertFalse((root / "sub-eval").exists())
+        self.assertFalse((root / "env-eval").exists())
+        self.assertFalse((root / "env-ledger").exists())
+
+    def test_run_eval_cli_preserves_prior_spend_across_directory_changes(self) -> None:
+        """Changing working directory / config directory / output directory still reads prior spend from FIXED_LEDGER_ROOT and enforces hard stop (plan2:P0-5, plan2:D-79)."""
+        root = self._make_owned_temp_base("rsia-fixedroot-persist-")
+        dir_a = root / "workspace-a"
+        dir_b = root / "workspace-b"
+        dir_a.mkdir()
+        dir_b.mkdir()
+
+        limit_total = 10_045_000
+        part_main = 45_000
+        auth_repo, main_sha, auth_rel = _make_git_auth_repo(
+            root, registration_id="g0-fixedroot-1", limit_total=limit_total, part_main=part_main
+        )
+        task_repo, base_commit = _make_task_repo(root)
+        cfg_dir, hook_sha = _make_host_config_dir(root, self.sb)
+        agent_tok = root / "agent.tok"
+        agent_tok.write_text("tok\n", encoding="utf-8")
+        os.chmod(agent_tok, 0o600)
+        exp_ans = root / "expected" / "ans.txt"
+        exp_ans.parent.mkdir()
+        exp_ans.write_text("ok\n", encoding="utf-8")
+
+        up = _ScriptedUpstream(
+            [
+                {
+                    "mode": "json",
+                    "status": 200,
+                    "body": {
+                        "id": "msg-fixed-1",
+                        "model": "syn-model-v1",
+                        "content": [{"type": "text", "text": "ok"}],
+                        "usage": {"input_tokens": 1_000, "output_tokens": 1_000},
+                    },
+                }
+            ]
+        )
+        self.addCleanup(up.close)
+
+        cfg_a = self._base_cli_run_config(
+            work_dir=dir_a,
+            auth_repo=auth_repo,
+            main_sha=main_sha,
+            auth_rel=auth_rel,
+            task_repo=task_repo,
+            base_commit=base_commit,
+            cfg_dir=cfg_dir,
+            hook_sha=hook_sha,
+            agent_tok=agent_tok,
+            exp_ans=exp_ans,
+            endpoint="https://api.example.invalid/v1/messages",
+            allowlist=["api.example.invalid"],
+            limit_total=limit_total,
+            part_main=part_main,
+        )
+        cfg_b = self._base_cli_run_config(
+            work_dir=dir_b,
+            auth_repo=auth_repo,
+            main_sha=main_sha,
+            auth_rel=auth_rel,
+            task_repo=task_repo,
+            base_commit=base_commit,
+            cfg_dir=cfg_dir,
+            hook_sha=hook_sha,
+            agent_tok=agent_tok,
+            exp_ans=exp_ans,
+            endpoint="https://api.example.invalid/v1/messages",
+            allowlist=["api.example.invalid"],
+            limit_total=limit_total,
+            part_main=part_main,
+        )
+        cfg_a_path = dir_a / "run_a.json"
+        cfg_b_path = dir_b / "run_b.json"
+        cfg_a_path.write_text(json.dumps(cfg_a), encoding="utf-8")
+        cfg_b_path.write_text(json.dumps(cfg_b), encoding="utf-8")
+
+        observed_runs: list[dict[str, Any]] = []
+        active_main_sha = [main_sha]
+
+        def _dispatch_one_call_via_real_ledger(*, ledger: Any, eval_root: Path, **kwargs: Any) -> dict[str, Any]:
+            prior_settled = ledger.settled_total_current
+            run_idx = len(observed_runs)
+            guarded_gate = self.runner.make_guarded_dispatch_gate(
+                ledger,
+                repo_root=kwargs["repo_root"],
+                expected_main_commit=active_main_sha[0],
+            )
+            ctx = self.mp.BoundDispatchContext(
+                budget_line=kwargs["budget_line"],
+                registration_id=kwargs["registration_id"],
+                preimage=self.mp.ArmRunPreimage(
+                    kwargs["registration_id"], f"c-{run_idx}", "No-Mem-Matched", None, 0, 0
+                ),
+                part=kwargs["part"],
+                attempt_no=0,
+                c_cap_usd_micros=kwargs["c_cap_usd_micros"],
+            )
+            price_obj = self.mp.PriceSnapshot.from_dict(kwargs["prices"])
+            proxy = self.mp.MeteringProxyServer(
+                self.mp.MeteringProxyConfig(
+                    model_endpoint=f"http://{up.host}:{up.port}/v1/messages",
+                    network_allowlist=(f"{up.host}:{up.port}",),
+                    prices=price_obj,
+                    profile_max_output_tokens=kwargs["profile_max_output_tokens"],
+                    bound_context=ctx,
+                    dispatch_gate=guarded_gate,
+                    expected_model_version=kwargs["expected_model_version"],
+                    allowed_request_body_keys=kwargs["allowed_request_body_keys"],
+                    allowed_request_headers=kwargs["allowed_request_headers"],
+                    bind_host="127.0.0.1",
+                    bind_port=0,
+                )
+            )
+            proxy.start()
+            try:
+                status = _post_model_call(proxy.base_url, f"{up.host}:{up.port}", up.model)
+            finally:
+                proxy.close()
+            rec = {
+                "eval_root": eval_root,
+                "ledger_root": ledger.config.ledger_root,
+                "dispatches_path": ledger.config.dispatches_path,
+                "prior_settled": prior_settled,
+                "after_settled": ledger.settled_total_current,
+                "http_status": status,
+                "stopped": ledger.stopped,
+            }
+            observed_runs.append(rec)
+            return {"prior_settled": prior_settled, "after_settled": ledger.settled_total_current, "status": status}
+
+        orig_cwd = os.getcwd()
+        self.addCleanup(os.chdir, orig_cwd)
+        patch_stack, roots = self._patch_fixed_roots(root, create_persistent_roots=True)
+        expected_eval_root = roots["fixed_eval_root"].resolve()
+        expected_ledger_root = roots["fixed_ledger_root"].resolve()
+        expected_dispatches = expected_ledger_root / "reports" / "gate0" / "g0-fixedroot-1" / "dispatches.jsonl"
+
+        import contextlib, io
+
+        gh_patch, _gh = self._patch_budget_github(lambda: auth_repo)
+        with (
+            patch_stack,
+            gh_patch,
+            mock.patch.object(self.run_eval, "run_production_evaluation", side_effect=_dispatch_one_call_via_real_ledger),
+        ):
+            # Explicit --init-ledger before first non-loopback run, then commit ledger-init.json on origin/main.
+            os.chdir(dir_a)
+            init_buf = io.StringIO()
+            with contextlib.redirect_stdout(init_buf):
+                rc_init = self.run_eval.main(["--config", str(cfg_a_path), "--init-ledger"])
+            self.assertEqual(rc_init, 0)
+            self.assertEqual(len(observed_runs), 0)
+            init_out = json.loads(init_buf.getvalue().strip())
+            marker_in_repo = auth_repo / init_out["main_init_marker_rel_path"]
+            marker_in_repo.parent.mkdir(parents=True, exist_ok=True)
+            marker_in_repo.write_bytes(Path(init_out["init_marker_path"]).read_bytes())
+            _git(auth_repo, "add", init_out["main_init_marker_rel_path"])
+            _git(auth_repo, "commit", "-m", "commit fixedroot ledger-init marker")
+            active_main_sha[0] = _sync_origin_main(auth_repo)
+
+            # Run 1 from dir_a: recovers initialized ledger under FIXED_LEDGER_ROOT and spends 18_000 micros.
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc1 = self.run_eval.main(["--config", str(cfg_a_path)])
+            self.assertEqual(rc1, 0)
+            self.assertEqual(len(observed_runs), 1)
+            self.assertEqual(observed_runs[0]["eval_root"], expected_eval_root)
+            self.assertEqual(observed_runs[0]["ledger_root"], expected_ledger_root)
+            self.assertEqual(observed_runs[0]["dispatches_path"], expected_dispatches)
+            self.assertEqual(observed_runs[0]["prior_settled"], 0)
+            self.assertEqual(observed_runs[0]["after_settled"], 18_000)
+            self.assertEqual(observed_runs[0]["http_status"], 200)
+            self.assertEqual(up.call_count, 1)
+            self.assertTrue(expected_dispatches.is_file())
+
+            # Run 2 from dir_b (different cwd, different config path, different output dir):
+            # MUST recover the SAME ledger under FIXED_LEDGER_ROOT, read prior_settled=18_000,
+            # and hard-stop before forwarding a second call that would exceed main part limit 45_000!
+            os.chdir(dir_b)
+            rc2 = self.run_eval.main(["--config", str(cfg_b_path)])
+            self.assertEqual(rc2, 0)
+            self.assertEqual(len(observed_runs), 2)
+            self.assertEqual(observed_runs[1]["eval_root"], expected_eval_root)
+            self.assertEqual(observed_runs[1]["ledger_root"], expected_ledger_root)
+            self.assertEqual(observed_runs[1]["dispatches_path"], expected_dispatches)
+            self.assertEqual(observed_runs[1]["prior_settled"], 18_000)
+            self.assertEqual(observed_runs[1]["after_settled"], 18_000)
+            self.assertEqual(observed_runs[1]["http_status"], 429)
+            self.assertTrue(observed_runs[1]["stopped"])
+            self.assertEqual(up.call_count, 1, "over-budget call from new directory must never reach upstream")
+            self.assertFalse((dir_b / "ledger").exists())
+            self.assertFalse((dir_a / "ledger").exists())
+
+            # Verify X-plane non-registration line (B-05) derives under FIXED_LEDGER_ROOT / reports/budget/B-05,
+            # loopback derives under LOOPBACK_LEDGER_ROOT, and non-X-plane line (B-10) is refused fail-closed.
+            eval_r, l_root, d_path, i_path = self.run_eval.derive_fixed_ledger_paths("B-05", None, is_loopback=False)
+            self.assertEqual(eval_r, expected_eval_root)
+            self.assertEqual(l_root, expected_ledger_root)
+            self.assertEqual(d_path, expected_ledger_root / "reports" / "budget" / "B-05" / "dispatches.jsonl")
+            self.assertEqual(i_path, expected_ledger_root / "reports" / "budget" / "B-05" / "inflight.jsonl")
+            lp_eval, lp_lroot, lp_d, lp_i = self.run_eval.derive_fixed_ledger_paths("B-05", None, is_loopback=True)
+            self.assertEqual(lp_eval, roots["loopback_eval_root"].resolve())
+            self.assertEqual(lp_lroot, roots["loopback_ledger_root"].resolve())
+            self.assertEqual(lp_d, roots["loopback_ledger_root"].resolve() / "reports" / "budget" / "B-05" / "dispatches.jsonl")
+            self.assertEqual(lp_i, roots["loopback_ledger_root"].resolve() / "reports" / "budget" / "B-05" / "inflight.jsonl")
+            with self.assertRaises(self.runner.PreDispatchCheckError):
+                self.run_eval.derive_fixed_ledger_paths("B-10", None, is_loopback=False)
+
+            auth_s2_rel = "eval/gate0/g0-fixedroot-1/budget-auth-gate0-g0-fixedroot-1-s2.json"
+            auth_s2_path = auth_repo / auth_s2_rel
+            auth_s2_path.parent.mkdir(parents=True, exist_ok=True)
+            auth_s2_path.write_text(
+                json.dumps(
+                    {
+                        "schema": "rsia.budget_authorization.v1",
+                        "budget_line": "B-01",
+                        "attempt": 1,
+                        "registration_id": "g0-fixedroot-1",
+                        "authorization_seq": 2,
+                        "limit_usd_micros": limit_total,
+                        "parts": [
+                            {"part": "canary", "limit_usd_micros": 4_000_000},
+                            {"part": "main", "limit_usd_micros": part_main},
+                            {"part": "pilot", "limit_usd_micros": 4_000_000},
+                            {"part": "smoke", "limit_usd_micros": 2_000_000},
+                        ],
+                    },
+                    indent=2,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            cfg_seq2 = json.loads(json.dumps(cfg_b))
+            cfg_seq2["authorization_file"] = auth_s2_rel
+            cfg_seq2["ledger"]["authorization_seq"] = 2
+            cfg_seq2["ledger"]["prior_authorizations"] = [
+                {"authorization_seq": 1}
+            ]
+            e_r2, hc2 = self.run_eval.build_hard_stop_config_from_run_config(cfg_seq2)
+            self.assertEqual(e_r2, expected_eval_root)
+            self.assertEqual(len(hc2.prior_authorizations), 1)
+            self.assertEqual(
+                hc2.prior_authorizations[0].part_names,
+                ("canary", "main", "pilot", "smoke"),
+            )
+            self.assertEqual(hc2.prior_authorizations[0].dispatches_path, expected_dispatches)
+            self.assertEqual(
+                hc2.prior_authorizations[0].resolved_inflight_path,
+                expected_dispatches.parent / "inflight.jsonl",
+            )
+
+    def test_fixed_ledger_explicit_init_lost_detection_and_decision_table(self) -> None:
+        """Tests (a)-(e): non-loopback uninitialized refusal, idempotent --init-ledger, lost-ledger refusal (seq 1 & 2), missing-marker backfill, and interrupted-init resume."""
+        import contextlib, io
+
+        root = self._make_owned_temp_base("rsia-fixedroot-table-")
+        auth_repo, main_sha, auth_rel = _make_git_auth_repo(
+            root, registration_id="g0-table-1", limit_total=10_045_000, part_main=45_000
+        )
+        task_repo, base_commit = _make_task_repo(root)
+        cfg_dir, hook_sha = _make_host_config_dir(root, self.sb)
+        agent_tok = root / "agent.tok"
+        agent_tok.write_text("tok\n", encoding="utf-8")
+        os.chmod(agent_tok, 0o600)
+        exp_ans = root / "expected" / "ans.txt"
+        exp_ans.parent.mkdir()
+        exp_ans.write_text("ok\n", encoding="utf-8")
+
+        def _write_cfg(
+            name: str,
+            *,
+            reg_id: str,
+            auth_seq: int = 1,
+            priors: list[dict[str, Any]] | None = None,
+            attempt: int = 1,
+            commit_on_main: bool = False,
+        ) -> Path:
+            if reg_id == "g0-table-1" and auth_seq == 1:
+                use_auth_rel = auth_rel
+            else:
+                seq_sfx = "" if auth_seq == 1 else f"-s{auth_seq}"
+                use_auth_rel = f"eval/gate0/{reg_id}/budget-auth-gate0-{reg_id}{seq_sfx}.json"
+                use_auth_path = auth_repo / use_auth_rel
+                use_auth_path.parent.mkdir(parents=True, exist_ok=True)
+                use_auth_path.write_text(
+                    json.dumps(
+                        {
+                            "schema": "rsia.budget_authorization.v1",
+                            "budget_line": "B-01",
+                            "attempt": attempt,
+                            "registration_id": reg_id,
+                            "authorization_seq": auth_seq,
+                            "limit_usd_micros": 10_045_000,
+                            "parts": [
+                                {"part": "canary", "limit_usd_micros": 4_000_000},
+                                {"part": "main", "limit_usd_micros": 45_000},
+                                {"part": "pilot", "limit_usd_micros": 4_000_000},
+                                {"part": "smoke", "limit_usd_micros": 2_000_000},
+                            ],
+                        },
+                        indent=2,
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
+                if commit_on_main:
+                    _git(auth_repo, "add", use_auth_rel)
+                    _git(auth_repo, "commit", "-m", f"commit auth {reg_id} seq={auth_seq}")
+                    _sync_origin_main(auth_repo)
+            cfg = self._base_cli_run_config(
+                work_dir=root / f"work-{name}",
+                auth_repo=auth_repo,
+                main_sha=main_sha,
+                auth_rel=use_auth_rel,
+                task_repo=task_repo,
+                base_commit=base_commit,
+                cfg_dir=cfg_dir,
+                hook_sha=hook_sha,
+                agent_tok=agent_tok,
+                exp_ans=exp_ans,
+                endpoint="https://api.example.invalid/v1/messages",
+                allowlist=["api.example.invalid"],
+                reg_id=reg_id,
+                limit_total=10_045_000,
+                part_main=45_000,
+            )
+            cfg["ledger"]["authorization_seq"] = auth_seq
+            if priors is not None:
+                cfg["ledger"]["prior_authorizations"] = priors
+            p = root / f"cfg-{name}.json"
+            p.write_text(json.dumps(cfg), encoding="utf-8")
+            return p
+
+        patch_stack, roots = self._patch_fixed_roots(root, create_persistent_roots=True)
+        fixed_ledger_root = roots["fixed_ledger_root"]
+        fixed_init_root = roots["fixed_init_root"]
+        gh_patch, _gh = self._patch_budget_github(lambda: auth_repo)
+
+        with patch_stack, gh_patch:
+            # (a) Non-loopback, empty dirs, no marker, without --init-ledger -> refused fail-closed!
+            cfg_a_path = _write_cfg("a", reg_id="g0-table-1")
+            with (
+                mock.patch.object(
+                    self.run_eval.runner_mod,
+                    "make_verified_bound_proxy_factory",
+                    wraps=self.run_eval.runner_mod.make_verified_bound_proxy_factory,
+                ) as spy_pf,
+                mock.patch.object(self.run_eval, "run_production_evaluation") as spy_run,
+            ):
+                with self.assertRaisesRegex(self.runner.PreDispatchCheckError, "ledger not initialized"):
+                    self.run_eval.main(["--config", str(cfg_a_path)])
+                self.assertEqual(spy_pf.call_count, 0)
+                self.assertEqual(spy_run.call_count, 0)
+                self.assertEqual(list(fixed_ledger_root.iterdir()), [])
+                self.assertEqual(list(fixed_init_root.iterdir()), [])
+
+            # (b) --init-ledger succeeds, writes both ledger files + JCS marker, returns 0 without running eval;
+            #     second --init-ledger returns 0 and leaves all 3 files byte-identical.
+            series_dir = fixed_ledger_root / "reports" / "gate0" / "g0-table-1"
+            d_path = series_dir / "dispatches.jsonl"
+            i_path = series_dir / "inflight.jsonl"
+            m_path = fixed_init_root / "reports" / "gate0" / "g0-table-1" / "ledger-init.json"
+            with mock.patch.object(self.run_eval, "run_production_evaluation") as spy_run:
+                buf1 = io.StringIO()
+                with contextlib.redirect_stdout(buf1):
+                    rc1 = self.run_eval.main(["--config", str(cfg_a_path), "--init-ledger"])
+                self.assertEqual(rc1, 0)
+                self.assertEqual(spy_run.call_count, 0)
+                out1 = json.loads(buf1.getvalue().strip())
+                self.assertEqual(out1["status"], "initialized")
+                self.assertTrue(d_path.is_file())
+                self.assertTrue(i_path.is_file())
+                self.assertTrue(m_path.is_file())
+
+                marker_doc = json.loads(m_path.read_text(encoding="utf-8"))
+                self.assertEqual(marker_doc["schema"], "rsia.ledger_init.v1")
+                self.assertEqual(marker_doc["budget_line"], "B-01")
+                self.assertEqual(marker_doc["registration_id"], "g0-table-1")
+                self.assertEqual(marker_doc["authorization_seq"], 1)
+                _, hcfg = self.run_eval.build_hard_stop_config_from_run_config(
+                    json.loads(cfg_a_path.read_text(encoding="utf-8"))
+                )
+                self.assertEqual(marker_doc["limit_digest"], self.dl._compute_limit_digest(hcfg))
+                self.assertIsInstance(marker_doc["created_at_utc"], str)
+
+                snap_before = (d_path.read_bytes(), i_path.read_bytes(), m_path.read_bytes())
+                buf2 = io.StringIO()
+                with contextlib.redirect_stdout(buf2):
+                    rc2 = self.run_eval.main(["--config", str(cfg_a_path), "--init-ledger"])
+                self.assertEqual(rc2, 0)
+                self.assertEqual(spy_run.call_count, 0)
+                out2 = json.loads(buf2.getvalue().strip())
+                self.assertEqual(out2["status"], "already_initialized")
+                snap_after = (d_path.read_bytes(), i_path.read_bytes(), m_path.read_bytes())
+                self.assertEqual(snap_before, snap_after)
+
+            # Record one settled spend of 18_000 micros directly on the ledger.
+            settled_after = self._record_direct_spend(hcfg, cluster_id="c-1", cost_usd_micros=18_000)
+            self.assertEqual(settled_after, 18_000)
+
+            # (d) Missing marker while ledger intact: normal run backfills marker BEFORE run_production_evaluation
+            #     and preserves prior spend = 18_000.
+            m_path.unlink()
+            self.assertFalse(os.path.lexists(m_path))
+            observed_d: dict[str, Any] = {}
+
+            def _check_backfill_before_run(*, ledger: Any, **kwargs: Any) -> dict[str, Any]:
+                observed_d["marker_exists_before_eval"] = os.path.lexists(m_path)
+                observed_d["prior_settled"] = ledger.settled_total_current
+                return {"ok": True}
+
+            with (
+                mock.patch.object(self.run_eval, "run_production_evaluation", side_effect=_check_backfill_before_run),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                rc_d = self.run_eval.main(["--config", str(cfg_a_path)])
+            self.assertEqual(rc_d, 0)
+            self.assertTrue(observed_d["marker_exists_before_eval"])
+            self.assertEqual(observed_d["prior_settled"], 18_000)
+            self.assertTrue(m_path.is_file())
+
+            # (d-init) Missing marker while ledger intact with --init-ledger: backfills marker only (0 eval calls).
+            m_path.unlink()
+            with mock.patch.object(self.run_eval, "run_production_evaluation") as spy_run_d:
+                buf_d = io.StringIO()
+                with contextlib.redirect_stdout(buf_d):
+                    rc_d2 = self.run_eval.main(["--config", str(cfg_a_path), "--init-ledger"])
+                self.assertEqual(rc_d2, 0)
+                self.assertEqual(spy_run_d.call_count, 0)
+                self.assertEqual(json.loads(buf_d.getvalue().strip())["status"], "marker_backfilled")
+                self.assertTrue(m_path.is_file())
+
+            # (c-1) Lost ledger (authorization_seq = 1): delete registration dir under FIXED_LEDGER_ROOT,
+            #       keep marker -> BOTH normal run and --init-ledger refuse with "ledger lost" + escalate hint,
+            #       creating zero new files.
+            shutil.rmtree(series_dir)
+            self.assertFalse(series_dir.exists())
+            self.assertTrue(os.path.lexists(m_path))
+            with mock.patch.object(self.run_eval, "run_production_evaluation") as spy_run:
+                for argv in (
+                    ["--config", str(cfg_a_path)],
+                    ["--config", str(cfg_a_path), "--init-ledger"],
+                ):
+                    with self.subTest(lost_seq1=argv):
+                        with self.assertRaises(self.runner.PreDispatchCheckError) as err_ctx:
+                            self.run_eval.main(argv)
+                        msg = str(err_ctx.exception)
+                        self.assertIn("ledger lost", msg)
+                        self.assertIn("stop dispatch under this authorization and escalate for ruling", msg)
+                        self.assertFalse(series_dir.exists())
+                self.assertEqual(spy_run.call_count, 0)
+
+                # Even corrupting marker bytes MUST still count as present (os.path.lexists) and refuse as ledger lost!
+                m_path.write_bytes(b"{corrupt-not-json")
+                with self.assertRaisesRegex(self.runner.PreDispatchCheckError, "ledger lost"):
+                    self.run_eval.main(["--config", str(cfg_a_path), "--init-ledger"])
+                self.assertFalse(series_dir.exists())
+
+            # (c-2) Lost ledger (authorization_seq = 2): initialize seq 1 & seq 2 (different reg), spend on seq 2,
+            #       delete seq 2 ledger dir while keeping seq 2 marker -> BOTH normal run and --init-ledger refuse!
+            cfg_s1_path = _write_cfg("s1", reg_id="g0-lost-s1", auth_seq=1, attempt=2, commit_on_main=True)
+            cfg_s2_path = _write_cfg(
+                "s2",
+                reg_id="g0-lost-s2",
+                auth_seq=2,
+                attempt=2,
+                priors=[{"authorization_seq": 1, "registration_id": "g0-lost-s1"}],
+            )
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(self.run_eval.main(["--config", str(cfg_s1_path), "--init-ledger"]), 0)
+            _, hcfg_s1 = self.run_eval.build_hard_stop_config_from_run_config(
+                json.loads(cfg_s1_path.read_text(encoding="utf-8"))
+            )
+            self._record_direct_spend(hcfg_s1, cluster_id="c-s1", cost_usd_micros=5_000)
+            with self.dl.HardStopDispatchLedger(hcfg_s1) as ld_s1_close:
+                ld_s1_close.recover()
+                ld_s1_close.stop_dispatch(reason="superseded_by_seq2")
+                ld_s1_close.prior_sum()
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(self.run_eval.main(["--config", str(cfg_s2_path), "--init-ledger"]), 0)
+            _, hcfg_s2 = self.run_eval.build_hard_stop_config_from_run_config(
+                json.loads(cfg_s2_path.read_text(encoding="utf-8"))
+            )
+            self._record_direct_spend(hcfg_s2, cluster_id="c-s2", cost_usd_micros=6_000)
+
+            s2_dir = fixed_ledger_root / "reports" / "gate0" / "g0-lost-s2"
+            s2_marker = fixed_init_root / "reports" / "gate0" / "g0-lost-s2" / "ledger-init.json"
+            shutil.rmtree(s2_dir)
+            self.assertFalse(s2_dir.exists())
+            self.assertTrue(os.path.lexists(s2_marker))
+            with mock.patch.object(self.run_eval, "run_production_evaluation") as spy_run:
+                for argv in (
+                    ["--config", str(cfg_s2_path)],
+                    ["--config", str(cfg_s2_path), "--init-ledger"],
+                ):
+                    with self.subTest(lost_seq2=argv):
+                        with self.assertRaises(self.runner.PreDispatchCheckError) as err_ctx:
+                            self.run_eval.main(argv)
+                        msg = str(err_ctx.exception)
+                        self.assertIn("ledger lost", msg)
+                        self.assertIn("stop dispatch under this authorization and escalate for ruling", msg)
+                        self.assertFalse(s2_dir.exists())
+                self.assertEqual(spy_run.call_count, 0)
+
+            # (c-3) Strict lstat on init marker: EACCES (not ENOENT) MUST refuse fail-closed even when ledger
+            #       files are absent, preventing silent empty-ledger re-init under unreadable marker dir.
+            import errno as _errno
+
+            orig_lstat = os.lstat
+
+            def _eacces_marker_lstat(path: Any, *a: Any, **kw: Any) -> Any:
+                if Path(os.fsdecode(path)) == m_path:
+                    raise PermissionError(_errno.EACCES, "Permission denied", str(path))
+                return orig_lstat(path, *a, **kw)
+
+            with (
+                mock.patch("os.lstat", side_effect=_eacces_marker_lstat),
+                mock.patch.object(self.run_eval, "run_production_evaluation") as spy_run_eacces,
+                mock.patch.object(
+                    self.dl.HardStopDispatchLedger,
+                    "initialize_new",
+                    wraps=self.dl.HardStopDispatchLedger.initialize_new,
+                ) as spy_init_eacces,
+            ):
+                for argv in (
+                    ["--config", str(cfg_a_path)],
+                    ["--config", str(cfg_a_path), "--init-ledger"],
+                ):
+                    with self.subTest(marker_eacces=argv):
+                        with self.assertRaisesRegex(self.runner.PreDispatchCheckError, "cannot inspect init marker"):
+                            self.run_eval.main(argv)
+                        self.assertFalse(series_dir.exists())
+                self.assertEqual(spy_run_eacces.call_count, 0)
+                self.assertEqual(spy_init_eacces.call_count, 0)
+
+            # (c-4) Marker exists alongside partial/interrupted ledger files that WOULD otherwise pass
+            #       _can_prove_interrupted_zero_spend_init -> --init-ledger MUST still refuse ("ledger damaged").
+            cfg_partial_path = _write_cfg("partial-with-marker", reg_id="g0-partial-marker-1", auth_seq=1, attempt=3)
+            pm_dir = fixed_ledger_root / "reports" / "gate0" / "g0-partial-marker-1"
+            pm_marker = fixed_init_root / "reports" / "gate0" / "g0-partial-marker-1" / "ledger-init.json"
+            _, hcfg_pm = self.run_eval.build_hard_stop_config_from_run_config(
+                json.loads(cfg_partial_path.read_text(encoding="utf-8"))
+            )
+            orig_init_new_pm = self.dl.HardStopDispatchLedger.initialize_new
+
+            def _stop_after_dispatches_pm(config: Any, **kw: Any) -> Any:
+                def _hook(stage: str) -> None:
+                    if stage == "after_fsync:init_dispatches":
+                        raise RuntimeError("stop after init_dispatches")
+                return orig_init_new_pm(config, _write_hook=_hook)
+
+            with mock.patch.object(self.dl.HardStopDispatchLedger, "initialize_new", side_effect=_stop_after_dispatches_pm):
+                with self.assertRaisesRegex(RuntimeError, "stop after init_dispatches"):
+                    self.run_eval.main(["--config", str(cfg_partial_path), "--init-ledger"])
+            # Confirm traces alone WOULD be provable zero-spend interrupted init, then place marker on disk.
+            prov_pm, _, _ = self.dl.HardStopDispatchLedger._can_prove_interrupted_zero_spend_init(hcfg_pm)
+            self.assertTrue(prov_pm)
+            self.run_eval._write_init_marker_atomic(
+                pm_marker, hcfg_pm, ledger_instance_id=self.dl.generate_ledger_instance_id()
+            )
+            with self.assertRaises(self.runner.PreDispatchCheckError) as err_pm:
+                self.run_eval.main(["--config", str(cfg_partial_path), "--init-ledger"])
+            self.assertIn("ledger damaged", str(err_pm.exception))
+            self.assertIn("stop dispatch under this authorization and escalate for ruling", str(err_pm.exception))
+            self.assertFalse((pm_dir / "inflight.jsonl").exists())
+
+            # (e) Hard-kill (os._exit) at EVERY _write_hook stage of initialize_new()!
+            #     First discover every stage emitted during a clean initialize_new run so none can be missed.
+            probe_cfg_path = _write_cfg("e-probe", reg_id="g0-hook-probe", auth_seq=1)
+            _, probe_hcfg = self.run_eval.build_hard_stop_config_from_run_config(
+                json.loads(probe_cfg_path.read_text(encoding="utf-8"))
+            )
+            discovered_stages: list[str] = []
+            with self.dl.HardStopDispatchLedger.initialize_new(
+                probe_hcfg, _write_hook=lambda st: discovered_stages.append(st)
+            ):
+                pass
+            self.assertIn("partial_write:init_sentinel", discovered_stages)
+            self.assertIn("after_fsync:init_dispatches", discovered_stages)
+            self.assertIn("after_fsync:init_inflight", discovered_stages)
+            self.assertIn("after_unlink:init_sentinel", discovered_stages)
+            self.assertEqual(len(discovered_stages), len(set(discovered_stages)))
+
+            kill_helper = (
+                "import json, os, sys\n"
+                "from pathlib import Path\n"
+                "sys.path.insert(0, str(Path(sys.argv[1])))\n"
+                "import dispatch_ledger as dl\n"
+                "target_stage = sys.argv[2]\n"
+                "spec = json.loads(sys.argv[3])\n"
+                "cfg = dl.HardStopConfig(\n"
+                "    budget_line=spec['budget_line'],\n"
+                "    registration_id=spec['registration_id'],\n"
+                "    authorization_seq=spec['authorization_seq'],\n"
+                "    limit_total_usd_micros=spec['limit_total_usd_micros'],\n"
+                "    part_limits_usd_micros=spec['part_limits_usd_micros'],\n"
+                "    dispatches_path=Path(spec['dispatches_path']),\n"
+                "    inflight_log_path=Path(spec['inflight_log_path']),\n"
+                "    ledger_root=Path(spec['ledger_root']),\n"
+                ")\n"
+                "def _hook(stage):\n"
+                "    if stage == target_stage:\n"
+                "        os._exit(99)\n"
+                "dl.HardStopDispatchLedger.initialize_new(cfg, _write_hook=_hook)\n"
+            )
+
+            for stage_idx, stage_name in enumerate(discovered_stages):
+                with self.subTest(interrupted_hook_stage=stage_name):
+                    reg_e = f"g0-intr-stage-{stage_idx}"
+                    cfg_e_path = _write_cfg(f"e-{stage_idx}", reg_id=reg_e, auth_seq=1, attempt=10 + stage_idx)
+                    _, hcfg_e = self.run_eval.build_hard_stop_config_from_run_config(
+                        json.loads(cfg_e_path.read_text(encoding="utf-8"))
+                    )
+                    e_dir = fixed_ledger_root / "reports" / "gate0" / reg_e
+                    e_marker = fixed_init_root / "reports" / "gate0" / reg_e / "ledger-init.json"
+                    e_sentinel = e_dir / self.dl.INIT_SENTINEL_NAME
+
+                    spec_json = json.dumps(
+                        {
+                            "budget_line": hcfg_e.budget_line,
+                            "registration_id": hcfg_e.registration_id,
+                            "authorization_seq": hcfg_e.authorization_seq,
+                            "limit_total_usd_micros": hcfg_e.limit_total_usd_micros,
+                            "part_limits_usd_micros": dict(hcfg_e.part_limits_usd_micros),
+                            "dispatches_path": str(hcfg_e.dispatches_path),
+                            "inflight_log_path": str(hcfg_e.inflight_log_path),
+                            "ledger_root": str(hcfg_e.ledger_root),
+                        }
+                    )
+                    proc_kill = subprocess.run(
+                        [sys.executable, "-c", kill_helper, str(RUNNER_DIR), stage_name, spec_json],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertEqual(
+                        proc_kill.returncode,
+                        99,
+                        f"expected hard os._exit(99) at {stage_name}, got rc={proc_kill.returncode} stderr={proc_kill.stderr}",
+                    )
+                    self.assertFalse(os.path.lexists(e_marker))
+
+                    with mock.patch.object(self.run_eval, "run_production_evaluation") as spy_run:
+                        # Before --init-ledger: every stage with sentinel or partial files refuses normal run!
+                        if stage_name != "after_unlink:init_sentinel":
+                            with self.assertRaises((self.dl.LedgerError, self.runner.PreDispatchCheckError)):
+                                self.run_eval.main(["--config", str(cfg_e_path)])
+                            self.assertEqual(spy_run.call_count, 0)
+                            self.assertFalse(os.path.lexists(e_marker))
+
+                        # --init-ledger MUST complete initialization cleanly at every single hook stage!
+                        buf_e = io.StringIO()
+                        with contextlib.redirect_stdout(buf_e):
+                            rc_e = self.run_eval.main(["--config", str(cfg_e_path), "--init-ledger"])
+                        self.assertEqual(rc_e, 0)
+                        self.assertEqual(spy_run.call_count, 0)
+                        out_e = json.loads(buf_e.getvalue().strip())
+                        expected_status = (
+                            "marker_backfilled"
+                            if stage_name == "after_unlink:init_sentinel"
+                            else "resumed_initialized"
+                        )
+                        self.assertEqual(out_e["status"], expected_status)
+                        self.assertTrue((e_dir / "dispatches.jsonl").is_file())
+                        self.assertTrue((e_dir / "inflight.jsonl").is_file())
+                        self.assertTrue(e_marker.is_file())
+                        self.assertFalse(os.path.lexists(e_sentinel))
+
+                        # Verify recovered spend is 0 and marker matches ledger config digest.
+                        with self.dl.HardStopDispatchLedger(hcfg_e) as ld_e:
+                            ld_e.recover()
+                            self.assertEqual(ld_e.settled_total_current, 0)
+                            self.assertEqual((e_dir / "dispatches.jsonl").read_bytes(), b"")
+                        marker_e_doc = json.loads(e_marker.read_text(encoding="utf-8"))
+                        self.assertEqual(marker_e_doc["schema"], "rsia.ledger_init.v1")
+                        self.assertEqual(marker_e_doc["budget_line"], hcfg_e.budget_line)
+                        self.assertEqual(marker_e_doc["registration_id"], hcfg_e.registration_id)
+                        self.assertEqual(marker_e_doc["authorization_seq"], hcfg_e.authorization_seq)
+                        self.assertEqual(marker_e_doc["limit_digest"], self.dl._compute_limit_digest(hcfg_e))
+
+                        # Re-running resume_interrupted_init or initialize_new after completion MUST be refused!
+                        with self.assertRaises(self.dl.LedgerError):
+                            self.dl.HardStopDispatchLedger.resume_interrupted_init(hcfg_e)
+                        with self.assertRaises(self.dl.LedgerError):
+                            self.dl.HardStopDispatchLedger.initialize_new(hcfg_e)
+
+                        # Re-running --init-ledger is an idempotent no-op, and deleting ledger dir refuses re-init.
+                        snap_e = (
+                            (e_dir / "dispatches.jsonl").read_bytes(),
+                            (e_dir / "inflight.jsonl").read_bytes(),
+                            e_marker.read_bytes(),
+                        )
+                        buf_e2 = io.StringIO()
+                        with contextlib.redirect_stdout(buf_e2):
+                            rc_e2 = self.run_eval.main(["--config", str(cfg_e_path), "--init-ledger"])
+                        self.assertEqual(rc_e2, 0)
+                        self.assertEqual(json.loads(buf_e2.getvalue().strip())["status"], "already_initialized")
+                        self.assertEqual(
+                            snap_e,
+                            (
+                                (e_dir / "dispatches.jsonl").read_bytes(),
+                                (e_dir / "inflight.jsonl").read_bytes(),
+                                e_marker.read_bytes(),
+                            ),
+                        )
+                        shutil.rmtree(e_dir)
+                        with self.assertRaisesRegex(self.runner.PreDispatchCheckError, "ledger lost"):
+                            self.run_eval.main(["--config", str(cfg_e_path), "--init-ledger"])
+
+    def test_fixed_root_ownership_sunk_runner_checks_loopback_prior_and_dup_json(self) -> None:
+        """Tests (f)-(k): root ownership checks, direct factory refusal, loopback isolation, seq=2 prior non-loopback check, duplicate JSON keys, and setUp guard."""
+        import contextlib, io
+
+        root = self._make_owned_temp_base("rsia-fixedroot-sec-")
+        auth_repo, main_sha, auth_rel = _make_git_auth_repo(
+            root, registration_id="g0-sec-1", limit_total=10_045_000, part_main=45_000
+        )
+        task_repo, base_commit = _make_task_repo(root)
+        cfg_dir, hook_sha = _make_host_config_dir(root, self.sb)
+        agent_tok = root / "agent.tok"
+        agent_tok.write_text("tok\n", encoding="utf-8")
+        os.chmod(agent_tok, 0o600)
+        exp_ans = root / "expected" / "ans.txt"
+        exp_ans.parent.mkdir()
+        exp_ans.write_text("ok\n", encoding="utf-8")
+
+        # (f) verify_fixed_root_ownership rejects all 6 bad states with install -d -m 0700 hint & zero forwards.
+        cfg_f = self._base_cli_run_config(
+            work_dir=root / "work-f",
+            auth_repo=auth_repo,
+            main_sha=main_sha,
+            auth_rel=auth_rel,
+            task_repo=task_repo,
+            base_commit=base_commit,
+            cfg_dir=cfg_dir,
+            hook_sha=hook_sha,
+            agent_tok=agent_tok,
+            exp_ans=exp_ans,
+            endpoint="https://api.example.invalid/v1/messages",
+            allowlist=["api.example.invalid"],
+            reg_id="g0-sec-1",
+            limit_total=10_045_000,
+            part_main=45_000,
+        )
+        cfg_f_path = root / "cfg-f.json"
+        cfg_f_path.write_text(json.dumps(cfg_f), encoding="utf-8")
+
+        missing_root = root / "missing-ledger-root"
+        sym_target = root / "sym-real-dir"
+        sym_target.mkdir(mode=0o700)
+        os.chmod(sym_target, 0o700)
+        sym_root = root / "sym-ledger-root"
+        sym_root.symlink_to(sym_target)
+
+        file_root = root / "file-ledger-root"
+        file_root.write_text("not-a-dir", encoding="utf-8")
+        os.chmod(file_root, 0o700)
+
+        mode777_root = root / "mode777-root"
+        mode777_root.mkdir()
+        os.chmod(mode777_root, 0o777)
+
+        mode750_root = root / "mode750-root"
+        mode750_root.mkdir()
+        os.chmod(mode750_root, 0o750)
+
+        writable_parent = root / "world-writable-parent"
+        writable_parent.mkdir()
+        os.chmod(writable_parent, 0o777)
+        under_writable_parent = writable_parent / "ledger-root"
+        under_writable_parent.mkdir(mode=0o700)
+        os.chmod(under_writable_parent, 0o700)
+
+        good_init = root / "good-init-root"
+        good_init.mkdir(mode=0o700)
+        os.chmod(good_init, 0o700)
+
+        good_ledger = root / "good-ledger-root"
+        good_ledger.mkdir(mode=0o700)
+        os.chmod(good_ledger, 0o700)
+
+        # Direct verify_fixed_root_ownership checks + CLI end-to-end zero-forward checks.
+        for label, bad_root, extra_ctx in (
+            ("missing", missing_root, contextlib.nullcontext()),
+            ("symlink", sym_root, contextlib.nullcontext()),
+            ("regular_file", file_root, contextlib.nullcontext()),
+            ("mode_0777", mode777_root, contextlib.nullcontext()),
+            ("mode_0750", mode750_root, contextlib.nullcontext()),
+            ("writable_parent", under_writable_parent, contextlib.nullcontext()),
+            ("wrong_uid", good_ledger, mock.patch("os.geteuid", return_value=os.geteuid() + 1)),
+        ):
+            with self.subTest(ownership=label):
+                with extra_ctx:
+                    with self.assertRaises(self.dl.LedgerStateError) as err_ctx:
+                        self.dl.verify_fixed_root_ownership(bad_root)
+                    self.assertIn("install -d -m 0700", str(err_ctx.exception))
+                    if label == "wrong_uid":
+                        self.assertTrue(
+                            str(err_ctx.exception).startswith(f"fixed root {bad_root} owner uid"),
+                            f"expected fixed-root uid refusal, got: {err_ctx.exception}",
+                        )
+
+                    with (
+                        mock.patch.object(self.run_eval, "FIXED_EVAL_ROOT", root / "f-eval"),
+                        mock.patch.object(self.dl, "FIXED_LEDGER_ROOT", bad_root),
+                        mock.patch.object(self.dl, "FIXED_LEDGER_INIT_ROOT", good_init),
+                        mock.patch.object(self.dl, "LOOPBACK_EVAL_ROOT", root / "f-lp-eval"),
+                        mock.patch.object(self.dl, "LOOPBACK_LEDGER_ROOT", root / "f-lp-eval" / "ledger"),
+                        mock.patch.object(self.run_eval, "run_production_evaluation") as spy_run,
+                    ):
+                        with self.assertRaises((self.dl.LedgerStateError, self.runner.PreDispatchCheckError)) as cli_err:
+                            self.run_eval.main(["--config", str(cfg_f_path), "--init-ledger"])
+                        self.assertIn("install -d -m 0700", str(cli_err.exception))
+                        self.assertEqual(spy_run.call_count, 0)
+                        if label == "missing":
+                            self.assertFalse(missing_root.exists(), "program must never mkdir FIXED_LEDGER_ROOT")
+
+        # Also verify ancestor owner uid check independently (root itself owned by euid & mode 0700,
+        # immediate parent owned by foreign uid != 0 and != euid with safe mode 0755 -> MUST refuse!).
+        orig_lstat_f = os.lstat
+        foreign_uid = os.geteuid() + 1
+
+        def _foreign_parent_lstat(path: Any, *a: Any, **kw: Any) -> Any:
+            real_st = orig_lstat_f(path, *a, **kw)
+            if Path(os.fsdecode(path)) == good_ledger.parent:
+                return os.stat_result(
+                    (
+                        stat.S_IFDIR | 0o755,
+                        real_st.st_ino,
+                        real_st.st_dev,
+                        real_st.st_nlink,
+                        foreign_uid,
+                        real_st.st_gid,
+                        real_st.st_size,
+                        real_st.st_atime,
+                        real_st.st_mtime,
+                        real_st.st_ctime,
+                    )
+                )
+            return real_st
+
+        with mock.patch("os.lstat", side_effect=_foreign_parent_lstat):
+            with self.assertRaises(self.dl.LedgerStateError) as err_anc_uid:
+                self.dl.verify_fixed_root_ownership(good_ledger)
+        self.assertTrue(
+            str(err_anc_uid.exception).startswith(f"ancestor {good_ledger.parent} of fixed root {good_ledger} owner uid"),
+            f"expected ancestor uid refusal, got: {err_anc_uid.exception}",
+        )
+        self.assertIn("install -d -m 0700", str(err_anc_uid.exception))
+
+        # (g) Direct call surface: non-loopback endpoint with temp ledger_root calling
+        #     runner.make_verified_bound_proxy_factory MUST refuse BEFORE running validator script or creating proxy.
+        val_called_marker = root / "validator_was_called.txt"
+        val_script = root / "spy_validator.py"
+        val_script.write_text(
+            f"import pathlib; pathlib.Path({str(val_called_marker)!r}).write_text('called', encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+        temp_ledger = self._make_ledger(root / "temp-direct-ledger", reg_id="g0-sec-1")
+        patch_g, _roots_g = self._patch_fixed_roots(root, create_persistent_roots=True)
+        with (
+            patch_g,
+            mock.patch.object(self.runner, "_verify_authorization_online") as spy_val_online,
+            mock.patch.object(self.mp, "MeteringProxyServer") as spy_proxy_cls,
+        ):
+            with self.assertRaises(self.runner.PreDispatchCheckError):
+                self.runner.make_verified_bound_proxy_factory(
+                    ledger=temp_ledger,
+                    repo_root=auth_repo,
+                    authorization_file=auth_rel,
+                    model_endpoint="https://api.example.invalid/v1/messages",
+                    network_allowlist=("api.example.invalid",),
+                    prices=_sample_prices(),
+                    profile_max_output_tokens=2000,
+                    expected_model_version="syn-model-v1",
+                    allowed_request_body_keys=("model", "max_tokens"),
+                    allowed_request_headers=("content-type",),
+                )
+            self.assertEqual(spy_val_online.call_count, 0)
+            self.assertEqual(spy_proxy_cls.call_count, 0)
+            self.assertFalse(val_called_marker.exists())
+
+        # (g-2) Direct call surface: valid FIXED_LEDGER_ROOT + invalid FIXED_LEDGER_INIT_ROOT
+        #       (mode 0777 or missing) MUST be refused by runner.py before _verify_authorization_online!
+        g2_series = good_ledger / "reports" / "gate0" / "g0-sec-1"
+        g2_cfg = self.dl.HardStopConfig(
+            budget_line="B-01",
+            registration_id="g0-sec-1",
+            authorization_seq=1,
+            limit_total_usd_micros=10_045_000,
+            part_limits_usd_micros={"smoke": 2_000_000, "pilot": 4_000_000, "canary": 4_000_000, "main": 45_000},
+            dispatches_path=g2_series / "dispatches.jsonl",
+            inflight_log_path=g2_series / "inflight.jsonl",
+            ledger_root=good_ledger,
+        )
+        g2_ledger = mock.Mock(spec=self.dl.HardStopDispatchLedger)
+        g2_ledger.config = g2_cfg
+        for init_lbl, bad_init_root in (("init_mode_0777", mode777_root), ("init_missing", missing_root)):
+            with self.subTest(runner_init_root=init_lbl):
+                with (
+                    mock.patch.object(self.dl, "FIXED_LEDGER_ROOT", good_ledger),
+                    mock.patch.object(self.dl, "FIXED_LEDGER_INIT_ROOT", bad_init_root),
+                    mock.patch.object(self.runner, "_verify_authorization_online") as spy_val_g2,
+                ):
+                    with self.assertRaises(self.dl.LedgerStateError) as err_g2:
+                        self.runner.make_verified_bound_proxy_factory(
+                            ledger=g2_ledger,
+                            repo_root=auth_repo,
+                            authorization_file=auth_rel,
+                            model_endpoint="https://api.example.invalid/v1/messages",
+                            network_allowlist=("api.example.invalid",),
+                            prices=_sample_prices(),
+                            profile_max_output_tokens=2000,
+                            expected_model_version="syn-model-v1",
+                            allowed_request_body_keys=("model", "max_tokens"),
+                            allowed_request_headers=("content-type",),
+                        )
+                    self.assertIn(str(bad_init_root), str(err_g2.exception))
+                    self.assertIn("install -d -m 0700", str(err_g2.exception))
+                    self.assertEqual(spy_val_g2.call_count, 0)
+
+        # (h) Loopback isolation: ledger_root equal to or under FIXED_LEDGER_ROOT MUST be refused by BOTH
+        #     make_loopback_test_proxy_factory and make_verified_bound_proxy_factory; loopback main() writes
+        #     ZERO files under FIXED_LEDGER_ROOT, FIXED_LEDGER_INIT_ROOT, and FIXED_EVAL_ROOT.
+        patch_h, roots_h = self._patch_fixed_roots(root / "h-base" if False else root, create_persistent_roots=True)
+        h_fixed_ledger = roots_h["fixed_ledger_root"]
+        h_fixed_init = roots_h["fixed_init_root"]
+        h_fixed_eval = roots_h["fixed_eval_root"]
+        h_lp_eval = roots_h["loopback_eval_root"]
+        h_lp_ledger = roots_h["loopback_ledger_root"]
+
+        # Create dummy ledgers pointing AT and UNDER h_fixed_ledger (for negative loopback test only).
+        h_series_at = h_fixed_ledger / "reports" / "gate0" / "g0-sec-1"
+        h_cfg_at = self.dl.HardStopConfig(
+            budget_line="B-01",
+            registration_id="g0-sec-1",
+            authorization_seq=1,
+            limit_total_usd_micros=10_045_000,
+            part_limits_usd_micros={"smoke": 2_000_000, "pilot": 4_000_000, "canary": 4_000_000, "main": 45_000},
+            dispatches_path=h_series_at / "dispatches.jsonl",
+            inflight_log_path=h_series_at / "inflight.jsonl",
+            ledger_root=h_fixed_ledger,
+        )
+        h_sub_root = h_fixed_ledger / "nested"
+        h_series_under = h_sub_root / "reports" / "gate0" / "g0-sec-1"
+        h_cfg_under = self.dl.HardStopConfig(
+            budget_line="B-01",
+            registration_id="g0-sec-1",
+            authorization_seq=1,
+            limit_total_usd_micros=10_045_000,
+            part_limits_usd_micros={"smoke": 2_000_000, "pilot": 4_000_000, "canary": 4_000_000, "main": 45_000},
+            dispatches_path=h_series_under / "dispatches.jsonl",
+            inflight_log_path=h_series_under / "inflight.jsonl",
+            ledger_root=h_sub_root,
+        )
+        h_series_enclosing = root / "reports" / "gate0" / "g0-sec-1"
+        h_cfg_enclosing = self.dl.HardStopConfig(
+            budget_line="B-01",
+            registration_id="g0-sec-1",
+            authorization_seq=1,
+            limit_total_usd_micros=10_045_000,
+            part_limits_usd_micros={"smoke": 2_000_000, "pilot": 4_000_000, "canary": 4_000_000, "main": 45_000},
+            dispatches_path=h_series_enclosing / "dispatches.jsonl",
+            inflight_log_path=h_series_enclosing / "inflight.jsonl",
+            ledger_root=root,
+        )
+        with patch_h:
+            for lbl, bad_cfg in (
+                ("eq_fixed", h_cfg_at),
+                ("under_fixed", h_cfg_under),
+                ("enclosing_fixed", h_cfg_enclosing),
+            ):
+                with self.subTest(loopback_bad_ledger=lbl):
+                    fake_ledger = self.dl.HardStopDispatchLedger(bad_cfg)
+                    self.addCleanup(fake_ledger.close)
+                    with self.assertRaises(self.runner.PreDispatchCheckError):
+                        self.runner.make_loopback_test_proxy_factory(
+                            model_endpoint="http://127.0.0.1:18999/v1/messages",
+                            network_allowlist=("127.0.0.1:18999",),
+                            prices=_sample_prices(),
+                            profile_max_output_tokens=2000,
+                            ledger=fake_ledger,
+                            repo_root=auth_repo,
+                            expected_main_commit=main_sha,
+                            expected_model_version="syn-model-v1",
+                            allowed_request_body_keys=("model", "max_tokens"),
+                            allowed_request_headers=("content-type",),
+                        )
+                    with mock.patch.object(self.runner, "_verify_authorization_online", return_value=main_sha):
+                        with self.assertRaises(self.runner.PreDispatchCheckError):
+                            self.runner.make_verified_bound_proxy_factory(
+                                ledger=fake_ledger,
+                                repo_root=auth_repo,
+                                authorization_file=auth_rel,
+                                model_endpoint="http://127.0.0.1:18999/v1/messages",
+                                network_allowlist=("127.0.0.1:18999",),
+                                prices=_sample_prices(),
+                                profile_max_output_tokens=2000,
+                                expected_model_version="syn-model-v1",
+                                allowed_request_body_keys=("model", "max_tokens"),
+                                allowed_request_headers=("content-type",),
+                                validator_script=val_script,
+                            )
+            # Clean up any lock dirs created by dummy HardStopDispatchLedger instances above before checking emptiness.
+            for child in list(h_fixed_ledger.iterdir()):
+                shutil.rmtree(child)
+
+            # Loopback run_production_evaluation with eval_root == FIXED_EVAL_ROOT MUST be refused.
+            lp_ok_ledger = self._make_ledger(root / "lp-ok-ledger", reg_id="g0-sec-1")
+            with self.assertRaisesRegex(self.runner.PreDispatchCheckError, "FIXED_EVAL_ROOT"):
+                self.run_eval.run_production_evaluation(
+                    ledger=lp_ok_ledger,
+                    repo_root=auth_repo,
+                    authorization_file=auth_rel,
+                    model_endpoint="http://127.0.0.1:18999/v1/messages",
+                    network_allowlist=("127.0.0.1:18999",),
+                    prices=_sample_prices(),
+                    profile_max_output_tokens=2000,
+                    expected_model_version="syn-model-v1",
+                    allowed_request_body_keys=("model", "max_tokens"),
+                    allowed_request_headers=("content-type",),
+                    registration_id="g0-sec-1",
+                    level="gate0",
+                    eval_root=h_fixed_eval,
+                    outcomes_path=root / "out-h" / "outcomes.jsonl",
+                    transcript_manifest_path=root / "out-h" / "manifest.json",
+                    registration_commit=main_sha,
+                    shared_host_config_dir=cfg_dir,
+                    expected_hook_config_sha256=hook_sha,
+                    arm_loopback_port=18979,
+                    agent_token_source=agent_tok,
+                    budget_line="B-01",
+                    part="main",
+                    c_cap_usd_micros=45_000,
+                    plan=[],
+                    expected_runs_per_arm=1,
+                    interim_seed=7,
+                    require_bwrap_isolation=False,
+                    require_grader_bwrap_isolation=False,
+                    executor_fn=lambda _c: None,
+                    validator_script=val_script,
+                )
+
+            # Loopback main(): --init-ledger refused; normal run uses LOOPBACK_LEDGER_ROOT & leaves FIXED_* untouched.
+            cfg_lp = self._base_cli_run_config(
+                work_dir=root / "work-lp",
+                auth_repo=auth_repo,
+                main_sha=main_sha,
+                auth_rel=auth_rel,
+                task_repo=task_repo,
+                base_commit=base_commit,
+                cfg_dir=cfg_dir,
+                hook_sha=hook_sha,
+                agent_tok=agent_tok,
+                exp_ans=exp_ans,
+                endpoint="http://127.0.0.1:18999/v1/messages",
+                allowlist=["127.0.0.1:18999"],
+                reg_id="g0-sec-1",
+                limit_total=10_045_000,
+                part_main=45_000,
+            )
+            cfg_lp_path = root / "cfg-lp.json"
+            cfg_lp_path.write_text(json.dumps(cfg_lp), encoding="utf-8")
+            with self.assertRaisesRegex(self.runner.PreDispatchCheckError, "init-ledger"):
+                self.run_eval.main(["--config", str(cfg_lp_path), "--init-ledger"])
+
+            seen_lp: dict[str, Any] = {}
+
+            def _capture_lp(*, ledger: Any, eval_root: Path, **kwargs: Any) -> dict[str, Any]:
+                seen_lp["eval_root"] = eval_root
+                seen_lp["ledger_root"] = ledger.config.ledger_root
+                return {"ok": True}
+
+            with (
+                mock.patch.object(self.run_eval, "run_production_evaluation", side_effect=_capture_lp),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                rc_lp = self.run_eval.main(["--config", str(cfg_lp_path)])
+            self.assertEqual(rc_lp, 0)
+            self.assertEqual(seen_lp["eval_root"], h_lp_eval.resolve())
+            self.assertEqual(seen_lp["ledger_root"], h_lp_ledger.resolve())
+            self.assertEqual(list(h_fixed_ledger.iterdir()), [])
+            self.assertEqual(list(h_fixed_init.iterdir()), [])
+            self.assertFalse(h_fixed_eval.exists())
+
+        # (i) Non-loopback run_production_evaluation with authorization_seq=2 (same reg & changed reg)
+        #     reaches factory build without AttributeError; out-of-root prior dispatches_path is refused!
+        root_i = self._make_owned_temp_base("rsia-fixedroot-prior-")
+        patch_i, roots_i = self._patch_fixed_roots(root_i, create_persistent_roots=True)
+        i_eval = roots_i["fixed_eval_root"]
+        i_ledger_root = roots_i["fixed_ledger_root"]
+
+        class _ReachedValidator(Exception):
+            pass
+
+        subtask_i = self.runner.SubtaskSpec(subtask_id="s1", prompt="p1", test_command=["/usr/bin/true"])
+        plan_i = [
+            self.runner.ArmRunSpec("syn/r", "c1", "No-Mem-Matched", 0, task_repo, base_commit, (subtask_i,))
+        ]
+        with patch_i:
+            # Initialize prior seq=1 dir under i_ledger_root for same-reg & changed-reg tests,
+            # stop seq=1, and write persistent init markers so direct non-loopback marker checks pass.
+            s1_same_dir = i_ledger_root / "reports" / "gate0" / "g0-prior-same"
+            s1_same_cfg = self.dl.HardStopConfig(
+                budget_line="B-01",
+                registration_id="g0-prior-same",
+                authorization_seq=1,
+                limit_total_usd_micros=10_045_000,
+                part_limits_usd_micros={"smoke": 2_000_000, "pilot": 4_000_000, "canary": 4_000_000, "main": 45_000},
+                dispatches_path=s1_same_dir / "dispatches.jsonl",
+                inflight_log_path=s1_same_dir / "inflight.jsonl",
+                ledger_root=i_ledger_root,
+            )
+            with self.dl.HardStopDispatchLedger.initialize_new(s1_same_cfg) as ld_s1:
+                s1_inst = ld_s1.ledger_instance_id
+                assert isinstance(s1_inst, str)
+                s1_marker_p = self.run_eval.derive_fixed_init_marker_path("B-01", "g0-prior-same")
+                self.run_eval._write_init_marker_atomic(
+                    s1_marker_p,
+                    s1_same_cfg,
+                    ledger_instance_id=s1_inst,
+                    authorization_seq=ld_s1.wal_header_authorization_seq,
+                    limit_digest=ld_s1.wal_header_limit_sha256,
+                )
+                ld_s1.stop_dispatch(reason="reauthorized")
+                ld_s1.prior_sum()
+
+            s1_for_changed_dir = i_ledger_root / "reports" / "gate0" / "g0-prior-other"
+            s1_for_changed_cfg = self.dl.HardStopConfig(
+                budget_line="B-01",
+                registration_id="g0-prior-other",
+                authorization_seq=1,
+                limit_total_usd_micros=10_045_000,
+                part_limits_usd_micros={"smoke": 2_000_000, "pilot": 4_000_000, "canary": 4_000_000, "main": 45_000},
+                dispatches_path=s1_for_changed_dir / "dispatches.jsonl",
+                inflight_log_path=s1_for_changed_dir / "inflight.jsonl",
+                ledger_root=i_ledger_root,
+            )
+            with self.dl.HardStopDispatchLedger.initialize_new(s1_for_changed_cfg) as ld_s1_ch:
+                ld_s1_ch.stop_dispatch(reason="reauthorized")
+                ld_s1_ch.prior_sum()
+
+            s2_same_cfg = self.dl.HardStopConfig(
+                budget_line="B-01",
+                registration_id="g0-prior-same",
+                authorization_seq=2,
+                limit_total_usd_micros=10_090_000,
+                part_limits_usd_micros={"smoke": 2_000_000, "pilot": 4_000_000, "canary": 4_000_000, "main": 90_000},
+                dispatches_path=s1_same_dir / "dispatches.jsonl",
+                inflight_log_path=s1_same_dir / "inflight.jsonl",
+                ledger_root=i_ledger_root,
+                prior_authorizations=(
+                    self.dl.PriorAuthorizationSpec(
+                        authorization_seq=1,
+                        dispatches_path=s1_same_dir / "dispatches.jsonl",
+                        part_names=("main",),
+                    ),
+                ),
+            )
+            s2_changed_dir = i_ledger_root / "reports" / "gate0" / "g0-prior-next"
+            s2_changed_cfg = self.dl.HardStopConfig(
+                budget_line="B-01",
+                registration_id="g0-prior-next",
+                authorization_seq=2,
+                limit_total_usd_micros=10_090_000,
+                part_limits_usd_micros={"smoke": 2_000_000, "pilot": 4_000_000, "canary": 4_000_000, "main": 90_000},
+                dispatches_path=s2_changed_dir / "dispatches.jsonl",
+                inflight_log_path=s2_changed_dir / "inflight.jsonl",
+                ledger_root=i_ledger_root,
+                prior_authorizations=(
+                    self.dl.PriorAuthorizationSpec(
+                        authorization_seq=1,
+                        dispatches_path=s1_for_changed_dir / "dispatches.jsonl",
+                        part_names=("main",),
+                        registration_id="g0-prior-other",
+                    ),
+                ),
+            )
+            with self.dl.HardStopDispatchLedger.initialize_new(s2_changed_cfg) as ld_s2_ch:
+                s2_ch_inst = ld_s2_ch.ledger_instance_id
+                assert isinstance(s2_ch_inst, str)
+                s2_marker_p = self.run_eval.derive_fixed_init_marker_path("B-01", "g0-prior-next")
+                self.run_eval._write_init_marker_atomic(
+                    s2_marker_p,
+                    s2_changed_cfg,
+                    ledger_instance_id=s2_ch_inst,
+                    authorization_seq=ld_s2_ch.wal_header_authorization_seq,
+                    limit_digest=ld_s2_ch.wal_header_limit_sha256,
+                )
+            for lbl, reg_id, lcfg in (
+                ("same_reg_seq2", "g0-prior-same", s2_same_cfg),
+                ("changed_reg_seq2", "g0-prior-next", s2_changed_cfg),
+            ):
+                with self.subTest(prior_ok=lbl):
+                    with self.dl.HardStopDispatchLedger(lcfg) as ld:
+                        ld.recover()
+                        with mock.patch.object(
+                            self.runner, "_verify_authorization_online", side_effect=_ReachedValidator("ok")
+                        ):
+                            with self.assertRaises(_ReachedValidator):
+                                self.run_eval.run_production_evaluation(
+                                    ledger=ld,
+                                    repo_root=auth_repo,
+                                    authorization_file=auth_rel,
+                                    model_endpoint="https://api.example.invalid/v1/messages",
+                                    network_allowlist=("api.example.invalid",),
+                                    prices=_sample_prices(),
+                                    profile_max_output_tokens=2000,
+                                    expected_model_version="syn-model-v1",
+                                    allowed_request_body_keys=("model", "max_tokens"),
+                                    allowed_request_headers=("content-type",),
+                                    registration_id=reg_id,
+                                    level="gate0",
+                                    eval_root=i_eval,
+                                    outcomes_path=root_i / f"out-{lbl}" / "outcomes.jsonl",
+                                    transcript_manifest_path=root_i / f"out-{lbl}" / "manifest.json",
+                                    registration_commit=main_sha,
+                                    shared_host_config_dir=cfg_dir,
+                                    expected_hook_config_sha256=hook_sha,
+                                    arm_loopback_port=18978,
+                                    agent_token_source=agent_tok,
+                                    budget_line="B-01",
+                                    part="main",
+                                    c_cap_usd_micros=90_000,
+                                    plan=plan_i,
+                                    expected_runs_per_arm=1,
+                                    interim_seed=7,
+                                    require_bwrap_isolation=True,
+                                    require_grader_bwrap_isolation=True,
+                                    bwrap_executor_argv=("/usr/bin/true",),
+                                )
+
+            # Prior dispatches_path pointing OUTSIDE FIXED_LEDGER_ROOT MUST be refused before validator!
+            outside_prior = root_i / "outside-prior" / "reports" / "gate0" / "g0-prior-same" / "dispatches.jsonl"
+            s2_bad_prior_cfg = self.dl.HardStopConfig(
+                budget_line="B-01",
+                registration_id="g0-prior-next",
+                authorization_seq=2,
+                limit_total_usd_micros=10_090_000,
+                part_limits_usd_micros={"smoke": 2_000_000, "pilot": 4_000_000, "canary": 4_000_000, "main": 90_000},
+                dispatches_path=s2_changed_dir / "dispatches.jsonl",
+                inflight_log_path=s2_changed_dir / "inflight.jsonl",
+                ledger_root=i_ledger_root,
+                prior_authorizations=(
+                    self.dl.PriorAuthorizationSpec(
+                        authorization_seq=1,
+                        dispatches_path=outside_prior,
+                        part_names=("main",),
+                        registration_id="g0-prior-same",
+                    ),
+                ),
+            )
+            fake_bad_ledger = mock.Mock(spec=self.dl.HardStopDispatchLedger)
+            fake_bad_ledger.config = s2_bad_prior_cfg
+            with mock.patch.object(self.runner, "_verify_authorization_online") as spy_val_i:
+                with self.assertRaises(self.runner.PreDispatchCheckError):
+                    self.run_eval.run_production_evaluation(
+                        ledger=fake_bad_ledger,
+                        repo_root=auth_repo,
+                        authorization_file=auth_rel,
+                        model_endpoint="https://api.example.invalid/v1/messages",
+                        network_allowlist=("api.example.invalid",),
+                        prices=_sample_prices(),
+                        profile_max_output_tokens=2000,
+                        expected_model_version="syn-model-v1",
+                        allowed_request_body_keys=("model", "max_tokens"),
+                        allowed_request_headers=("content-type",),
+                        registration_id="g0-prior-next",
+                        level="gate0",
+                        eval_root=i_eval,
+                        outcomes_path=root_i / "out-bad-prior" / "outcomes.jsonl",
+                        transcript_manifest_path=root_i / "out-bad-prior" / "manifest.json",
+                        registration_commit=main_sha,
+                        shared_host_config_dir=cfg_dir,
+                        expected_hook_config_sha256=hook_sha,
+                        arm_loopback_port=18977,
+                        agent_token_source=agent_tok,
+                        budget_line="B-01",
+                        part="main",
+                        c_cap_usd_micros=90_000,
+                        plan=plan_i,
+                        expected_runs_per_arm=1,
+                        interim_seed=7,
+                        require_bwrap_isolation=True,
+                        require_grader_bwrap_isolation=True,
+                        bwrap_executor_argv=("/usr/bin/true",),
+                    )
+                self.assertEqual(spy_val_i.call_count, 0)
+
+        # (j) Duplicate JSON keys at top-level and inside nested ledger object MUST raise PreDispatchCheckError("duplicate key").
+        dup_top_path = root / "dup-top.json"
+        dup_top_path.write_text('{"budget_line":"B-01","budget_line":"B-01","ledger":{}}', encoding="utf-8")
+        with self.assertRaisesRegex(self.runner.PreDispatchCheckError, "duplicate key"):
+            self.run_eval._load_run_config_json(dup_top_path)
+
+        dup_nested_path = root / "dup-nested.json"
+        dup_nested_path.write_text(
+            '{"ledger":{"budget_line":"B-01","limit_total_usd_micros":1000,"limit_total_usd_micros":2000}}',
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(self.runner.PreDispatchCheckError, "duplicate key"):
+            self.run_eval._load_run_config_json(dup_nested_path)
+
+        # (k) setUp guard refuses calling main() if any of the fixed constants still points to its real default.
+        with self.assertRaisesRegex(AssertionError, "refusing to invoke run_eval.main"):
+            self.run_eval.main(["--config", str(cfg_f_path)])
+
+    def test_ledger_instance_on_main_pre_init_series_part_names_and_direct_factory_marker_guards(
+        self,
+    ) -> None:
+        """Layer 2: --init-ledger checks origin/main series & writes ledger_instance_id, part_names comes from main, and direct factory/gate calls verify local marker."""
+        import contextlib, io
+
+        root = self._make_owned_temp_base("rsia-layer2-main-")
+        task_repo, base_commit = _make_task_repo(root)
+        cfg_dir, hook_sha = _make_host_config_dir(root, self.sb)
+        agent_tok = root / "agent.tok"
+        agent_tok.write_text("tok\n", encoding="utf-8")
+        os.chmod(agent_tok, 0o600)
+        exp_ans = root / "expected" / "ans.txt"
+        exp_ans.parent.mkdir()
+        exp_ans.write_text("ok\n", encoding="utf-8")
+
+        auth_repo, main_sha, auth_rel = _make_git_auth_repo(
+            root, registration_id="g0-l2-1", limit_total=10_045_000, part_main=45_000
+        )
+
+        patch_stack, roots = self._patch_fixed_roots(root, create_persistent_roots=True)
+        fixed_ledger_root = roots["fixed_ledger_root"]
+        fixed_init_root = roots["fixed_init_root"]
+        gh_patch, _gh = self._patch_budget_github(lambda: auth_repo)
+
+        with patch_stack, gh_patch:
+            # 1) --init-ledger generates 64-hex ledger_instance_id into BOTH WAL header and ledger-init.json.
+            cfg1 = self._base_cli_run_config(
+                work_dir=root / "work-l2-1",
+                auth_repo=auth_repo,
+                main_sha=main_sha,
+                auth_rel=auth_rel,
+                task_repo=task_repo,
+                base_commit=base_commit,
+                cfg_dir=cfg_dir,
+                hook_sha=hook_sha,
+                agent_tok=agent_tok,
+                exp_ans=exp_ans,
+                endpoint="https://api.example.invalid/v1/messages",
+                allowlist=["api.example.invalid"],
+                reg_id="g0-l2-1",
+                limit_total=10_045_000,
+                part_main=45_000,
+            )
+            cfg1_path = root / "cfg-l2-1.json"
+            cfg1_path.write_text(json.dumps(cfg1), encoding="utf-8")
+            out_buf = io.StringIO()
+            with contextlib.redirect_stdout(out_buf):
+                self.assertEqual(self.run_eval.main(["--config", str(cfg1_path), "--init-ledger"]), 0)
+            init_rep = json.loads(out_buf.getvalue().strip())
+            inst_id = init_rep.get("ledger_instance_id")
+            self.assertIsInstance(inst_id, str)
+            self.assertEqual(len(inst_id), 64)
+            self.assertEqual(
+                init_rep.get("main_init_marker_rel_path"),
+                "reports/gate0/g0-l2-1/ledger-init.json",
+            )
+            marker_p = fixed_init_root / "reports" / "gate0" / "g0-l2-1" / "ledger-init.json"
+            marker_doc = json.loads(marker_p.read_text(encoding="utf-8"))
+            self.assertEqual(marker_doc["ledger_instance_id"], inst_id)
+            wal_p = fixed_ledger_root / "reports" / "gate0" / "g0-l2-1" / "inflight.jsonl"
+            wal_hdr = json.loads(wal_p.read_text(encoding="utf-8").splitlines()[0])
+            self.assertEqual(wal_hdr["ledger_instance_id"], inst_id)
+
+            # 2) Prepare working-tree seq=2 auth file (not yet merged to origin/main):
+            #    omitting part_names loads it from origin/main, while passing part_names MUST be refused!
+            auth2_rel = "eval/gate0/g0-l2-2/budget-auth-gate0-g0-l2-2.json"
+            auth2_path = auth_repo / auth2_rel
+            auth2_path.parent.mkdir(parents=True, exist_ok=True)
+            auth2_path.write_text(
+                json.dumps(
+                    {
+                        "schema": "rsia.budget_authorization.v1",
+                        "budget_line": "B-01",
+                        "attempt": 1,
+                        "registration_id": "g0-l2-2",
+                        "authorization_seq": 2,
+                        "limit_usd_micros": 10_045_000,
+                        "parts": [
+                            {"part": "canary", "limit_usd_micros": 4_000_000},
+                            {"part": "main", "limit_usd_micros": 45_000},
+                            {"part": "pilot", "limit_usd_micros": 4_000_000},
+                            {"part": "smoke", "limit_usd_micros": 2_000_000},
+                        ],
+                    },
+                    indent=2,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            cfg2_ok = json.loads(json.dumps(cfg1))
+            cfg2_ok["registration_id"] = "g0-l2-2"
+            cfg2_ok["authorization_file"] = auth2_rel
+            cfg2_ok["ledger"]["registration_id"] = "g0-l2-2"
+            cfg2_ok["ledger"]["authorization_seq"] = 2
+            cfg2_ok["ledger"]["prior_authorizations"] = [
+                {"authorization_seq": 1, "registration_id": "g0-l2-1"}
+            ]
+            _, hcfg2 = self.run_eval.build_hard_stop_config_from_run_config(cfg2_ok)
+            self.assertEqual(
+                hcfg2.prior_authorizations[0].part_names,
+                ("canary", "main", "pilot", "smoke"),
+            )
+            cfg2_bad_parts = json.loads(json.dumps(cfg2_ok))
+            cfg2_bad_parts["ledger"]["prior_authorizations"] = [
+                {"authorization_seq": 1, "registration_id": "g0-l2-1", "part_names": ["main"]}
+            ]
+            with self.assertRaisesRegex(
+                self.runner.PreDispatchCheckError, "must not specify 'part_names'"
+            ):
+                self.run_eval.build_hard_stop_config_from_run_config(cfg2_bad_parts)
+
+            # 3) Pre-init origin/main check: missing prior seq=1 on origin/main MUST refuse --init-ledger (0 files).
+            cfg_missing_prior = json.loads(json.dumps(cfg2_ok))
+            cfg_missing_prior["registration_id"] = "g0-l2-3"
+            cfg_missing_prior["ledger"]["registration_id"] = "g0-l2-3"
+            cfg_missing_prior["ledger"]["authorization_seq"] = 3
+            cfg_missing_prior["ledger"]["prior_authorizations"] = [
+                {"authorization_seq": 1, "registration_id": "g0-l2-1"},
+                {"authorization_seq": 2, "registration_id": "g0-l2-2"},
+            ]
+            cfg_mp_path = root / "cfg-mp.json"
+            cfg_mp_path.write_text(json.dumps(cfg_missing_prior), encoding="utf-8")
+            with self.assertRaises(self.runner.PreDispatchCheckError):
+                self.run_eval.main(["--config", str(cfg_mp_path), "--init-ledger"])
+            self.assertFalse((fixed_ledger_root / "reports" / "gate0" / "g0-l2-3").exists())
+
+            # 4) Pre-init origin/main check: once ledger-init.json is committed on origin/main,
+            #    deleting BOTH local ledger and local marker and running --init-ledger MUST REFUSE!
+            main_m_path = auth_repo / "reports" / "gate0" / "g0-l2-1" / "ledger-init.json"
+            main_m_path.parent.mkdir(parents=True, exist_ok=True)
+            main_m_path.write_text(marker_p.read_text(encoding="utf-8"), encoding="utf-8")
+            _git(auth_repo, "add", "reports/gate0/g0-l2-1/ledger-init.json")
+            _git(auth_repo, "commit", "-m", "commit seq1 ledger-init marker")
+            sha_with_marker = _sync_origin_main(auth_repo)
+
+            # First test item 5 direct factory & gate calls BEFORE deleting local marker:
+            # Delete local ledger dir while keeping local marker, call initialize_new() directly ->
+            # new random ledger_instance_id != marker's ledger_instance_id -> ALL direct calls MUST REFUSE!
+            _, hcfg1 = self.run_eval.build_hard_stop_config_from_run_config(cfg1)
+            shutil.rmtree(fixed_ledger_root / "reports" / "gate0" / "g0-l2-1")
+            with self.dl.HardStopDispatchLedger.initialize_new(hcfg1) as ld_reinit:
+                self.assertNotEqual(ld_reinit.ledger_instance_id, inst_id)
+                with mock.patch.object(self.runner, "_verify_authorization_online") as spy_val:
+                    with self.assertRaisesRegex(self.runner.PreDispatchCheckError, "ledger_instance_id"):
+                        self.runner.make_verified_bound_proxy_factory(
+                            ledger=ld_reinit,
+                            repo_root=auth_repo,
+                            authorization_file=auth_rel,
+                            model_endpoint="https://api.example.invalid/v1/messages",
+                            network_allowlist=("api.example.invalid",),
+                            prices=_sample_prices(),
+                            profile_max_output_tokens=2000,
+                            expected_model_version="syn-model-v1",
+                            allowed_request_body_keys=("model", "max_tokens"),
+                            allowed_request_headers=("content-type",),
+                        )
+                    self.assertEqual(spy_val.call_count, 0)
+                with self.assertRaisesRegex(self.runner.PreDispatchCheckError, "ledger_instance_id"):
+                    self.runner._make_bound_proxy_factory(
+                        model_endpoint="https://api.example.invalid/v1/messages",
+                        network_allowlist=("api.example.invalid",),
+                        prices=_sample_prices(),
+                        profile_max_output_tokens=2000,
+                        ledger=ld_reinit,
+                        repo_root=auth_repo,
+                        expected_main_commit=sha_with_marker,
+                        expected_model_version="syn-model-v1",
+                        allowed_request_body_keys=("model", "max_tokens"),
+                        allowed_request_headers=("content-type",),
+                    )
+                with self.assertRaisesRegex(self.runner.PreDispatchCheckError, "ledger_instance_id"):
+                    self.runner.make_guarded_dispatch_gate(
+                        ld_reinit,
+                        repo_root=auth_repo,
+                        expected_main_commit=sha_with_marker,
+                    )
+
+            # Now also remove local marker + local ledger (simulating fresh machine) ->
+            # --init-ledger MUST refuse because main already registered reports/gate0/g0-l2-1/ledger-init.json!
+            shutil.rmtree(fixed_ledger_root / "reports" / "gate0" / "g0-l2-1")
+            marker_p.unlink()
+            with self.assertRaisesRegex(self.runner.PreDispatchCheckError, "ledger lost|origin/main"):
+                self.run_eval.main(["--config", str(cfg1_path), "--init-ledger"])
+            self.assertFalse((fixed_ledger_root / "reports" / "gate0" / "g0-l2-1").exists())
+
+            # Direct make_verified_bound_proxy_factory and make_guarded_dispatch_gate MUST also refuse missing local marker!
+            with self.dl.HardStopDispatchLedger.initialize_new(hcfg1) as ld_nomarker:
+                with mock.patch.object(self.runner, "_verify_authorization_online") as spy_val2:
+                    with self.assertRaisesRegex(self.runner.PreDispatchCheckError, "ledger not initialized|init marker"):
+                        self.runner.make_verified_bound_proxy_factory(
+                            ledger=ld_nomarker,
+                            repo_root=auth_repo,
+                            authorization_file=auth_rel,
+                            model_endpoint="https://api.example.invalid/v1/messages",
+                            network_allowlist=("api.example.invalid",),
+                            prices=_sample_prices(),
+                            profile_max_output_tokens=2000,
+                            expected_model_version="syn-model-v1",
+                            allowed_request_body_keys=("model", "max_tokens"),
+                            allowed_request_headers=("content-type",),
+                        )
+                    self.assertEqual(spy_val2.call_count, 0)
+                with self.assertRaisesRegex(self.runner.PreDispatchCheckError, "ledger not initialized|init marker"):
+                    self.runner.make_guarded_dispatch_gate(
+                        ld_nomarker,
+                        repo_root=auth_repo,
+                        expected_main_commit=sha_with_marker,
+                    )
+
+            # 5) Single-layer pre-init successor check: fresh series (attempt=7) with NO ledger-init.json on main
+            #    but with seq=2 already on origin/main MUST refuse --init-ledger for seq=1 citing successor!
+            auth_sup_s2_rel = "eval/gate0/g0-sup-s2/budget-auth-gate0-g0-sup-s2-s2.json"
+            auth_sup_s2_p = auth_repo / auth_sup_s2_rel
+            auth_sup_s2_p.parent.mkdir(parents=True, exist_ok=True)
+            auth_sup_s2_p.write_text(
+                json.dumps(
+                    {
+                        "schema": "rsia.budget_authorization.v1",
+                        "budget_line": "B-01",
+                        "attempt": 7,
+                        "registration_id": "g0-sup-s2",
+                        "authorization_seq": 2,
+                        "limit_usd_micros": 10_045_000,
+                        "parts": [
+                            {"part": "canary", "limit_usd_micros": 4_000_000},
+                            {"part": "main", "limit_usd_micros": 45_000},
+                            {"part": "pilot", "limit_usd_micros": 4_000_000},
+                            {"part": "smoke", "limit_usd_micros": 2_000_000},
+                        ],
+                    },
+                    indent=2,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            _git(auth_repo, "add", auth_sup_s2_rel)
+            _git(auth_repo, "commit", "-m", "commit attempt=7 seq=2 auth without marker")
+            sha_sup = _sync_origin_main(auth_repo)
+
+            auth_sup_s1_rel = "eval/gate0/g0-sup-s1/budget-auth-gate0-g0-sup-s1.json"
+            auth_sup_s1_p = auth_repo / auth_sup_s1_rel
+            auth_sup_s1_p.parent.mkdir(parents=True, exist_ok=True)
+            auth_sup_s1_p.write_text(
+                json.dumps(
+                    {
+                        "schema": "rsia.budget_authorization.v1",
+                        "budget_line": "B-01",
+                        "attempt": 7,
+                        "registration_id": "g0-sup-s1",
+                        "authorization_seq": 1,
+                        "limit_usd_micros": 10_045_000,
+                        "parts": [
+                            {"part": "canary", "limit_usd_micros": 4_000_000},
+                            {"part": "main", "limit_usd_micros": 45_000},
+                            {"part": "pilot", "limit_usd_micros": 4_000_000},
+                            {"part": "smoke", "limit_usd_micros": 2_000_000},
+                        ],
+                    },
+                    indent=2,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            cfg_sup_s1 = json.loads(json.dumps(cfg1))
+            cfg_sup_s1["registration_id"] = "g0-sup-s1"
+            cfg_sup_s1["authorization_file"] = auth_sup_s1_rel
+            cfg_sup_s1["ledger"]["registration_id"] = "g0-sup-s1"
+            cfg_sup_s1_p = root / "cfg-sup-s1.json"
+            cfg_sup_s1_p.write_text(json.dumps(cfg_sup_s1), encoding="utf-8")
+            with self.assertRaisesRegex(self.runner.PreDispatchCheckError, "successor authorization seq=2"):
+                self.run_eval.main(["--config", str(cfg_sup_s1_p), "--init-ledger"])
+            self.assertFalse((fixed_ledger_root / "reports" / "gate0" / "g0-sup-s1").exists())
+
+            # 6) Direct single-layer call to verify_main_authorization_series_for_init MUST refuse missing prior seq=2
+            #    and MUST refuse main dispatches.jsonl that already recorded spend for seq=1!
+            auth3_rel = "eval/gate0/g0-l2-3/budget-auth-gate0-g0-l2-3-s3.json"
+            auth3_p = auth_repo / auth3_rel
+            auth3_p.parent.mkdir(parents=True, exist_ok=True)
+            auth3_p.write_text(
+                json.dumps(
+                    {
+                        "schema": "rsia.budget_authorization.v1",
+                        "budget_line": "B-01",
+                        "attempt": 1,
+                        "registration_id": "g0-l2-3",
+                        "authorization_seq": 3,
+                        "limit_usd_micros": 10_045_000,
+                        "parts": [
+                            {"part": "canary", "limit_usd_micros": 4_000_000},
+                            {"part": "main", "limit_usd_micros": 45_000},
+                            {"part": "pilot", "limit_usd_micros": 4_000_000},
+                            {"part": "smoke", "limit_usd_micros": 2_000_000},
+                        ],
+                    },
+                    indent=2,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            direct_s3_dir = fixed_ledger_root / "reports" / "gate0" / "g0-l2-3"
+            direct_s3_cfg = self.dl.HardStopConfig(
+                budget_line="B-01",
+                registration_id="g0-l2-3",
+                authorization_seq=3,
+                limit_total_usd_micros=10_045_000,
+                part_limits_usd_micros={"canary": 4_000_000, "main": 45_000, "pilot": 4_000_000, "smoke": 2_000_000},
+                dispatches_path=direct_s3_dir / "dispatches.jsonl",
+                inflight_log_path=direct_s3_dir / "inflight.jsonl",
+                ledger_root=fixed_ledger_root,
+                prior_authorizations=(
+                    self.dl.PriorAuthorizationSpec(
+                        authorization_seq=1,
+                        dispatches_path=fixed_ledger_root / "reports" / "gate0" / "g0-l2-1" / "dispatches.jsonl",
+                        part_names=("canary", "main", "pilot", "smoke"),
+                        registration_id="g0-l2-1",
+                    ),
+                    self.dl.PriorAuthorizationSpec(
+                        authorization_seq=2,
+                        dispatches_path=fixed_ledger_root / "reports" / "gate0" / "g0-l2-2" / "dispatches.jsonl",
+                        part_names=("canary", "main", "pilot", "smoke"),
+                        registration_id="g0-l2-2",
+                    ),
+                ),
+            )
+            with self.assertRaisesRegex(
+                self.runner.main_dispatch_verify_mod.MainDispatchMismatchError,
+                "prior authorization file for seq=2",
+            ):
+                self.runner.main_dispatch_verify_mod.verify_main_authorization_series_for_init(
+                    repo_root=auth_repo,
+                    config=direct_s3_cfg,
+                    authorization_file=auth3_rel,
+                    require_marker_absent_on_main=True,
+                )
+
+            # Single-layer pre-init check: main dispatches.jsonl already has spend for seq=1 (no marker on main) -> REFUSED!
+            auth_sp_rel = "eval/gate0/g0-spent-nomarker/budget-auth-gate0-g0-spent-nomarker.json"
+            auth_sp_p = auth_repo / auth_sp_rel
+            auth_sp_p.parent.mkdir(parents=True, exist_ok=True)
+            auth_sp_p.write_text(
+                json.dumps(
+                    {
+                        "schema": "rsia.budget_authorization.v1",
+                        "budget_line": "B-01",
+                        "attempt": 8,
+                        "registration_id": "g0-spent-nomarker",
+                        "authorization_seq": 1,
+                        "limit_usd_micros": 10_045_000,
+                        "parts": [
+                            {"part": "canary", "limit_usd_micros": 4_000_000},
+                            {"part": "main", "limit_usd_micros": 45_000},
+                            {"part": "pilot", "limit_usd_micros": 4_000_000},
+                            {"part": "smoke", "limit_usd_micros": 2_000_000},
+                        ],
+                    },
+                    indent=2,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            disp_sp_rel = "reports/gate0/g0-spent-nomarker/dispatches.jsonl"
+            disp_sp_p = auth_repo / disp_sp_rel
+            disp_sp_p.parent.mkdir(parents=True, exist_ok=True)
+            disp_sp_p.write_text(
+                json.dumps(
+                    {
+                        "arm_run_id": "a" * 32,
+                        "attempt_no": 0,
+                        "request_seq": 0,
+                        "authorization_seq": 1,
+                        "part": "main",
+                        "settled_usd_micros": 5_000,
+                        "settled_by": "usage",
+                        "terminal_reason": "completed",
+                    },
+                    sort_keys=True,
+                    separators=(",", ":"),
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            _git(auth_repo, "add", auth_sp_rel, disp_sp_rel)
+            _git(auth_repo, "commit", "-m", "commit spent dispatches without marker")
+            sha_sp = _sync_origin_main(auth_repo)
+            cfg_sp = json.loads(json.dumps(cfg1))
+            cfg_sp["registration_id"] = "g0-spent-nomarker"
+            cfg_sp["authorization_file"] = auth_sp_rel
+            cfg_sp["ledger"]["registration_id"] = "g0-spent-nomarker"
+            cfg_sp_p = root / "cfg-spent-nomarker.json"
+            cfg_sp_p.write_text(json.dumps(cfg_sp), encoding="utf-8")
+            with self.assertRaisesRegex(self.runner.PreDispatchCheckError, "already contains spend"):
+                self.run_eval.main(["--config", str(cfg_sp_p), "--init-ledger"])
+            self.assertFalse((fixed_ledger_root / "reports" / "gate0" / "g0-spent-nomarker").exists())
+
+    def test_init_ledger_main_checks_on_already_backfill_resume_and_stale_shallow_refusal(
+        self,
+    ) -> None:
+        """--init-ledger enforces origin/main checks on already_initialized, marker_backfilled, resumed_initialized, and refuses stale origin/main & shallow clones."""
+        import contextlib, io
+
+        root = self._make_owned_temp_base("rsia-init-checks-")
+        task_repo, base_commit = _make_task_repo(root)
+        cfg_dir, hook_sha = _make_host_config_dir(root, self.sb)
+        agent_tok = root / "agent.tok"
+        agent_tok.write_text("tok\n", encoding="utf-8")
+        os.chmod(agent_tok, 0o600)
+        exp_ans = root / "expected" / "ans.txt"
+        exp_ans.parent.mkdir()
+        exp_ans.write_text("ok\n", encoding="utf-8")
+
+        auth_repo, main_sha, _auth_rel = _make_git_auth_repo(
+            root, registration_id="g0-base-1", limit_total=10_045_000, part_main=45_000
+        )
+        bare_origin = root / "auth-origin.git"
+
+        def _write_auth_and_cfg(
+            name: str,
+            *,
+            reg_id: str,
+            attempt: int,
+            auth_seq: int = 1,
+            priors: list[dict[str, Any]] | None = None,
+            commit_on_main: bool = True,
+            use_repo_root: Path | None = None,
+        ) -> tuple[Path, str]:
+            target_repo = auth_repo if use_repo_root is None else use_repo_root
+            sfx = "" if auth_seq == 1 else f"-s{auth_seq}"
+            a_rel = f"eval/gate0/{reg_id}/budget-auth-gate0-{reg_id}{sfx}.json"
+            a_path = target_repo / a_rel
+            a_path.parent.mkdir(parents=True, exist_ok=True)
+            a_path.write_text(
+                json.dumps(
+                    {
+                        "schema": "rsia.budget_authorization.v1",
+                        "budget_line": "B-01",
+                        "attempt": attempt,
+                        "registration_id": reg_id,
+                        "authorization_seq": auth_seq,
+                        "limit_usd_micros": 10_045_000,
+                        "parts": [
+                            {"part": "canary", "limit_usd_micros": 4_000_000},
+                            {"part": "main", "limit_usd_micros": 45_000},
+                            {"part": "pilot", "limit_usd_micros": 4_000_000},
+                            {"part": "smoke", "limit_usd_micros": 2_000_000},
+                        ],
+                    },
+                    indent=2,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            if commit_on_main:
+                _git(target_repo, "add", a_rel)
+                _git(target_repo, "commit", "-m", f"commit auth {reg_id}")
+                _sync_origin_main(target_repo)
+            cfg = self._base_cli_run_config(
+                work_dir=root / f"work-{name}",
+                auth_repo=target_repo,
+                main_sha=main_sha,
+                auth_rel=a_rel,
+                task_repo=task_repo,
+                base_commit=base_commit,
+                cfg_dir=cfg_dir,
+                hook_sha=hook_sha,
+                agent_tok=agent_tok,
+                exp_ans=exp_ans,
+                endpoint="https://api.example.invalid/v1/messages",
+                allowlist=["api.example.invalid"],
+                reg_id=reg_id,
+                limit_total=10_045_000,
+                part_main=45_000,
+            )
+            cfg["ledger"]["authorization_seq"] = auth_seq
+            if priors is not None:
+                cfg["ledger"]["prior_authorizations"] = priors
+            cfg_p = root / f"cfg-{name}.json"
+            cfg_p.write_text(json.dumps(cfg), encoding="utf-8")
+            return cfg_p, a_rel
+
+        patch_stack, roots = self._patch_fixed_roots(root, create_persistent_roots=True)
+        fixed_ledger_root = roots["fixed_ledger_root"]
+        fixed_init_root = roots["fixed_init_root"]
+        active_repo: list[Path] = [auth_repo]
+        gh_patch, github = self._patch_budget_github(lambda: active_repo[0])
+
+        with patch_stack, gh_patch:
+            # 1) run_eval.py already_initialized path: local ledger + local marker intact,
+            #    but origin/main ledger-init.json has a DIFFERENT ledger_instance_id -> MUST REFUSE!
+            cfg_alr, _ = _write_auth_and_cfg("alr", reg_id="g0-alr-1", attempt=11)
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(self.run_eval.main(["--config", str(cfg_alr), "--init-ledger"]), 0)
+            local_m_alr = fixed_init_root / "reports" / "gate0" / "g0-alr-1" / "ledger-init.json"
+            local_doc_alr = json.loads(local_m_alr.read_text(encoding="utf-8"))
+            other_inst = ("0" if local_doc_alr["ledger_instance_id"][0] != "0" else "1") + local_doc_alr["ledger_instance_id"][1:]
+            bad_main_m_alr = dict(local_doc_alr, ledger_instance_id=other_inst)
+            main_m_alr = auth_repo / "reports" / "gate0" / "g0-alr-1" / "ledger-init.json"
+            main_m_alr.parent.mkdir(parents=True, exist_ok=True)
+            main_m_alr.write_bytes(self.dl.canonical_jcs_bytes(bad_main_m_alr) + b"\n")
+            _git(auth_repo, "add", "reports/gate0/g0-alr-1/ledger-init.json")
+            _git(auth_repo, "commit", "-m", "commit conflicting marker for g0-alr-1")
+            _sync_origin_main(auth_repo)
+            with self.assertRaisesRegex(self.runner.PreDispatchCheckError, "ledger_instance_id"):
+                self.run_eval.main(["--config", str(cfg_alr), "--init-ledger"])
+
+            # 2) run_eval.py marker_backfilled path: local ledger intact, local marker deleted,
+            #    but origin/main ledger-init.json has a DIFFERENT ledger_instance_id -> MUST REFUSE without writing local marker!
+            local_m_alr.unlink()
+            self.assertFalse(os.path.lexists(local_m_alr))
+            with self.assertRaisesRegex(self.runner.PreDispatchCheckError, "ledger_instance_id"):
+                self.run_eval.main(["--config", str(cfg_alr), "--init-ledger"])
+            self.assertFalse(
+                os.path.lexists(local_m_alr),
+                "marker_backfilled path must not write local marker when origin/main check fails",
+            )
+
+            # 3) run_eval.py resumed_initialized path: provably interrupted zero-spend init (sentinel + empty dispatches),
+            #    but origin/main ALREADY has ledger-init.json -> MUST REFUSE without resuming!
+            cfg_res, _ = _write_auth_and_cfg("res", reg_id="g0-res-1", attempt=12)
+            res_dir = fixed_ledger_root / "reports" / "gate0" / "g0-res-1"
+            res_marker = fixed_init_root / "reports" / "gate0" / "g0-res-1" / "ledger-init.json"
+            orig_init_new = self.dl.HardStopDispatchLedger.initialize_new
+
+            def _interrupt_after_dispatches(config: Any, **kw: Any) -> Any:
+                def _hook(stage: str) -> None:
+                    if stage == "after_fsync:init_dispatches":
+                        raise RuntimeError("interrupted after init_dispatches")
+
+                return orig_init_new(config, _write_hook=_hook)
+
+            with mock.patch.object(
+                self.dl.HardStopDispatchLedger, "initialize_new", side_effect=_interrupt_after_dispatches
+            ):
+                with self.assertRaisesRegex(RuntimeError, "interrupted after init_dispatches"):
+                    self.run_eval.main(["--config", str(cfg_res), "--init-ledger"])
+            _, hcfg_res = self.run_eval.build_hard_stop_config_from_run_config(
+                json.loads(cfg_res.read_text(encoding="utf-8"))
+            )
+            prov_res, _, _ = self.dl.HardStopDispatchLedger._can_prove_interrupted_zero_spend_init(hcfg_res)
+            self.assertTrue(prov_res)
+            self.assertFalse(os.path.lexists(res_marker))
+            # Commit a registered ledger-init.json for g0-res-1 on origin/main.
+            main_m_res = auth_repo / "reports" / "gate0" / "g0-res-1" / "ledger-init.json"
+            main_m_res.parent.mkdir(parents=True, exist_ok=True)
+            main_m_res_doc = self.dl.build_ledger_init_marker_payload(
+                hcfg_res,
+                ledger_instance_id=self.dl.generate_ledger_instance_id(),
+                authorization_seq=1,
+                limit_digest=self.dl._compute_limit_digest(hcfg_res),
+            )
+            main_m_res.write_bytes(self.dl.canonical_jcs_bytes(main_m_res_doc) + b"\n")
+            _git(auth_repo, "add", "reports/gate0/g0-res-1/ledger-init.json")
+            _git(auth_repo, "commit", "-m", "commit marker for g0-res-1 on main")
+            _sync_origin_main(auth_repo)
+            with self.assertRaisesRegex(self.runner.PreDispatchCheckError, "ledger lost"):
+                self.run_eval.main(["--config", str(cfg_res), "--init-ledger"])
+            self.assertFalse((res_dir / "inflight.jsonl").exists())
+            self.assertFalse(os.path.lexists(res_marker))
+
+            # 4) GitHub main freshness checks at --init-ledger via BudgetGitHub (zero network):
+            #    4a) Stale local origin/main (even when local bare origin agrees with refs/remotes/origin/main!) ->
+            #        BOTH seq=1 and seq=2 MUST REFUSE with main_ref_stale!
+            cfg_stale1, _ = _write_auth_and_cfg("stale1", reg_id="g0-stale-1", attempt=13, commit_on_main=False)
+            cfg_stale2, _ = _write_auth_and_cfg(
+                "stale2",
+                reg_id="g0-stale-2",
+                attempt=14,
+                auth_seq=2,
+                priors=[{"authorization_seq": 1, "registration_id": "g0-unfetched-p1"}],
+                commit_on_main=False,
+            )
+            # Local bare origin and local refs/remotes/origin/main agree on the stale SHA, while GitHub is ahead.
+            self.assertEqual(
+                _git(auth_repo, "rev-parse", "refs/remotes/origin/main"),
+                _git(bare_origin, "rev-parse", "refs/heads/main"),
+            )
+            github.head = "f" * 40
+            with self.assertRaisesRegex(
+                self.runner.PreDispatchCheckError, "main_ref_stale.*fetch main"
+            ):
+                self.run_eval.main(["--config", str(cfg_stale1), "--init-ledger"])
+            self.assertFalse((fixed_ledger_root / "reports" / "gate0" / "g0-stale-1").exists())
+
+            with self.assertRaisesRegex(
+                self.runner.PreDispatchCheckError, "main_ref_stale.*fetch main"
+            ):
+                self.run_eval.main(["--config", str(cfg_stale2), "--init-ledger"])
+            self.assertFalse((fixed_ledger_root / "reports" / "gate0" / "g0-stale-2").exists())
+
+            #    4b) Unreadable GitHub main head -> MUST REFUSE with main_head_unavailable!
+            github.head = subprocess.CompletedProcess(["gh"], 1, b"", b"network down")
+            with self.assertRaisesRegex(
+                self.runner.PreDispatchCheckError, "main_head_unavailable"
+            ):
+                self.run_eval.main(["--config", str(cfg_stale1), "--init-ledger"])
+            self.assertFalse((fixed_ledger_root / "reports" / "gate0" / "g0-stale-1").exists())
+
+            #    4c) Matching GitHub main head -> --init-ledger SUCCEEDS!
+            github.head = None
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(self.run_eval.main(["--config", str(cfg_stale1), "--init-ledger"]), 0)
+
+            # 5) Real shallow clone at --init-ledger MUST still refuse until unshallowed!
+            shallow_repo = root / "shallow-auth-repo"
+            _git(root, "clone", "--depth=1", "-q", f"file://{bare_origin}", str(shallow_repo))
+            cfg_sh, _ = _write_auth_and_cfg(
+                "shallow",
+                reg_id="g0-shallow-1",
+                attempt=15,
+                commit_on_main=False,
+                use_repo_root=shallow_repo,
+            )
+            active_repo[0] = shallow_repo
+            github.head = None
+            with self.assertRaisesRegex(
+                self.runner.PreDispatchCheckError, "shallow clone.*git fetch --unshallow"
+            ):
+                self.run_eval.main(["--config", str(cfg_sh), "--init-ledger"])
+            self.assertFalse((fixed_ledger_root / "reports" / "gate0" / "g0-shallow-1").exists())
+
+            _git(shallow_repo, "fetch", "--unshallow", "-q", "origin")
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(self.run_eval.main(["--config", str(cfg_sh), "--init-ledger"]), 0)
+
+    def test_zzz_real_host_fixed_roots_untouched_after_suite(self) -> None:
+        """Test (k): real /var/lib/rsia-eval-ledger, /var/lib/rsia-eval-ledger-init, and /var/tmp/rsia-eval-root/ledger existence matches pre-suite snapshot."""
+        after = {p: os.path.lexists(p) for p in self._REAL_HOST_GUARDED_PATHS}
+        self.assertEqual(after, self._initial_host_root_existence)
 
 
 if __name__ == "__main__":

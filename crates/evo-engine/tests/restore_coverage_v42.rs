@@ -79,8 +79,8 @@ use evo_engine::startup_gate::{
 };
 use evo_storage::lifecycle::{
     BackupManifest, BackupWatermarkEntry, CleanupState, LifecycleStore,
-    PROTECTED_ACTION_SCHEMA_VERSIONS, PROTECTED_OBJECT_KINDS, PROTECTED_SCHEMA_VERSIONS,
-    RevokeTombstone, TypedObjectRef, read_control_plane_facts,
+    PROTECTED_ACTION_SCHEMA_VERSIONS, PROTECTED_ARCHIVE_SCHEMA_VERSIONS, PROTECTED_OBJECT_KINDS,
+    PROTECTED_SCHEMA_VERSIONS, RevokeTombstone, TypedObjectRef, read_control_plane_facts,
 };
 use evo_storage::{CAPACITY_MANAGEMENT_JOB_SCHEMA, MANAGEMENT_JOB_V2_SCHEMA, Store};
 use serde::Serialize;
@@ -1411,6 +1411,7 @@ fn the_action_schemas_are_listed_once_in_rust_and_in_the_restore_script() {
     assert!(!in_script.contains(CONSOLIDATION_SCOPE_SCHEMA));
     let mut both: BTreeSet<String> = listed.clone();
     both.extend(PROTECTED_SCHEMA_VERSIONS.iter().map(|s| (*s).to_owned()));
+    both.extend(PROTECTED_ARCHIVE_SCHEMA_VERSIONS.map(str::to_owned));
     assert_eq!(in_script, both, "the script and Rust lists drifted");
 
     // every fixture carries a listed schema and sits under the kind the engine uses
@@ -1956,6 +1957,7 @@ fn the_formats_the_restore_knows_but_does_not_compare_are_in_no_protected_list()
         [
             PRIVATE_INPUT_SCHEMA_V2,
             evo_storage::views::FINDING_ACK_SCHEMA,
+            "rsia.release_candidate.v3",
             evo_engine::delivery_surface::DELIVERY_SURFACE_SCHEMA,
             evo_engine::delivery_surface::DELIVERY_SURFACE_SELECTION_SCHEMA,
         ]
@@ -1971,6 +1973,10 @@ fn the_formats_the_restore_knows_but_does_not_compare_are_in_no_protected_list()
         );
         assert!(
             !PROTECTED_ACTION_SCHEMA_VERSIONS.contains(&schema.as_str()),
+            "{schema}"
+        );
+        assert!(
+            !PROTECTED_ARCHIVE_SCHEMA_VERSIONS.contains(&schema.as_str()),
             "{schema}"
         );
     }

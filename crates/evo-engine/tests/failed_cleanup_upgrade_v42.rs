@@ -283,7 +283,10 @@ async fn failed_host_authorities_upgrade_through_explicit_admin_full_frontier_re
             serde_json::from_slice(&std::fs::read(backup.join("backup-manifest.json")).unwrap())
                 .unwrap();
         assert!(manifest.complete);
-        assert_eq!(manifest.schema_version, "rsia.backup.v2");
+        assert!(matches!(
+            manifest.schema_version.as_str(),
+            "rsia.backup.v2" | "rsia.backup.v3"
+        ));
         let source_hash = hash(&std::fs::read(backup.join(&manifest.database.path)).unwrap());
         assert_eq!(source_hash, manifest.database.sha256);
         for blob in &manifest.blobs {

@@ -29,14 +29,17 @@ and plan2:LC-02a.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 import errno
 import fcntl
 import hashlib
+import hmac
 import importlib.util
 import json
 import os
 from pathlib import Path
 import re
+import secrets
 import stat
 import sys
 import threading
@@ -52,15 +55,56 @@ SUCCESSOR_MARKER_SCHEMA = "rsia.dispatch_successor.v1"
 WAL_HEADER_SCHEMA = "rsia.dispatch_wal.v1"
 INIT_SENTINEL_NAME = ".dispatch-init-in-progress.json"
 INIT_SENTINEL_SCHEMA = "rsia.dispatch_init.v1"
+LEDGER_INIT_MARKER_NAME = "ledger-init.json"
+LEDGER_INIT_MARKER_SCHEMA = "rsia.ledger_init.v1"
+
+# Persistent non-loopback fixed roots and isolated loopback roots (plan2:P0-5, plan2:D-79).
+# Run configs, CLI flags, and environment variables MUST NOT override these constants.
+FIXED_LEDGER_ROOT: Path = Path("/var/lib/rsia-eval-ledger")
+FIXED_LEDGER_INIT_ROOT: Path = Path("/var/lib/rsia-eval-ledger-init")
+LOOPBACK_EVAL_ROOT: Path = Path("/var/tmp/rsia-eval-loopback")
+LOOPBACK_LEDGER_ROOT: Path = Path("/var/tmp/rsia-eval-loopback/ledger")
 _STOP_MARKER_NAME_RE = re.compile(r"\A\.dispatch-stopped-s([1-9][0-9]*)\.json\Z")
 _SUCCESSOR_MARKER_NAME_RE = re.compile(r"\A\.dispatch-successor-s([1-9][0-9]*)\.json\Z")
 _DISPATCH_TMP_NAME_RE = re.compile(r"\A\.dispatch-.*\.[0-9a-f]{8}\.tmp\Z")
 _HEX64_RE = re.compile(r"\A[0-9a-f]{64}\Z")
+_ISO_UTC_RE = re.compile(r"\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z\Z")
+_LEDGER_INIT_MARKER_KEYS = frozenset(
+    {
+        "schema",
+        "budget_line",
+        "registration_id",
+        "authorization_seq",
+        "limit_digest",
+        "ledger_instance_id",
+        "created_at_utc",
+    }
+)
 REGISTRATION_ID_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 GATE0_BUDGET_LINES = frozenset({"B-01", "B-12"})
 BUDGET_LINES_REQUIRING_REGISTRATION_ID = frozenset(
     {"B-01", "B-06", "B-07", "B-08", "B-09", "B-12"}
 )
+
+
+def is_valid_ledger_instance_id(value: Any) -> bool:
+    """Validate 64-char lowercase hex ledger_instance_id (256-bit random token)."""
+    return type(value) is str and _HEX64_RE.fullmatch(value) is not None
+
+
+def generate_ledger_instance_id() -> str:
+    """Generate a cryptographically random 256-bit lowercase hex ledger_instance_id."""
+    return secrets.token_hex(32)
+
+
+def expected_ledger_init_marker_rel_path(
+    budget_line: str, registration_id: str | None
+) -> str:
+    """Return canonical repo/init-root relative POSIX path for ledger-init.json."""
+    return (
+        expected_dispatch_relative_dir(budget_line, registration_id)
+        / LEDGER_INIT_MARKER_NAME
+    ).as_posix()
 
 
 def is_valid_registration_id(value: Any) -> bool:
@@ -625,6 +669,92 @@ class LedgerStateError(LedgerError):
     """Raised when an operation is forbidden in the current ledger state."""
 
 
+def _fixed_root_setup_hint() -> str:
+    return (
+        "create persistent fixed roots once with: "
+        f"sudo install -d -m 0700 -o <user> -g <user> {FIXED_LEDGER_ROOT} {FIXED_LEDGER_INIT_ROOT}"
+    )
+
+
+def verify_fixed_root_ownership(root: Path) -> None:
+    """Verify a fixed root directory exists, is canonical 0700 owned by euid, with safe ancestors.
+
+    Checks all five startup invariants without ever creating ``root``:
+      1. ``lstat(root)`` is a real directory and not a symlink;
+      2. ``root.resolve() == root``;
+      3. ``st_uid == os.geteuid()``;
+      4. ``(st_mode & 0o077) == 0``;
+      5. every ancestor from ``/`` to ``root.parent`` is a real non-symlink directory
+         owned by ``root`` (uid 0) or ``os.geteuid()`` with ``(st_mode & 0o022) == 0``.
+
+    Raises ``LedgerStateError`` with the operator ``install -d -m 0700`` command on any failure.
+    """
+    hint = _fixed_root_setup_hint()
+    if (
+        not isinstance(root, Path)
+        or not root.is_absolute()
+        or root == Path("/")
+        or ".." in root.parts
+    ):
+        raise LedgerStateError(
+            f"fixed root must be a canonical non-root absolute Path ({root!r}); {hint}"
+        )
+    try:
+        st = os.lstat(root)
+    except FileNotFoundError as exc:
+        raise LedgerStateError(
+            f"fixed root directory does not exist: {root}; {hint}"
+        ) from exc
+    except OSError as exc:
+        raise LedgerStateError(
+            f"cannot stat fixed root directory {root}: {exc}; {hint}"
+        ) from exc
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        raise LedgerStateError(
+            f"fixed root must be a real directory and not a symlink: {root}; {hint}"
+        )
+    try:
+        resolved = root.resolve()
+    except (OSError, RuntimeError) as exc:
+        raise LedgerStateError(
+            f"cannot resolve fixed root directory {root}: {exc}; {hint}"
+        ) from exc
+    if resolved != root:
+        raise LedgerStateError(
+            f"fixed root must equal its resolved canonical path ({root} != {resolved}); {hint}"
+        )
+    euid = os.geteuid()
+    if st.st_uid != euid:
+        raise LedgerStateError(
+            f"fixed root {root} owner uid ({st.st_uid}) does not match current euid ({euid}); {hint}"
+        )
+    mode = stat.S_IMODE(st.st_mode)
+    if (mode & 0o077) != 0:
+        raise LedgerStateError(
+            f"fixed root {root} mode {oct(mode)} must restrict group/other access (0700 required); {hint}"
+        )
+    for parent in reversed(root.parents):
+        try:
+            pst = os.lstat(parent)
+        except OSError as exc:
+            raise LedgerStateError(
+                f"cannot stat ancestor {parent} of fixed root {root}: {exc}; {hint}"
+            ) from exc
+        if stat.S_ISLNK(pst.st_mode) or not stat.S_ISDIR(pst.st_mode):
+            raise LedgerStateError(
+                f"ancestor {parent} of fixed root {root} must be a real non-symlink directory; {hint}"
+            )
+        if pst.st_uid not in (0, euid):
+            raise LedgerStateError(
+                f"ancestor {parent} of fixed root {root} owner uid ({pst.st_uid}) must be 0 or {euid}; {hint}"
+            )
+        pmode = stat.S_IMODE(pst.st_mode)
+        if (pmode & 0o022) != 0:
+            raise LedgerStateError(
+                f"ancestor {parent} of fixed root {root} mode {oct(pmode)} must not be group/world-writable; {hint}"
+            )
+
+
 class LedgerDamagedError(LedgerStateError):
     """Raised when dispatches.jsonl, inflight WAL, or stop marker is missing, corrupt, or invalid."""
 
@@ -740,6 +870,8 @@ def _validate_wal_entry(obj: Any) -> None:
             raise _MissingLimitDigestError("missing limit_sha256 in WAL header")
         if type(obj["limit_sha256"]) is not str or _HEX64_RE.fullmatch(obj["limit_sha256"]) is None:
             raise ValueError("invalid limit_sha256 in WAL header")
+        if not is_valid_ledger_instance_id(obj.get("ledger_instance_id")):
+            raise ValueError("missing or invalid ledger_instance_id in WAL header")
         return
     if op == "open_seq":
         if (
@@ -970,7 +1102,7 @@ def _inspect_wal_tail(path: Path, *, config: HardStopConfig) -> _TailInspection:
         )
 
     if last_error is not None:
-        if has_trailing_nl and "limit_sha256" in last_error:
+        if has_trailing_nl and ("limit_sha256" in last_error or "ledger_instance_id" in last_error):
             raise LedgerDamagedError(f"{path.name}:{last_idx}: {last_error}")
         return _TailInspection(
             rows=valid_rows,
@@ -1241,6 +1373,242 @@ def _compute_limit_digest(config: HardStopConfig) -> str:
         "smoke_per_call_ceiling_usd_micros": config.smoke_per_call_ceiling_usd_micros,
     }
     return hashlib.sha256(canonical_jcs_bytes(payload)).hexdigest()
+
+
+def build_ledger_init_marker_payload(
+    config: HardStopConfig,
+    *,
+    ledger_instance_id: str,
+    authorization_seq: int | None = None,
+    limit_digest: str | None = None,
+    created_at_utc: str | None = None,
+) -> dict[str, Any]:
+    """Construct a strict rsia.ledger_init.v1 JSON document bound to ledger_instance_id."""
+    if not is_valid_ledger_instance_id(ledger_instance_id):
+        raise ValueError(f"invalid ledger_instance_id: {ledger_instance_id!r}")
+    eff_seq = config.authorization_seq if authorization_seq is None else authorization_seq
+    if not _is_pos_int(eff_seq):
+        raise ValueError(f"invalid marker authorization_seq: {eff_seq!r}")
+    eff_digest = _compute_limit_digest(config) if limit_digest is None else limit_digest
+    if type(eff_digest) is not str or _HEX64_RE.fullmatch(eff_digest) is None:
+        raise ValueError(f"invalid marker limit_digest: {eff_digest!r}")
+    ts = (
+        datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        if created_at_utc is None
+        else created_at_utc
+    )
+    if type(ts) is not str or _ISO_UTC_RE.fullmatch(ts) is None:
+        raise ValueError(f"invalid marker created_at_utc: {ts!r}")
+    return {
+        "schema": LEDGER_INIT_MARKER_SCHEMA,
+        "budget_line": config.budget_line,
+        "registration_id": config.registration_id,
+        "authorization_seq": eff_seq,
+        "limit_digest": eff_digest,
+        "ledger_instance_id": ledger_instance_id,
+        "created_at_utc": ts,
+    }
+
+
+def validate_ledger_init_marker_doc(
+    doc: Any,
+    *,
+    expected_budget_line: str,
+    expected_registration_id: str | None,
+    expected_max_seq: int,
+    expected_wal_header_seq: int | None = None,
+    expected_wal_header_limit_sha256: str | None = None,
+    expected_ledger_instance_id: str | None = None,
+    source_label: str = LEDGER_INIT_MARKER_NAME,
+) -> dict[str, Any]:
+    """Strictly validate a parsed rsia.ledger_init.v1 JSON document against expected bindings."""
+    if not isinstance(doc, dict):
+        raise LedgerDamagedError(f"{source_label}: init marker must be a JSON object")
+    if set(doc.keys()) != _LEDGER_INIT_MARKER_KEYS:
+        raise LedgerDamagedError(
+            f"{source_label}: init marker keys mismatch "
+            f"(got {sorted(doc.keys())}, expected {sorted(_LEDGER_INIT_MARKER_KEYS)})"
+        )
+    if doc.get("schema") != LEDGER_INIT_MARKER_SCHEMA:
+        raise LedgerDamagedError(
+            f"{source_label}: invalid init marker schema {doc.get('schema')!r}"
+        )
+    if doc.get("budget_line") != expected_budget_line:
+        raise LedgerDamagedError(
+            f"{source_label}: init marker budget_line {doc.get('budget_line')!r} "
+            f"!= expected {expected_budget_line!r}"
+        )
+    if doc.get("registration_id") != expected_registration_id:
+        raise LedgerDamagedError(
+            f"{source_label}: init marker registration_id {doc.get('registration_id')!r} "
+            f"!= expected {expected_registration_id!r}"
+        )
+    marker_seq = doc.get("authorization_seq")
+    if not _is_pos_int(marker_seq) or marker_seq > expected_max_seq:
+        raise LedgerDamagedError(
+            f"{source_label}: init marker authorization_seq {marker_seq!r} "
+            f"out of range 1..{expected_max_seq}"
+        )
+    if expected_wal_header_seq is not None and marker_seq != expected_wal_header_seq:
+        raise LedgerDamagedError(
+            f"{source_label}: init marker authorization_seq ({marker_seq}) "
+            f"!= WAL header authorization_seq ({expected_wal_header_seq})"
+        )
+    marker_digest = doc.get("limit_digest")
+    if type(marker_digest) is not str or _HEX64_RE.fullmatch(marker_digest) is None:
+        raise LedgerDamagedError(f"{source_label}: invalid init marker limit_digest")
+    if expected_wal_header_limit_sha256 is not None and not hmac.compare_digest(
+        marker_digest, expected_wal_header_limit_sha256
+    ):
+        raise LedgerDamagedError(
+            f"{source_label}: init marker limit_digest does not match WAL header limit_sha256"
+        )
+    marker_instance = doc.get("ledger_instance_id")
+    if not is_valid_ledger_instance_id(marker_instance):
+        raise LedgerDamagedError(
+            f"{source_label}: invalid or missing ledger_instance_id {marker_instance!r}"
+        )
+    if expected_ledger_instance_id is not None and not hmac.compare_digest(
+        marker_instance, expected_ledger_instance_id
+    ):
+        raise LedgerDamagedError(
+            f"{source_label}: ledger_instance_id mismatch "
+            f"(marker={marker_instance[:12]}... != wal={expected_ledger_instance_id[:12]}...)"
+        )
+    created_at = doc.get("created_at_utc")
+    if type(created_at) is not str or _ISO_UTC_RE.fullmatch(created_at) is None:
+        raise LedgerDamagedError(
+            f"{source_label}: invalid created_at_utc {created_at!r}"
+        )
+    return dict(doc)
+
+
+def read_wal_header_from_disk(
+    inflight_path: Path, *, expected_budget_line: str | None = None
+) -> dict[str, Any]:
+    """Read and strictly validate line 1 (WAL header) of inflight.jsonl via O_NOFOLLOW."""
+    try:
+        raw = _read_regular_bytes(inflight_path)
+    except OSError as exc:
+        raise LedgerDamagedError(f"cannot read WAL header from {inflight_path}: {exc}") from exc
+    if not raw or b"\n" not in raw:
+        raise LedgerDamagedError(f"{inflight_path.name}: missing complete WAL header line")
+    first_line = raw.split(b"\n", 1)[0]
+    try:
+        hdr = _parse_single_jsonl_line(first_line, _validate_wal_entry)
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise LedgerDamagedError(f"{inflight_path.name}: invalid WAL header: {exc}") from exc
+    if hdr.get("op") != "header" or hdr.get("schema") != WAL_HEADER_SCHEMA:
+        raise LedgerDamagedError(f"{inflight_path.name}: line 1 is not a valid WAL header")
+    if expected_budget_line is not None and hdr.get("budget_line") != expected_budget_line:
+        raise LedgerDamagedError(
+            f"{inflight_path.name}: WAL header budget_line {hdr.get('budget_line')!r} "
+            f"!= expected {expected_budget_line!r}"
+        )
+    return hdr
+
+
+def _is_dispatch_ledger_instance(obj: Any) -> bool:
+    if isinstance(obj, HardStopDispatchLedger):
+        return True
+    cls = type(obj)
+    if cls.__name__ != "HardStopDispatchLedger":
+        return False
+    mod = sys.modules.get(cls.__module__)
+    mod_file = getattr(mod, "__file__", None)
+    if not mod_file:
+        return False
+    try:
+        return Path(mod_file).resolve() == Path(__file__).resolve()
+    except OSError:
+        return False
+
+
+def verify_local_init_marker_for_ledger(ledger: Any) -> dict[str, Any]:
+    """Verify persistent FIXED_LEDGER_INIT_ROOT marker exists and binds to ledger's WAL ledger_instance_id."""
+    if not _is_dispatch_ledger_instance(ledger):
+        raise TypeError(
+            f"ledger must be a HardStopDispatchLedger instance; got {type(ledger).__name__}"
+        )
+    verify_fixed_root_ownership(FIXED_LEDGER_ROOT)
+    verify_fixed_root_ownership(FIXED_LEDGER_INIT_ROOT)
+    cfg = ledger.config
+    _validate_config_ledger_paths(cfg)
+    with ledger._lock:
+        ledger._check_owner_pid_locked()
+        if ledger.damaged or not ledger.backfill_done:
+            raise LedgerStateError(
+                "ledger is damaged or has not completed recover(); refusing dispatch setup"
+            )
+        ledger._verify_pinned_locked(ledger._pinned_inflight, "inflight.jsonl")
+        mem_instance_id = ledger._ledger_instance_id
+        mem_hdr_seq = ledger._wal_header_authorization_seq
+        mem_hdr_limit = ledger._wal_header_limit_sha256
+    if (
+        not is_valid_ledger_instance_id(mem_instance_id)
+        or not _is_pos_int(mem_hdr_seq)
+        or type(mem_hdr_limit) is not str
+        or _HEX64_RE.fullmatch(mem_hdr_limit) is None
+    ):
+        raise LedgerDamagedError("ledger missing verified in-memory WAL header identity")
+    assert mem_instance_id is not None and mem_hdr_seq is not None
+
+    disk_hdr = read_wal_header_from_disk(
+        cfg.inflight_log_path, expected_budget_line=cfg.budget_line
+    )
+    if (
+        not hmac.compare_digest(disk_hdr["ledger_instance_id"], mem_instance_id)
+        or disk_hdr["authorization_seq"] != mem_hdr_seq
+        or not hmac.compare_digest(disk_hdr["limit_sha256"], mem_hdr_limit)
+    ):
+        raise LedgerDamagedError(
+            "on-disk WAL header identity diverges from in-memory recovered ledger"
+        )
+
+    rel_dir = expected_dispatch_relative_dir(cfg.budget_line, cfg.registration_id)
+    cur = FIXED_LEDGER_INIT_ROOT
+    for part in rel_dir.parts:
+        cur = cur / part
+        try:
+            st = os.lstat(cur)
+        except OSError as exc:
+            if exc.errno == errno.ENOENT:
+                raise LedgerStateError(
+                    f"ledger not initialized for ({cfg.budget_line}, {cfg.registration_id!r}): "
+                    f"missing init marker directory {cur}"
+                ) from exc
+            raise LedgerDamagedError(f"cannot inspect init marker directory {cur}: {exc}") from exc
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            raise LedgerDamagedError(
+                f"init marker directory component must be a real non-symlink directory: {cur}"
+            )
+
+    marker_path = cur / LEDGER_INIT_MARKER_NAME
+    try:
+        raw = _read_regular_bytes(marker_path)
+    except FileNotFoundError as exc:
+        raise LedgerStateError(
+            f"ledger not initialized for ({cfg.budget_line}, {cfg.registration_id!r}): "
+            f"missing init marker at {marker_path}"
+        ) from exc
+    except OSError as exc:
+        raise LedgerDamagedError(f"cannot read init marker {marker_path}: {exc}") from exc
+    try:
+        doc = _strict_json_loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise LedgerDamagedError(
+            f"corrupt JSON in local init marker {marker_path}: {exc}"
+        ) from exc
+    return validate_ledger_init_marker_doc(
+        doc,
+        expected_budget_line=cfg.budget_line,
+        expected_registration_id=cfg.registration_id,
+        expected_max_seq=cfg.authorization_seq,
+        expected_wal_header_seq=mem_hdr_seq,
+        expected_wal_header_limit_sha256=mem_hdr_limit,
+        expected_ledger_instance_id=mem_instance_id,
+        source_label=str(marker_path),
+    )
 
 
 def _manual_remediation_hint(config: HardStopConfig) -> str:
@@ -1569,6 +1937,9 @@ class HardStopDispatchLedger:
         self._active_proxies: set[str] = set()
         self._prior_sum_taken: bool = False
         self._prior_sum_snapshot: dict[str, int] | None = None
+        self._ledger_instance_id: str | None = None
+        self._wal_header_authorization_seq: int | None = None
+        self._wal_header_limit_sha256: str | None = None
 
         self._dir_lock_fd: int = -1
         self._dir_lock_key: tuple[int, int] | None = None
@@ -1604,6 +1975,24 @@ class HardStopDispatchLedger:
         with self._lock:
             self._check_owner_pid_locked()
             return self._settled_total_current
+
+    @property
+    def ledger_instance_id(self) -> str | None:
+        with self._lock:
+            self._check_owner_pid_locked()
+            return self._ledger_instance_id
+
+    @property
+    def wal_header_authorization_seq(self) -> int | None:
+        with self._lock:
+            self._check_owner_pid_locked()
+            return self._wal_header_authorization_seq
+
+    @property
+    def wal_header_limit_sha256(self) -> str | None:
+        with self._lock:
+            self._check_owner_pid_locked()
+            return self._wal_header_limit_sha256
 
     def _acquire_all_directory_locks(self) -> None:
         current_dir_resolved = self._ledger_dir.resolve()
@@ -1705,7 +2094,12 @@ class HardStopDispatchLedger:
         ]
 
     @classmethod
-    def _build_init_sentinel_bytes(cls, config: HardStopConfig) -> bytes:
+    def _build_init_sentinel_bytes(
+        cls, config: HardStopConfig, *, ledger_instance_id: str | None = None
+    ) -> bytes:
+        eff_id = generate_ledger_instance_id() if ledger_instance_id is None else ledger_instance_id
+        if not is_valid_ledger_instance_id(eff_id):
+            raise ValueError(f"invalid ledger_instance_id: {eff_id!r}")
         return (
             json.dumps(
                 {
@@ -1713,6 +2107,7 @@ class HardStopDispatchLedger:
                     "budget_line": config.budget_line,
                     "registration_id": config.registration_id,
                     "authorization_seq": config.authorization_seq,
+                    "ledger_instance_id": eff_id,
                     "prior_targets": cls._expected_prior_targets(config),
                 },
                 sort_keys=True,
@@ -1740,6 +2135,7 @@ class HardStopDispatchLedger:
             or s_obj.get("budget_line") != config.budget_line
             or s_obj.get("registration_id") != config.registration_id
             or s_obj.get("authorization_seq") != config.authorization_seq
+            or not is_valid_ledger_instance_id(s_obj.get("ledger_instance_id"))
             or s_obj.get("prior_targets") != cls._expected_prior_targets(config)
         ):
             raise LedgerDamagedError("init sentinel metadata does not match config")
@@ -1833,6 +2229,7 @@ class HardStopDispatchLedger:
                         or hdr.get("budget_line") != config.budget_line
                         or hdr.get("authorization_seq") != config.authorization_seq
                         or hdr.get("limit_sha256") != _compute_limit_digest(config)
+                        or hdr.get("ledger_instance_id") != parsed_sentinel.get("ledger_instance_id")
                     ):
                         return False, "inflight.jsonl line 1 is not matching WAL header", None
                 else:
@@ -1974,7 +2371,12 @@ class HardStopDispatchLedger:
                 )
 
     @classmethod
-    def _wal_header_bytes(cls, config: HardStopConfig) -> bytes:
+    def _wal_header_bytes(
+        cls, config: HardStopConfig, *, ledger_instance_id: str | None = None
+    ) -> bytes:
+        eff_id = generate_ledger_instance_id() if ledger_instance_id is None else ledger_instance_id
+        if not is_valid_ledger_instance_id(eff_id):
+            raise ValueError(f"invalid ledger_instance_id: {eff_id!r}")
         return (
             json.dumps(
                 {
@@ -1982,6 +2384,7 @@ class HardStopDispatchLedger:
                     "schema": WAL_HEADER_SCHEMA,
                     "budget_line": config.budget_line,
                     "authorization_seq": config.authorization_seq,
+                    "ledger_instance_id": eff_id,
                     "limit_sha256": _compute_limit_digest(config),
                 },
                 sort_keys=True,
@@ -2050,7 +2453,10 @@ class HardStopDispatchLedger:
             with ledger._lock:
                 ledger._load_external_prior_files_locked()
                 ledger._verify_priors_claimable_locked(allow_self_claim=False)
-            sentinel_bytes = cls._build_init_sentinel_bytes(config)
+            instance_id = generate_ledger_instance_id()
+            sentinel_bytes = cls._build_init_sentinel_bytes(
+                config, ledger_instance_id=instance_id
+            )
             published_sentinel = _publish_marker_exclusive_atomic(
                 sentinel_path,
                 sentinel_bytes,
@@ -2058,7 +2464,8 @@ class HardStopDispatchLedger:
                 hook_prefix="init_sentinel",
             )
             if not published_sentinel:
-                cls._parse_and_validate_init_sentinel(sentinel_path, config)
+                existing_sentinel = cls._parse_and_validate_init_sentinel(sentinel_path, config)
+                instance_id = str(existing_sentinel["ledger_instance_id"])
 
             # Exclusively claim prior authorization directories before creating ledger files.
             with ledger._lock:
@@ -2068,7 +2475,9 @@ class HardStopDispatchLedger:
             if _write_hook is not None:
                 _write_hook("after_fsync:init_dispatches")
 
-            _create_regular_with_bytes_fsync(i_path, cls._wal_header_bytes(config))
+            _create_regular_with_bytes_fsync(
+                i_path, cls._wal_header_bytes(config, ledger_instance_id=instance_id)
+            )
             if _write_hook is not None:
                 _write_hook("after_fsync:init_inflight")
 
@@ -2146,15 +2555,20 @@ class HardStopDispatchLedger:
                 ledger._verify_priors_claimable_locked(allow_self_claim=had_complete_sentinel)
             # Ensure a complete init sentinel is published atomically before claiming priors / writing files.
             sentinel_path = ledger._init_sentinel_path
-            if not had_complete_sentinel:
+            if had_complete_sentinel:
+                assert parsed_sentinel is not None
+                instance_id = str(parsed_sentinel["ledger_instance_id"])
+            else:
+                instance_id = generate_ledger_instance_id()
                 published_sentinel = _publish_marker_exclusive_atomic(
                     sentinel_path,
-                    cls._build_init_sentinel_bytes(config),
+                    cls._build_init_sentinel_bytes(config, ledger_instance_id=instance_id),
                     hook=_write_hook,
                     hook_prefix="init_sentinel",
                 )
                 if not published_sentinel:
-                    cls._parse_and_validate_init_sentinel(sentinel_path, config)
+                    existing_sentinel = cls._parse_and_validate_init_sentinel(sentinel_path, config)
+                    instance_id = str(existing_sentinel["ledger_instance_id"])
             with ledger._lock:
                 ledger._claim_prior_successors_locked(allow_self_claim=had_complete_sentinel)
             d_path = config.dispatches_path
@@ -2166,7 +2580,9 @@ class HardStopDispatchLedger:
             if i_path.exists():
                 i_path.unlink()
                 _fsync_dir(i_path.parent)
-            _create_regular_with_bytes_fsync(i_path, cls._wal_header_bytes(config))
+            _create_regular_with_bytes_fsync(
+                i_path, cls._wal_header_bytes(config, ledger_instance_id=instance_id)
+            )
             if _write_hook is not None:
                 _write_hook("after_fsync:init_inflight")
             sentinel_path.unlink(missing_ok=True)
@@ -2767,6 +3183,10 @@ class HardStopDispatchLedger:
                 prior_sum_taken_map,
                 wal_limit_digests,
             ) = self._parse_wal_records_locked(wal_entries, label="inflight.jsonl")
+            wal_hdr = wal_entries[0]
+            wal_hdr_instance_id = str(wal_hdr["ledger_instance_id"])
+            wal_hdr_seq = int(wal_hdr["authorization_seq"])
+            wal_hdr_limit_sha = str(wal_hdr["limit_sha256"])
 
             # Verify recorded WAL limit_sha256 matches current config (prevents silently raising limits on reopen).
             expected_limit_sha = _compute_limit_digest(self.config)
@@ -3006,6 +3426,9 @@ class HardStopDispatchLedger:
             # Pin file descriptors now so backfill and open_seq writes use verified pinned handles.
             self._pinned_dispatches = self._open_and_pin_locked(d_path)
             self._pinned_inflight = self._open_and_pin_locked(i_path)
+            self._ledger_instance_id = wal_hdr_instance_id
+            self._wal_header_authorization_seq = wal_hdr_seq
+            self._wal_header_limit_sha256 = wal_hdr_limit_sha
 
             # Record open_seq in WAL for seq > 1 so smaller authorization_seqs can never recover() here again.
             if self.config.authorization_seq not in wal_seen_seqs:

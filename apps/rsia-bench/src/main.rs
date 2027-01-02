@@ -13,6 +13,7 @@
 
 mod capacity;
 mod mixed;
+mod skills_search;
 
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -1010,7 +1011,8 @@ async fn main() -> ExitCode {
     let result = match args.first().map(String::as_str) {
         Some("views") => run_views_cmd(&args[1..]),
         Some("mixed") => mixed::run_mixed_cmd(&args[1..]),
-        _ => Err("usage: rsia-bench <capacity|views|mixed> [flags]".to_owned()),
+        Some("skills-search") => skills_search::run_skills_search_cmd(&args[1..]),
+        _ => Err("usage: rsia-bench <capacity|views|mixed|skills-search> [flags]".to_owned()),
     };
     match result {
         Ok(code) => code,

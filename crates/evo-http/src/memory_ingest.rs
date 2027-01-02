@@ -104,3 +104,16 @@ pub(crate) fn ingest_error_to_http(error: IngestError) -> HttpError {
         IngestError::Store(error) => HttpError::from(error),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn budget_exceeded_maps_to_http_503_extraction_budget_exceeded() {
+        let http = ingest_error_to_http(IngestError::BudgetExceeded);
+        assert_eq!(http.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(http.code, "extraction_budget_exceeded");
+        assert!(http.details.is_none());
+    }
+}
