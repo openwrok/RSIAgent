@@ -3803,6 +3803,21 @@ async fn issued_formal_authority_v3_field_assertion_proves_zero_free_text_and_re
     }
     {
         let mut v = val.clone();
+        v["grader_captures"] = json!([{
+            "kind": "artifact",
+            "id": "grader-cap-bad",
+            "schema_version": "rsia.independent_grade_capture.v1",
+            "content_digest": "not-hex"
+        }]);
+        value_tamper_cases.push(("grader_captures_bad_digest", v));
+    }
+    {
+        let mut v = val.clone();
+        v["compiler_binding"]["closure"]["digest"] = json!("not-hex");
+        value_tamper_cases.push(("compiler_binding_closure_bad_digest", v));
+    }
+    {
+        let mut v = val.clone();
         v["closure_roots"] = json!([["bad kind!", "root-1"]]);
         value_tamper_cases.push(("closure_roots_bad_identifier", v));
     }
@@ -4047,4 +4062,260 @@ async fn late_receipt_written_after_ticket_receipt_scan_expanded_is_cleaned_by_f
         assert_eq!(v["schema_version"], "rsia.redacted.v1");
     }
     h.store.close().await;
+}
+
+// ---------------------------------------------------------------------------
+// Test 10: Pre-insert 256 KiB `rsia.budget_call_ref.v1` limit through the
+//          engine broker: exact cap reserves, dispatches, and settles cleanly;
+//          +1 byte refuses pre-dispatch with zero writes and zero dispatches.
+// ---------------------------------------------------------------------------
+#[tokio::test]
+async fn budget_call_ref_256k_limit_reserves_and_settles_at_exact_cap_and_refuses_over_cap_with_zero_writes_and_zero_dispatches()
+ {
+    use async_trait::async_trait;
+    use evo_core::optimization::{
+        ModelInputPart, ModelInputRole, ModelRequest, ModelRequestContext, ModelStage,
+    };
+    use evo_core::skill_edit::EvidenceRef;
+    use evo_engine::broker::{
+        BrokerConfig, ModelTransport, PersistentModelBroker, TransportCompletion,
+    };
+    use evo_engine::model::{
+        ModelExecutionProvenance, ModelPort, ModelRejectionKind, ModelResponse, RejectedDispatch,
+    };
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const MAX_BUDGET_CALL_REF_BYTES: usize = 256 * 1024;
+
+    #[derive(Clone)]
+    struct CountingTransport {
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl ModelTransport for CountingTransport {
+        fn provenance(&self) -> Option<ModelExecutionProvenance> {
+            Some(ModelExecutionProvenance::Fixture)
+        }
+
+        async fn execute(
+            &self,
+            request: &ModelRequest,
+            _dispatch_id: &str,
+        ) -> evo_core::Result<TransportCompletion> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(TransportCompletion {
+                response_id: format!("resp-{}", request.request_id),
+                provider_request_id: format!("prov-{}", request.request_id),
+                usage_record_id: format!("usage-{}", request.request_id),
+                actual_model_digest: request.model_digest.clone(),
+                output: "fixture output".into(),
+                actual_cost_micros: 10,
+                currency: "USD".into(),
+                pricing_version: "price-v1".into(),
+            })
+        }
+    }
+
+    fn sources_for_exact_bytes(
+        namespace: &str,
+        billing_scope: &str,
+        call_id: &str,
+        target_bytes: usize,
+    ) -> Vec<String> {
+        let digest =
+            fingerprint(&("rsia.budget_call_ref.v1", namespace, billing_scope, call_id)).unwrap();
+        let ref_id = format!("budget-ref-{}", &digest[..32]);
+        let measure = |source_ids: &[String]| {
+            serde_json::to_string(&json!({
+                "id": ref_id,
+                "schema_version": "rsia.budget_call_ref.v1",
+                "namespace": namespace,
+                "billing_scope": billing_scope,
+                "call_id": call_id,
+                "source_ids": source_ids,
+            }))
+            .unwrap()
+            .len()
+        };
+        let mut ids = Vec::new();
+        let mut current = measure(&ids);
+        let mut idx = 0_usize;
+        while target_bytes - current > 131 {
+            let prefix = format!("s{idx:04}-");
+            let item = format!("{prefix}{}", "a".repeat(100 - prefix.len()));
+            current += item.len() + 2 + usize::from(!ids.is_empty());
+            ids.push(item);
+            idx += 1;
+        }
+        let comma = usize::from(!ids.is_empty());
+        let last_len = target_bytes - current - comma - 2;
+        assert!((8..=128).contains(&last_len), "last_len={last_len}");
+        let prefix = format!("z{idx:04}-");
+        let last = format!("{prefix}{}", "b".repeat(last_len - prefix.len()));
+        ids.push(last);
+        ids.sort();
+        assert_eq!(measure(&ids), target_bytes);
+        ids
+    }
+
+    async fn snapshot_counts(path: &Path) -> Vec<i64> {
+        let mut conn = open_ro(path).await;
+        let mut out = Vec::new();
+        for query in [
+            "SELECT COUNT(*) FROM root_budget_calls",
+            "SELECT COUNT(*) FROM root_budget_events",
+            "SELECT COUNT(*) FROM root_budget_dispatch_groups",
+            "SELECT COUNT(*) FROM objects",
+            "SELECT COUNT(*) FROM dependencies",
+            "SELECT COUNT(*) FROM revoke_watermark",
+        ] {
+            out.push(
+                sqlx::query_scalar::<_, i64>(query)
+                    .fetch_one(&mut conn)
+                    .await
+                    .unwrap(),
+            );
+        }
+        conn.close().await.unwrap();
+        out
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("broker-ref-cap.sqlite3");
+    let store = Store::open(&db_path).await.unwrap();
+    let ns = "ns-broker-cap";
+    let scope = "scope-broker-cap";
+    let admin = ctx(ns, "admin", Role::Admin);
+    store
+        .authorize_root_budget(
+            &admin,
+            &RootBudgetAuthorization {
+                root_budget_id: "root-broker-cap".into(),
+                billing_scope: scope.into(),
+                allowed_namespaces: vec![ns.into()],
+                currency: "USD".into(),
+                pricing_version: "price-v1".into(),
+                payment_subject: "payer-broker-cap".into(),
+                authorization_receipt_digest: d("auth-broker-cap"),
+                per_call_cap_micros: 50,
+                total_limit_micros: 500,
+                created_at: 1,
+            },
+        )
+        .await
+        .unwrap();
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let broker = PersistentModelBroker::with_clock(
+        store.clone(),
+        CountingTransport {
+            calls: calls.clone(),
+        },
+        BrokerConfig {
+            billing_scope: scope.into(),
+            actor: "trusted-broker".into(),
+            currency: "USD".into(),
+            pricing_version: "price-v1".into(),
+            max_cost_micros: 20,
+            lease_seconds: 60,
+        },
+        Arc::new(|| 20),
+    )
+    .unwrap();
+
+    let build_req = |req_id: &str, target_bytes: usize| {
+        let sources = sources_for_exact_bytes(ns, scope, req_id, target_bytes);
+        let source_closure = sources
+            .into_iter()
+            .map(|id| EvidenceRef {
+                digest: hash(id.as_bytes()),
+                id,
+            })
+            .collect();
+        ModelRequest::build(
+            ModelRequestContext {
+                request_id: req_id.into(),
+                namespace: ns.into(),
+                purpose: Purpose::Development,
+                stage: ModelStage::ReflectFailure,
+                episode_id: "ep-broker-cap".into(),
+                step: 1,
+                attempt: 1,
+                parent_skill_digest: d("parent"),
+                bundle_digest: d("bundle"),
+                source_closure,
+                model_digest: d("model"),
+                tools_digest: d("tools"),
+                rules_digest: d("rules"),
+                sampling_digest: d("sampling"),
+                revoke_watermark: 0,
+                max_suggestions: 4,
+            },
+            vec![ModelInputPart {
+                role: ModelInputRole::User,
+                label: "task".into(),
+                content: "analyze".into(),
+            }],
+        )
+        .unwrap()
+    };
+
+    // 1) +1 byte over 256 KiB: refused pre-dispatch, 0 transport calls, 0 new rows.
+    let before = snapshot_counts(&db_path).await;
+    let over_req = build_req("req-over-256k-plus-1", MAX_BUDGET_CALL_REF_BYTES + 1);
+    let over_resp = broker.dispatch(over_req).await.unwrap();
+    match over_resp {
+        ModelResponse::Rejected {
+            kind,
+            reason,
+            dispatch,
+            ..
+        } => {
+            assert_eq!(kind, ModelRejectionKind::InvalidRequest);
+            assert_eq!(reason, "broker_pre_dispatch_v1.invalid_request");
+            assert_eq!(dispatch, RejectedDispatch::NotDispatched);
+        }
+        other => panic!("expected pre-dispatch InvalidRequest refusal, got {other:?}"),
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        snapshot_counts(&db_path).await,
+        before,
+        "over-cap broker reservation refusal must write zero database rows"
+    );
+
+    // 2) Exact 256 KiB cap: reserves, dispatches once, and settles to Finalized.
+    let exact_req = build_req("req-exact-256k", MAX_BUDGET_CALL_REF_BYTES);
+    let exact_resp = broker.dispatch(exact_req).await.unwrap();
+    assert!(
+        matches!(exact_resp, ModelResponse::Completed { .. }),
+        "exact 256 KiB budget_call_ref must dispatch and settle, got {exact_resp:?}"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let settled = store
+        .budget_call(&admin, scope, "req-exact-256k")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(settled.state, BudgetCallState::Finalized);
+    assert_eq!(settled.actual_cost_micros, Some(10));
+
+    let ref_digest =
+        fingerprint(&("rsia.budget_call_ref.v1", ns, scope, "req-exact-256k")).unwrap();
+    let ref_id = format!("budget-ref-{}", &ref_digest[..32]);
+    let mut conn = open_ro(&db_path).await;
+    let body: String = sqlx::query_scalar(
+        "SELECT body FROM objects WHERE namespace=? AND kind='artifact' AND id=?",
+    )
+    .bind(ns)
+    .bind(&ref_id)
+    .fetch_one(&mut conn)
+    .await
+    .unwrap();
+    conn.close().await.unwrap();
+    assert_eq!(body.len(), MAX_BUDGET_CALL_REF_BYTES);
+
+    store.close().await;
 }

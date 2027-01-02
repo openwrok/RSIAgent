@@ -62830,7 +62830,7 @@ if hits:
                     )
                 })
                 .await;
-                let mut gen1_now = evo_core::now().unwrap() + 10;
+                let mut gen1_now = evo_core::now().unwrap() + 300;
                 for (t_idx, target) in ticket_gen1.targets.iter().enumerate() {
                     let is_anchor = matches!(
                         target.kind,
