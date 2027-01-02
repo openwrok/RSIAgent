@@ -1614,3 +1614,311 @@ async fn restore_scrub_resets_and_stamps_half_finished_v0_pending_job_and_skips_
     );
     store2.close().await;
 }
+
+#[tokio::test]
+async fn redacted_release_candidate_v3_placeholder_clears_bundle_and_passes_restore_scrub() {
+    // Part 1: live cleanup/resweep encountering a redacted `rsia.release_candidate.v3`
+    // placeholder must treat v3 as a known candidate schema (reaching Complete, not
+    // failing as blocked_unknown_scope), mark its candidate projection revoked, and
+    // clear its lingering compiled bundle.
+    let dir1 = tempfile::tempdir().unwrap();
+    let db1 = dir1.path().join("v3-placeholder-live.sqlite3");
+    let store1 = Store::open(&db1).await.unwrap();
+    let admin = ctx("n", "admin", Role::Admin);
+    put_source(&store1, "n", "S-v3-placeholder").await;
+
+    let digest_v3 = hash(b"bundle-for-v3-placeholder");
+    let bundle_id = format!("formal-bundle-{digest_v3}");
+    let bundle_plain = json!({
+        "id": bundle_id,
+        "schema_version": "rsia.authenticated_bundle.v3",
+        "bundle": {"skill": {"content": SECRET_TEXT}}
+    });
+    let redacted_v3 = json!({
+        "id": "cand-v3-placeholder",
+        "schema_version": "rsia.redacted.v1",
+        "state": "source_revoked",
+        "original_kind": "artifact",
+        "original_schema": "rsia.release_candidate.v3",
+        "original_digest": hash(b"cand-v3-placeholder"),
+        "metadata": {"bundle_digest": digest_v3}
+    });
+    put_object(&store1, "n", "artifact", &bundle_id, &bundle_plain, None).await;
+    put_object(
+        &store1,
+        "n",
+        "artifact",
+        "cand-v3-placeholder",
+        &redacted_v3,
+        Some("S-v3-placeholder"),
+    )
+    .await;
+    {
+        let mut conn = open_raw(&db1).await;
+        sqlx::query(
+            "INSERT INTO view_candidate_index \
+             (namespace, seq, candidate_id, parent_digest, bundle_digest, edit_manifest_digest, \
+              report_id, report_digest, profile_id, proposer_actor, state, created_at_ms) \
+             VALUES ('n', 1, 'cand-v3-placeholder', ?, ?, ?, NULL, NULL, 'prof-v3', 'proposer', 'pending', 100)",
+        )
+        .bind(hash(b"parent-v3"))
+        .bind(&digest_v3)
+        .bind(hash(b"manifest-v3"))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        conn.close().await.unwrap();
+    }
+
+    let job1 = LifecycleStore::begin_revoke(
+        &admin,
+        &store1,
+        source_ref("S-v3-placeholder"),
+        "v3 placeholder live",
+        10,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        drive_to_terminal(&store1, "n", &job1.job_id, 11).await,
+        CleanupState::Complete
+    );
+    {
+        let mut s = store1.session().await.unwrap();
+        let b: Value = s.need(&admin, "artifact", &bundle_id).await.unwrap();
+        assert_eq!(b["schema_version"], "rsia.redacted.v1");
+        assert_eq!(b["original_schema"], "rsia.authenticated_bundle.v3");
+        assert!(!b.to_string().contains(SECRET_TEXT));
+        s.commit().await.unwrap();
+    }
+    store1.close().await;
+    let proj_states = table_dump(
+        &db1,
+        "SELECT state FROM view_candidate_index WHERE namespace='n' AND candidate_id='cand-v3-placeholder'",
+    )
+    .await;
+    assert_eq!(proj_states, vec!["revoked"]);
+
+    // Part 2: offline restore_scrub on a backup with an unfinished cleanup job reaching a
+    // redacted `rsia.release_candidate.v3` placeholder must succeed (Complete, not reject restore).
+    let dir2 = tempfile::tempdir().unwrap();
+    let db2 = dir2.path().join("v3-placeholder-restore.sqlite3");
+    let store2 = Store::open(&db2).await.unwrap();
+    put_source(&store2, "n", "S-v3-backup").await;
+    let digest_v3_b = hash(b"bundle-for-v3-backup");
+    let bundle_id_b = format!("formal-bundle-{digest_v3_b}");
+    let bundle_plain_b = json!({
+        "id": bundle_id_b,
+        "schema_version": "rsia.authenticated_bundle.v3",
+        "bundle": {"skill": {"content": SECRET_TEXT}}
+    });
+    let redacted_v3_b = json!({
+        "id": "cand-v3-backup",
+        "schema_version": "rsia.redacted.v1",
+        "state": "source_revoked",
+        "original_kind": "artifact",
+        "original_schema": "rsia.release_candidate.v3",
+        "original_digest": hash(b"cand-v3-backup"),
+        "metadata": {"bundle_digest": digest_v3_b}
+    });
+    put_object(
+        &store2,
+        "n",
+        "artifact",
+        &bundle_id_b,
+        &bundle_plain_b,
+        None,
+    )
+    .await;
+    put_object(
+        &store2,
+        "n",
+        "artifact",
+        "cand-v3-backup",
+        &redacted_v3_b,
+        Some("S-v3-backup"),
+    )
+    .await;
+    let job2 = LifecycleStore::begin_revoke(
+        &admin,
+        &store2,
+        source_ref("S-v3-backup"),
+        "v3 placeholder backup",
+        20,
+    )
+    .await
+    .unwrap();
+    store2.close().await;
+
+    {
+        let scrub_store = Store::open_for_restore_scrub(&db2).await.unwrap();
+        let report = restore_scrub(&scrub_store).await.unwrap();
+        assert_eq!(report.cleanup_jobs_run, 1);
+        scrub_store.close().await;
+    }
+    let job2_state = table_dump(
+        &db2,
+        "SELECT state FROM revoke_cleanup_jobs WHERE namespace='n'",
+    )
+    .await;
+    assert_eq!(job2_state, vec!["complete"]);
+    let store2 = Store::open(&db2).await.unwrap();
+    let st2 = LifecycleStore::cleanup_status(&admin, &store2, &job2.job_id)
+        .await
+        .unwrap();
+    assert_eq!(st2.state, CleanupState::Complete);
+    {
+        let mut s = store2.session().await.unwrap();
+        let b: Value = s.need(&admin, "artifact", &bundle_id_b).await.unwrap();
+        assert_eq!(b["schema_version"], "rsia.redacted.v1");
+        assert!(!b.to_string().contains(SECRET_TEXT));
+        s.commit().await.unwrap();
+    }
+    store2.close().await;
+}
+
+#[tokio::test]
+async fn restore_scrub_resets_and_stamps_half_finished_v0_running_job() {
+    // Backup containing a half-finished version-0 `running` cleanup job (frontier partially
+    // expanded and an earlier build missed dep-running-1) must be reset, stamped, and fully
+    // re-swept to complete by offline restore_scrub, leaving startup reopen with zero writes.
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("half-running.sqlite3");
+    let store = Store::open(&db).await.unwrap();
+    let admin = ctx("n", "admin", Role::Admin);
+    put_source(&store, "n", "src-half-running").await;
+    put_object(
+        &store,
+        "n",
+        "artifact",
+        "dep-running-1",
+        &json!({
+            "id": "dep-running-1",
+            "schema_version": "rsia.repair_template.v1",
+            "payload": SECRET_TEXT
+        }),
+        Some("src-half-running"),
+    )
+    .await;
+    put_object(
+        &store,
+        "n",
+        "artifact",
+        "dep-running-2",
+        &json!({
+            "id": "dep-running-2",
+            "schema_version": "rsia.repair_template.v1",
+            "payload": SECRET_TEXT
+        }),
+        Some("src-half-running"),
+    )
+    .await;
+    let job = LifecycleStore::begin_revoke(
+        &admin,
+        &store,
+        source_ref("src-half-running"),
+        "half running",
+        10,
+    )
+    .await
+    .unwrap();
+    let _ = LifecycleStore::cleanup_step(&admin, &store, &job.job_id, 1, 11)
+        .await
+        .unwrap();
+    put_object(
+        &store,
+        "n",
+        "artifact",
+        "dep-running-1",
+        &json!({
+            "id": "dep-running-1",
+            "schema_version": "rsia.repair_template.v1",
+            "payload": SECRET_TEXT
+        }),
+        None,
+    )
+    .await;
+    store.close().await;
+    delete_rules_applied_events(&db, "n", &job.job_id).await;
+    {
+        let mut conn = open_raw(&db).await;
+        sqlx::query(
+            "UPDATE revoke_cleanup_jobs SET state='running', processed_nodes=1 \
+             WHERE namespace='n' AND job_id=?",
+        )
+        .bind(&job.job_id)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE revoke_cleanup_frontier SET expanded=1 \
+             WHERE namespace='n' AND job_id=? AND node_kind='run' AND node_id='src-half-running'",
+        )
+        .bind(&job.job_id)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        conn.close().await.unwrap();
+    }
+
+    {
+        let scrub_store = Store::open_for_restore_scrub(&db).await.unwrap();
+        let report = restore_scrub(&scrub_store).await.unwrap();
+        assert_eq!(report.cleanup_jobs_run, 1);
+        scrub_store.close().await;
+    }
+
+    let events = cleanup_events(&db, "n", &job.job_id).await;
+    let last_applied = events
+        .iter()
+        .rev()
+        .find(|(k, _, _)| k == "cleanup_rules_applied")
+        .expect("half-finished v0 running job must receive cleanup_rules_applied");
+    assert_eq!(
+        last_applied.2,
+        json!({"rules_version": CLEANUP_RULES_VERSION})
+    );
+    assert!(
+        events
+            .iter()
+            .any(|(k, _, d)| k == "cleanup_resweep_reopened"
+                && d["from_version"] == 0
+                && d["to_version"] == CLEANUP_RULES_VERSION
+                && d["previous_state"] == "running"),
+        "expected cleanup_resweep_reopened from running state: {events:?}"
+    );
+    let states = table_dump(
+        &db,
+        "SELECT state FROM revoke_cleanup_jobs WHERE namespace='n'",
+    )
+    .await;
+    assert_eq!(states, vec!["complete"]);
+
+    // Verify immediate startup reopen performs zero writes.
+    let counter_before = sqlite_header_change_counter(&db);
+    let sha_before = hash(&std::fs::read(&db).unwrap());
+    {
+        let store = Store::open(&db).await.unwrap();
+        let reopen = LifecycleStore::reopen_outdated_cleanup_jobs(&store, 500)
+            .await
+            .unwrap();
+        assert_eq!(reopen.jobs_scanned, 1);
+        assert!(reopen.reopened.is_empty());
+        store.close().await;
+    }
+    assert_eq!(sqlite_header_change_counter(&db), counter_before);
+    assert_eq!(hash(&std::fs::read(&db).unwrap()), sha_before);
+
+    // Verify both dependent artifacts were cleared (proving frontier was reset before resweep).
+    let store = Store::open(&db).await.unwrap();
+    {
+        let mut s = store.session().await.unwrap();
+        for dep in ["dep-running-1", "dep-running-2"] {
+            let v: Value = s.need(&admin, "artifact", dep).await.unwrap();
+            assert_eq!(v["schema_version"], "rsia.redacted.v1", "{dep}");
+            assert!(!v.to_string().contains(SECRET_TEXT), "{dep}");
+        }
+        s.commit().await.unwrap();
+    }
+    store.close().await;
+}

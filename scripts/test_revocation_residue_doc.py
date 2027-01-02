@@ -274,7 +274,9 @@ class RevocationResidueDoc(unittest.TestCase):
         self.assertIn("expected state", ops)
         self.assertIn("do not** write wrapper scripts", ops.lower())
         self.assertIn("Confirm first that you will not roll back to the earlier build", ops)
+        self.assertIn("Check remaining management-job capacity headroom before calling `cleanup.continue`.", ops)
         self.assertIn("permanently consumes one management-job capacity slot", ops)
+        self.assertIn("Use a fresh `request_key` on every `cleanup.continue` call.", ops)
         self.assertIn("`edge_page_limit` = `1000`", ops)
         self.assertIn("cleanup_state: failed", ops)
         self.assertIn("do not retry it repeatedly", ops)
@@ -299,6 +301,13 @@ class RevocationResidueDoc(unittest.TestCase):
         self.assertIn("`--defer-scrub`", limits)
         self.assertIn("leaving older-version `complete` jobs in a backup for first startup", limits)
         self.assertIn("operations.md#continuing-reopened-cleanup-jobs", limits)
+        self.assertGreaterEqual(limits.count("operations.md#continuing-reopened-cleanup-jobs"), 2)
+        feedback_bullet = next(
+            line
+            for line in (ROOT / "docs/known-limits.md").read_text(encoding="utf-8").splitlines()
+            if "Feedback or a skill proposal on a run, stopped by an earlier version" in line
+        )
+        self.assertIn("operations.md#continuing-reopened-cleanup-jobs", feedback_bullet)
 
 
 if __name__ == "__main__":
