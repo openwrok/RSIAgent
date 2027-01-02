@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 from datetime import datetime, timezone
 import errno
+import importlib
 import importlib.util
 import inspect
 import json
@@ -41,8 +42,39 @@ def _load_sibling(name: str, filename: str) -> Any:
     return mod
 
 
+def _load_rsia_backend() -> Any:
+    """Load eval/memmin/rsia_backend.py, reusing any existing canonical module instance."""
+    path = (Path(__file__).resolve().parents[1] / "memmin" / "rsia_backend.py").resolve()
+    target = os.path.realpath(str(path))
+    for mod in list(sys.modules.values()):
+        ef = getattr(mod, "__file__", None)
+        if ef and os.path.realpath(ef) == target:
+            return mod
+    repo_root = str(Path(__file__).resolve().parents[2])
+    added = False
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+        added = True
+    prev, sys.dont_write_bytecode = sys.dont_write_bytecode, True
+    try:
+        return importlib.import_module("eval.memmin.rsia_backend")
+    finally:
+        sys.dont_write_bytecode = prev
+        if added and repo_root in sys.path:
+            sys.path.remove(repo_root)
+
+
+def _active_rsia_backend() -> Any:
+    """Return the active canonical eval.memmin.rsia_backend module."""
+    candidate = sys.modules.get("eval.memmin.rsia_backend")
+    if candidate is not None:
+        return candidate
+    return rsia_backend_mod
+
+
 runner_mod = _load_sibling("rsia_two_arm_runner", "runner.py")
 gate0_report_mod = _load_sibling("rsia_gate0_report", "gate0_report.py")
+rsia_backend_mod = _load_rsia_backend()
 metering_proxy = runner_mod.metering_proxy
 dispatch_ledger = runner_mod.dispatch_ledger
 grader_mod = runner_mod.grader_mod
@@ -57,6 +89,9 @@ FIXED_EVAL_ROOT: Path = Path("/var/tmp/rsia-eval-root")
 
 _FORBIDDEN_CONFIG_PATH_KEYS = frozenset(
     {"eval_root", "ledger_root", "dispatches_path", "inflight_log_path"}
+)
+_FORBIDDEN_KERNEL_CONFIG_KEYS = frozenset(
+    {"backend_binary_info", "in_process_tag_build", "build_v1_0_1_kernel_from_tag"}
 )
 _ALLOWED_LEDGER_CONFIG_KEYS = frozenset(
     {
@@ -292,6 +327,12 @@ def build_hard_stop_config_from_run_config(
             raise runner_mod.PreDispatchCheckError(
                 f"run configuration must not specify {forbidden!r}; "
                 "evaluation root and ledger paths are fixed and derived internally"
+            )
+    for forbidden_kernel_key in sorted(_FORBIDDEN_KERNEL_CONFIG_KEYS):
+        if forbidden_kernel_key in cfg:
+            raise runner_mod.PreDispatchCheckError(
+                f"run configuration must not specify {forbidden_kernel_key!r}; "
+                "paid evaluation verifies registered kernel binary identity live on disk and via /v1/health"
             )
 
     ledger_cfg_raw = cfg.get("ledger")
@@ -637,6 +678,9 @@ def run_production_evaluation(
     validator_script: Path | None = None,
     main_ref: str = main_dispatch_verify_mod.MAIN_REF,
     validator_timeout_secs: float = 120.0,
+    rsia_binary: Path | str | None = None,
+    rsia_binary_sha256: str | None = None,
+    backend_binary_info: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Verify budget authorization online and run a full serial evaluation through TwoArmRunner.
 
@@ -647,6 +691,10 @@ def run_production_evaluation(
         both be ``True``, ``grader_bwrap_isolation_supported()`` must be ``True``,
         ``executor_fn`` must be ``None``, and ``bwrap_executor_argv`` must be
         provided;
+      - kernel binary identity must verify as ``backend_identity == "registered_digest"``
+        via ``rsia_backend.verify_registered_kernel_binary_for_paid_entry``
+        (refusing empty ``REGISTERED_KERNEL_BINARY_SHA256``, ``built_from_tag``,
+        ``unverified``, or mismatched on-disk/health digests);
       - constructs the proxy factory exclusively via
         ``make_verified_bound_proxy_factory`` and wires per-arm online
         authorization re-verification before every arm launch.
@@ -689,6 +737,18 @@ def run_production_evaluation(
                 "non-loopback production runs require pinned bwrap_executor_argv"
             )
     _validate_eval_root_for_endpoint(eval_root=eval_root, is_loopback=is_loopback)
+
+    verified_kernel_info: dict[str, Any] | None = None
+    if not is_loopback:
+        rb_mod = _active_rsia_backend()
+        try:
+            verified_kernel_info = rb_mod.verify_registered_kernel_binary_for_paid_entry(
+                rsia_binary=rsia_binary,
+                expected_binary_sha256=rsia_binary_sha256,
+                backend_binary_info=backend_binary_info,
+            )
+        except rb_mod.PaidKernelIdentityError as exc:
+            raise runner_mod.PreDispatchCheckError(str(exc)) from exc
 
     effective_on_arm_complete = on_arm_complete
     if level == "gate0" and part == "main":
@@ -794,6 +854,9 @@ def run_production_evaluation(
     )
     summary = runner.run_all(plan)
     summary["verified_main_commit"] = verified_main_commit
+    if verified_kernel_info is not None:
+        summary["verified_kernel_binary_sha256"] = verified_kernel_info["binary_sha256"]
+        summary["backend_identity"] = verified_kernel_info["backend_identity"]
     return summary
 
 
@@ -1194,6 +1257,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             bwrap_executor_argv=(
                 tuple(cfg["bwrap_executor_argv"]) if cfg.get("bwrap_executor_argv") else None
             ),
+            rsia_binary=(
+                Path(cfg["rsia_binary"])
+                if isinstance(cfg.get("rsia_binary"), str) and cfg.get("rsia_binary")
+                else cfg.get("rsia_binary")
+            ),
+            rsia_binary_sha256=cfg.get("rsia_binary_sha256"),
         )
     print(json.dumps(summary, sort_keys=True))
     return 0

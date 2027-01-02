@@ -14,6 +14,7 @@ import hmac
 import json
 import os
 from pathlib import Path
+import platform
 import re
 import secrets
 import shutil
@@ -21,6 +22,7 @@ import socket
 import sqlite3
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 import tomllib
@@ -28,6 +30,7 @@ from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
 import urllib.error
 import urllib.request
+import zlib
 
 _NO_ENV_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
@@ -97,13 +100,20 @@ _ALLOWED_TAG_BUILD_ENV_KEYS: frozenset[str] = frozenset(
         "USER",
         "CARGO_HOME",
         "RUSTUP_HOME",
-        "CC",
-        "CXX",
-        "AR",
         "SDKROOT",
         "MACOSX_DEPLOYMENT_TARGET",
     }
 )
+_MAX_GIT_OBJECT_BYTES = 64 * 1024 * 1024
+_MAX_GIT_BATCH_TOTAL_BYTES = 256 * 1024 * 1024
+_TREE_MODE_NORMALIZE: Mapping[str, str] = {
+    "40000": "040000",
+    "100644": "100644",
+    "100755": "100755",
+    "120000": "120000",
+    "160000": "160000",
+}
+_GIT_FILTER_ATTR_RE = re.compile(r"(?:^|\s)filter=([^\s]+)")
 
 
 class TagBuildVerificationError(RuntimeError):
@@ -221,12 +231,36 @@ def _is_executable_file(path: Path) -> bool:
     return (not stat.S_ISLNK(st.st_mode)) and stat.S_ISREG(st.st_mode) and os.access(path, os.X_OK)
 
 
+def _expected_rustup_host_triples() -> tuple[str, ...]:
+    """Return exact rustup host target triple(s) for the current OS and CPU architecture."""
+    mach = platform.machine().lower()
+    if sys.platform == "darwin":
+        if mach in ("arm64", "aarch64"):
+            return ("aarch64-apple-darwin",)
+        if mach in ("x86_64", "amd64"):
+            return ("x86_64-apple-darwin",)
+    elif sys.platform.startswith("linux"):
+        if mach in ("x86_64", "amd64"):
+            return ("x86_64-unknown-linux-gnu", "x86_64-unknown-linux-musl")
+        if mach in ("aarch64", "arm64"):
+            return ("aarch64-unknown-linux-gnu", "aarch64-unknown-linux-musl")
+    return ()
+
+
+def _exact_toolchain_dir_names(preferred_channel: str) -> tuple[str, ...]:
+    """Return exact permitted rustup toolchain directory names (never arbitrary prefix matches)."""
+    names: list[str] = [preferred_channel]
+    for triple in _expected_rustup_host_triples():
+        names.append(f"{preferred_channel}-{triple}")
+    return tuple(names)
+
+
 def _find_cargo_and_rustc(
     *,
     cargo_bin: str | None = None,
     preferred_channel: str = REQUIRED_KERNEL_TOOLCHAIN_CHANNEL,
 ) -> tuple[str, str]:
-    """Locate cargo and rustc binaries preferring the pinned toolchain channel."""
+    """Locate cargo and rustc binaries using exact toolchain channel name matching."""
     if cargo_bin is not None:
         cpath = Path(cargo_bin)
         if not cpath.is_file() or not os.access(cpath, os.X_OK):
@@ -239,14 +273,25 @@ def _find_cargo_and_rustc(
             raise TagBuildVerificationError("rustc binary not found alongside explicit cargo")
         return str(cpath), found_rustc
 
-    toolchains_dir = Path.home() / ".rustup" / "toolchains"
+    rustup_home_raw = os.environ.get("RUSTUP_HOME", "").strip()
+    toolchains_dir = (
+        Path(rustup_home_raw) / "toolchains"
+        if rustup_home_raw
+        else Path.home() / ".rustup" / "toolchains"
+    )
     if toolchains_dir.is_dir():
-        for tc in sorted(toolchains_dir.iterdir(), key=lambda p: p.name):
-            if tc.name.startswith(preferred_channel):
-                cc = tc / "bin" / "cargo"
-                rc = tc / "bin" / "rustc"
-                if cc.is_file() and os.access(cc, os.X_OK) and rc.is_file() and os.access(rc, os.X_OK):
-                    return str(cc), str(rc)
+        for tc_name in _exact_toolchain_dir_names(preferred_channel):
+            tc = toolchains_dir / tc_name
+            try:
+                st = os.lstat(tc)
+            except OSError:
+                continue
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                continue
+            cc = tc / "bin" / "cargo"
+            rc = tc / "bin" / "rustc"
+            if cc.is_file() and os.access(cc, os.X_OK) and rc.is_file() and os.access(rc, os.X_OK):
+                return str(cc), str(rc)
 
     found_cargo = shutil.which("cargo")
     found_rustc = shutil.which("rustc")
@@ -348,14 +393,28 @@ def _check_path_absent_strict(path: Path, *, label: str) -> None:
     raise TagBuildVerificationError(f"forbidden {label} present at {path}")
 
 
-def _verify_git_repo_integrity_for_tag_build(
-    repo: Path,
+def _is_hex_sha1(value: Any) -> bool:
+    return (
+        type(value) is str
+        and len(value) == 40
+        and all(ch in _LOWER_HEX_CHARS for ch in value)
+    )
+
+
+def _collect_git_object_dirs(
+    repo_or_wt: Path,
     *,
     git_env: Mapping[str, str],
-) -> None:
-    """Reject git grafts, alternates, and dangerous local/worktree config keys (filters, hooks, attributes)."""
+) -> tuple[Path, ...]:
+    """Validate git metadata directories (no symlinks/grafts/alternates, sha1 format) and return object dirs."""
     gdir_proc = subprocess.run(
-        _git_cmd(repo, "rev-parse", "--git-dir", "--git-common-dir"),
+        _git_cmd(
+            repo_or_wt,
+            "rev-parse",
+            "--git-dir",
+            "--git-common-dir",
+            "--show-object-format",
+        ),
         capture_output=True,
         text=True,
         env=dict(git_env),
@@ -364,46 +423,79 @@ def _verify_git_repo_integrity_for_tag_build(
     )
     if gdir_proc.returncode != 0:
         raise TagBuildVerificationError(
-            f"git rev-parse --git-dir failed in {repo}: {gdir_proc.stderr.strip()}"
+            f"git rev-parse --git-dir failed in {repo_or_wt}: {gdir_proc.stderr.strip()}"
         )
     lines = [ln.strip() for ln in gdir_proc.stdout.splitlines() if ln.strip()]
-    if len(lines) != 2:
+    if len(lines) != 3:
         raise TagBuildVerificationError(
-            f"unexpected git-dir output for {repo}: {gdir_proc.stdout!r}"
+            f"unexpected git-dir output for {repo_or_wt}: {gdir_proc.stdout!r}"
+        )
+    git_dir_raw, common_dir_raw, obj_fmt = lines
+    if obj_fmt != "sha1":
+        raise TagBuildVerificationError(
+            f"unsupported git object format {obj_fmt!r} in {repo_or_wt} (expected 'sha1')"
         )
     git_dirs: list[Path] = []
-    for raw_d in lines:
+    for raw_d in (git_dir_raw, common_dir_raw):
         p = Path(raw_d)
         if not p.is_absolute():
-            p = (repo / p).resolve()
+            p = (repo_or_wt / p).resolve()
         if p not in git_dirs:
             git_dirs.append(p)
 
+    object_dirs: list[Path] = []
     for gd in git_dirs:
+        if gd.is_symlink() or not gd.is_dir():
+            raise TagBuildVerificationError(f"git metadata directory invalid or symlink: {gd}")
+        for sub in (gd / "info", gd / "objects", gd / "objects" / "info"):
+            if sub.is_symlink():
+                raise TagBuildVerificationError(f"git metadata subdirectory is a symlink: {sub}")
         _check_path_absent_strict(gd / "info" / "grafts", label="git grafts file")
         _check_path_absent_strict(
             gd / "objects" / "info" / "alternates", label="git alternates file"
         )
-
-    cfg_proc = subprocess.run(
-        _git_cmd(repo, "config", "--show-scope", "--list", "--null"),
-        capture_output=True,
-        env=dict(git_env),
-        timeout=30,
-        check=False,
-    )
-    if cfg_proc.returncode != 0:
-        raise TagBuildVerificationError(
-            f"git config --list failed in {repo}: "
-            f"{cfg_proc.stderr.decode('utf-8', errors='replace').strip()}"
+        _check_path_absent_strict(
+            gd / "objects" / "info" / "http-alternates", label="git http-alternates file"
         )
-    raw_cfg = cfg_proc.stdout
-    if raw_cfg:
+        obj_dir = (gd / "objects").resolve()
+        if obj_dir not in object_dirs:
+            object_dirs.append(obj_dir)
+    return tuple(object_dirs)
+
+
+def _verify_git_repo_integrity_for_tag_build(
+    repo: Path,
+    *,
+    git_env: Mapping[str, str],
+) -> tuple[Path, ...]:
+    """Reject git grafts, alternates, include/includeIf directives, and dangerous local/worktree config keys."""
+    object_dirs = _collect_git_object_dirs(repo, git_env=git_env)
+
+    # Check BOTH --no-includes (catches conditional includeIf directives even when inactive in repo)
+    # and --includes (catches any keys expanded from included files).
+    for inc_flag in ("--no-includes", "--includes"):
+        cfg_proc = subprocess.run(
+            _git_cmd(repo, "config", inc_flag, "--show-scope", "--list", "--null"),
+            capture_output=True,
+            env=dict(git_env),
+            timeout=30,
+            check=False,
+        )
+        if cfg_proc.returncode != 0:
+            raise TagBuildVerificationError(
+                f"git config {inc_flag} --list failed in {repo}: "
+                f"{cfg_proc.stderr.decode('utf-8', errors='replace').strip()}"
+            )
+        raw_cfg = cfg_proc.stdout
+        if not raw_cfg:
+            continue
         parts = raw_cfg.split(b"\x00")
         if parts and parts[-1] == b"":
             parts = parts[:-1]
         if len(parts) % 2 != 0:
-            raise TagBuildVerificationError("malformed git config --show-scope --list --null output")
+            raise TagBuildVerificationError(
+                "malformed git config --show-scope --list --null output"
+            )
         for idx in range(0, len(parts), 2):
             scope = parts[idx].decode("utf-8", errors="replace").strip().lower()
             entry = parts[idx + 1].decode("utf-8", errors="replace")
@@ -413,6 +505,11 @@ def _verify_git_repo_integrity_for_tag_build(
             if scope in ("global", "system"):
                 raise TagBuildVerificationError(
                     f"global/system git config unexpectedly active ({scope}): {key}"
+                )
+            if key.startswith("include.") or key.startswith("includeif."):
+                raise TagBuildVerificationError(
+                    f"git include/includeIf config forbidden in {scope} config ({key}); "
+                    "remove include/includeIf directives before building from tag"
                 )
             if key.startswith("filter."):
                 raise TagBuildVerificationError(
@@ -428,6 +525,7 @@ def _verify_git_repo_integrity_for_tag_build(
                 raise TagBuildVerificationError(
                     f"git config key forbidden in {scope} config: {key}"
                 )
+    return object_dirs
 
 
 def _verify_no_ambient_cargo_config(
@@ -495,16 +593,388 @@ def _git_blob_sha1_bytes(data: bytes) -> str:
     return h.hexdigest()
 
 
-def _verify_worktree_matches_commit_tree(
-    worktree_dir: Path,
+def _read_loose_git_object_strict(
+    objects_dir: Path,
+    expected_oid: str,
+    expected_type: str,
+) -> bytes | None:
+    """Read, decompress, and SHA-1-verify a loose Git object on disk if present."""
+    fanout_dir = objects_dir / expected_oid[:2]
+    try:
+        st_dir = os.lstat(fanout_dir)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise TagBuildVerificationError(
+            f"cannot inspect git loose object directory {fanout_dir}: {exc}"
+        ) from exc
+    if stat.S_ISLNK(st_dir.st_mode) or not stat.S_ISDIR(st_dir.st_mode):
+        raise TagBuildVerificationError(
+            f"git loose object fanout directory invalid or symlink: {fanout_dir}"
+        )
+
+    loose_path = fanout_dir / expected_oid[2:]
+    try:
+        fd = os.open(
+            os.fsencode(str(loose_path)),
+            os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0),
+        )
+    except FileNotFoundError:
+        if loose_path.is_symlink():
+            raise TagBuildVerificationError(f"git loose object path is a symlink: {loose_path}")
+        return None
+    except OSError as exc:
+        raise TagBuildVerificationError(
+            f"cannot open git loose object {loose_path}: {exc}"
+        ) from exc
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise TagBuildVerificationError(f"git loose object is not a regular file: {loose_path}")
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            buf = os.read(fd, 65536)
+            if not buf:
+                break
+            total += len(buf)
+            if total > _MAX_GIT_OBJECT_BYTES:
+                raise TagBuildVerificationError(
+                    f"git loose object exceeds size limit: {loose_path}"
+                )
+            chunks.append(buf)
+        compressed = b"".join(chunks)
+    finally:
+        os.close(fd)
+
+    try:
+        dobj = zlib.decompressobj()
+        raw = dobj.decompress(compressed, _MAX_GIT_OBJECT_BYTES + 1)
+        if len(raw) > _MAX_GIT_OBJECT_BYTES:
+            raise TagBuildVerificationError(
+                f"decompressed git loose object exceeds size limit: {loose_path}"
+            )
+        tail = dobj.flush()
+    except zlib.error as exc:
+        raise TagBuildVerificationError(
+            f"corrupt zlib stream in loose git {expected_type} object {expected_oid}: {exc}"
+        ) from exc
+
+    if not dobj.eof or dobj.unconsumed_tail or dobj.unused_data or tail:
+        raise TagBuildVerificationError(
+            f"incomplete or trailing data in loose git {expected_type} object {expected_oid}"
+        )
+
+    actual_oid = hashlib.sha1(raw).hexdigest()
+    if not hmac.compare_digest(actual_oid, expected_oid):
+        raise TagBuildVerificationError(
+            f"loose git {expected_type} object {expected_oid} SHA-1 mismatch "
+            f"(computed {actual_oid})"
+        )
+
+    nul_idx = raw.find(b"\x00")
+    if nul_idx <= 0:
+        raise TagBuildVerificationError(
+            f"malformed header in loose git {expected_type} object {expected_oid}"
+        )
+    try:
+        header_text = raw[:nul_idx].decode("ascii")
+    except UnicodeDecodeError as exc:
+        raise TagBuildVerificationError(
+            f"non-ASCII header in loose git {expected_type} object {expected_oid}"
+        ) from exc
+    parts = header_text.split(" ")
+    payload = raw[nul_idx + 1 :]
+    if len(parts) != 2:
+        raise TagBuildVerificationError(
+            f"malformed header fields in loose git {expected_type} object {expected_oid}"
+        )
+    obj_type, size_str = parts
+    if obj_type != expected_type:
+        raise TagBuildVerificationError(
+            f"loose git object {expected_oid} type mismatch: "
+            f"expected {expected_type}, got {obj_type}"
+        )
+    if (
+        not size_str.isdigit()
+        or (len(size_str) > 1 and size_str.startswith("0"))
+        or int(size_str) != len(payload)
+    ):
+        raise TagBuildVerificationError(
+            f"loose git {expected_type} object {expected_oid} size header mismatch"
+        )
+    return payload
+
+
+def _batch_read_verified_git_objects(
+    repo_or_wt: Path,
+    object_dirs: Sequence[Path],
+    expected_type: str,
+    oids: Sequence[str],
+    *,
+    git_env: Mapping[str, str],
+) -> dict[str, bytes]:
+    """Read and cryptographically SHA-1-verify a batch of Git commit/tree/blob objects."""
+    if not oids:
+        return {}
+    unique_oids = list(dict.fromkeys(oids))
+    for oid in unique_oids:
+        if not _is_hex_sha1(oid):
+            raise TagBuildVerificationError(f"invalid git {expected_type} OID: {oid!r}")
+
+    # 1. Verify every loose object present on disk FIRST so swapped loose objects fail immediately.
+    loose_by_oid: dict[str, bytes] = {}
+    for oid in unique_oids:
+        loose_payload: bytes | None = None
+        for obj_dir in object_dirs:
+            cand = _read_loose_git_object_strict(obj_dir, oid, expected_type)
+            if cand is not None:
+                if loose_payload is not None and loose_payload != cand:
+                    raise TagBuildVerificationError(
+                        f"conflicting loose git {expected_type} object copies for {oid}"
+                    )
+                loose_payload = cand
+        if loose_payload is not None:
+            loose_by_oid[oid] = loose_payload
+
+    # 2. Check object type and size bounds via cat-file --batch-check before reading payloads.
+    batch_stdin = ("\n".join(unique_oids) + "\n").encode("ascii")
+    chk_proc = subprocess.run(
+        _git_cmd(repo_or_wt, "cat-file", "--batch-check"),
+        input=batch_stdin,
+        capture_output=True,
+        env=dict(git_env),
+        timeout=60,
+        check=False,
+    )
+    if chk_proc.returncode != 0:
+        raise TagBuildVerificationError(
+            f"git cat-file --batch-check failed: "
+            f"{chk_proc.stderr.decode('utf-8', errors='replace').strip()}"
+        )
+    chk_lines = chk_proc.stdout.decode("ascii", errors="replace").splitlines()
+    if len(chk_lines) != len(unique_oids):
+        raise TagBuildVerificationError(
+            f"unexpected git cat-file --batch-check line count: "
+            f"got {len(chk_lines)}, expected {len(unique_oids)}"
+        )
+    total_batch_bytes = 0
+    for expected_oid, line in zip(unique_oids, chk_lines):
+        fields = line.split(" ")
+        if len(fields) != 3:
+            raise TagBuildVerificationError(
+                f"git {expected_type} object {expected_oid} missing or unreadable: {line!r}"
+            )
+        got_oid, got_type, size_s = fields
+        if got_oid != expected_oid or got_type != expected_type or not size_s.isdigit():
+            raise TagBuildVerificationError(
+                f"git {expected_type} object {expected_oid} metadata mismatch: {line!r}"
+            )
+        sz = int(size_s)
+        if sz > _MAX_GIT_OBJECT_BYTES:
+            raise TagBuildVerificationError(
+                f"git {expected_type} object {expected_oid} exceeds size limit ({sz})"
+            )
+        total_batch_bytes += sz
+        if total_batch_bytes > _MAX_GIT_BATCH_TOTAL_BYTES:
+            raise TagBuildVerificationError(
+                f"git {expected_type} object batch exceeds total size limit"
+            )
+
+    # 3. Read raw payloads via cat-file --batch and recompute SHA-1 over "<type> <len>\0<payload>".
+    cat_proc = subprocess.run(
+        _git_cmd(repo_or_wt, "cat-file", "--batch"),
+        input=batch_stdin,
+        capture_output=True,
+        env=dict(git_env),
+        timeout=60,
+        check=False,
+    )
+    if cat_proc.returncode != 0:
+        raise TagBuildVerificationError(
+            f"git cat-file --batch failed: "
+            f"{cat_proc.stderr.decode('utf-8', errors='replace').strip()}"
+        )
+    raw = cat_proc.stdout
+    pos = 0
+    results: dict[str, bytes] = {}
+    for expected_oid in unique_oids:
+        nl = raw.find(b"\n", pos)
+        if nl < 0:
+            raise TagBuildVerificationError(
+                f"truncated git cat-file --batch header for {expected_type} {expected_oid}"
+            )
+        hdr = raw[pos:nl].decode("ascii", errors="replace")
+        fields = hdr.split(" ")
+        if len(fields) != 3:
+            raise TagBuildVerificationError(
+                f"malformed git cat-file --batch header for {expected_oid}: {hdr!r}"
+            )
+        got_oid, got_type, size_s = fields
+        if got_oid != expected_oid or got_type != expected_type or not size_s.isdigit():
+            raise TagBuildVerificationError(
+                f"git cat-file --batch mismatch for {expected_type} {expected_oid}: {hdr!r}"
+            )
+        sz = int(size_s)
+        if sz > _MAX_GIT_OBJECT_BYTES:
+            raise TagBuildVerificationError(
+                f"git {expected_type} object {expected_oid} exceeds size limit"
+            )
+        start = nl + 1
+        end = start + sz
+        if end + 1 > len(raw) or raw[end : end + 1] != b"\n":
+            raise TagBuildVerificationError(
+                f"truncated git cat-file --batch payload for {expected_type} {expected_oid}"
+            )
+        payload = raw[start:end]
+        pos = end + 1
+
+        computed_oid = hashlib.sha1(
+            f"{expected_type} {len(payload)}\x00".encode("ascii") + payload
+        ).hexdigest()
+        if not hmac.compare_digest(computed_oid, expected_oid):
+            raise TagBuildVerificationError(
+                f"git {expected_type} object {expected_oid} SHA-1 mismatch "
+                f"(computed {computed_oid})"
+            )
+        loose_payload = loose_by_oid.get(expected_oid)
+        if loose_payload is not None and loose_payload != payload:
+            raise TagBuildVerificationError(
+                f"git {expected_type} object {expected_oid} diverges between loose store and cat-file"
+            )
+        results[expected_oid] = payload
+
+    if pos != len(raw):
+        raise TagBuildVerificationError(
+            "unexpected trailing bytes in git cat-file --batch output"
+        )
+    return results
+
+
+def _parse_git_tree_payload(tree_payload: bytes) -> dict[str, tuple[str, str]]:
+    """Parse raw binary Git tree payload into {name: (normalized_mode, oid_hex)}."""
+    entries: dict[str, tuple[str, str]] = {}
+    pos = 0
+    total = len(tree_payload)
+    while pos < total:
+        sp = tree_payload.find(b" ", pos)
+        if sp <= pos:
+            raise TagBuildVerificationError("malformed git tree entry: missing mode separator")
+        nul = tree_payload.find(b"\x00", sp + 1)
+        if nul <= sp + 1 or nul + 21 > total:
+            raise TagBuildVerificationError(
+                "malformed git tree entry: truncated name or SHA-1"
+            )
+        try:
+            raw_mode = tree_payload[pos:sp].decode("ascii")
+            name = tree_payload[sp + 1 : nul].decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise TagBuildVerificationError(
+                f"malformed git tree entry encoding: {exc}"
+            ) from exc
+        norm_mode = _TREE_MODE_NORMALIZE.get(raw_mode)
+        if norm_mode is None:
+            raise TagBuildVerificationError(f"unexpected git tree entry mode: {raw_mode!r}")
+        if not name or "/" in name or "\x00" in name or name in (".", ".."):
+            raise TagBuildVerificationError(f"unsafe git tree entry name: {name!r}")
+        if name in entries:
+            raise TagBuildVerificationError(f"duplicate git tree entry name: {name!r}")
+        oid = tree_payload[nul + 1 : nul + 21].hex()
+        entries[name] = (norm_mode, oid)
+        pos = nul + 21
+    return entries
+
+
+def _extract_filter_names_from_attributes_bytes(raw: bytes) -> set[str]:
+    """Extract any Git attribute `filter=<name>` identifiers declared in a .gitattributes file."""
+    names: set[str] = set()
+    for line in raw.decode("utf-8", errors="replace").splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        for match in _GIT_FILTER_ATTR_RE.finditer(stripped):
+            fname = match.group(1).strip()
+            if fname and fname != "!":
+                names.add(fname)
+    return names
+
+
+def _collect_verified_commit_tree_blobs(
+    repo_or_wt: Path,
     *,
     commit_sha: str,
     git_env: Mapping[str, str],
-) -> None:
-    """Verify every tracked file in worktree_dir matches its raw git blob SHA-1 in commit_sha."""
-    wt = Path(worktree_dir).resolve()
+) -> tuple[dict[str, tuple[str, str]], frozenset[str]]:
+    """Cryptographically SHA-1-verify commit and every nested tree object, returning (blobs, filter_names)."""
+    object_dirs = _collect_git_object_dirs(repo_or_wt, git_env=git_env)
+
+    # 1. Verify the commit object itself and parse its unique root tree header.
+    commit_payload = _batch_read_verified_git_objects(
+        repo_or_wt, object_dirs, "commit", [commit_sha], git_env=git_env
+    )[commit_sha]
+    header_block = commit_payload.split(b"\n\n", 1)[0]
+    header_lines = header_block.split(b"\n")
+    if not header_lines or not header_lines[0].startswith(b"tree "):
+        raise TagBuildVerificationError(
+            f"verified commit {commit_sha} missing leading tree header"
+        )
+    tree_lines = [ln for ln in header_lines if ln.startswith(b"tree ")]
+    if len(tree_lines) != 1:
+        raise TagBuildVerificationError(
+            f"verified commit {commit_sha} has multiple tree headers"
+        )
+    try:
+        root_tree_oid = tree_lines[0][5:].decode("ascii")
+    except UnicodeDecodeError as exc:
+        raise TagBuildVerificationError(
+            f"verified commit {commit_sha} has non-ASCII root tree OID"
+        ) from exc
+    if not _is_hex_sha1(root_tree_oid):
+        raise TagBuildVerificationError(
+            f"verified commit {commit_sha} has invalid root tree OID: {root_tree_oid!r}"
+        )
+
+    # 2. Walk every reachable tree object level-by-level, verifying each tree object's SHA-1.
+    expected_blobs: dict[str, tuple[str, str]] = {}
+    gitattributes_oids: list[str] = []
+    parsed_trees: dict[str, dict[str, tuple[str, str]]] = {}
+    frontier: list[tuple[str, str, frozenset[str]]] = [("", root_tree_oid, frozenset({root_tree_oid}))]
+    while frontier:
+        unseen_tree_oids = [
+            t_oid for _prefix, t_oid, _anc in frontier if t_oid not in parsed_trees
+        ]
+        if unseen_tree_oids:
+            tree_payloads = _batch_read_verified_git_objects(
+                repo_or_wt, object_dirs, "tree", unseen_tree_oids, git_env=git_env
+            )
+            for t_oid, t_payload in tree_payloads.items():
+                parsed_trees[t_oid] = _parse_git_tree_payload(t_payload)
+
+        next_frontier: list[tuple[str, str, frozenset[str]]] = []
+        for prefix, t_oid, ancestors in frontier:
+            entries = parsed_trees[t_oid]
+            for name, (mode, oid) in entries.items():
+                rel_path = f"{prefix}/{name}" if prefix else name
+                if mode == "040000":
+                    if oid in ancestors:
+                        raise TagBuildVerificationError(
+                            f"cyclic git tree detected at {rel_path!r} ({oid})"
+                        )
+                    next_frontier.append((rel_path, oid, ancestors | {oid}))
+                elif mode in ("100644", "100755", "120000"):
+                    expected_blobs[rel_path] = (mode, oid)
+                    if name == ".gitattributes" and mode in ("100644", "100755"):
+                        gitattributes_oids.append(oid)
+                else:
+                    raise TagBuildVerificationError(
+                        f"unsupported non-blob git tree entry mode {mode!r} in {commit_sha}: {rel_path!r}"
+                    )
+        frontier = next_frontier
+
+    # 3. Cross-check verified Merkle leaves against git ls-tree so any divergence fails closed.
     ls_proc = subprocess.run(
-        _git_cmd(wt, "ls-tree", "-r", "-z", commit_sha),
+        _git_cmd(repo_or_wt, "ls-tree", "-r", "-z", commit_sha),
         capture_output=True,
         env=dict(git_env),
         timeout=60,
@@ -515,7 +985,7 @@ def _verify_worktree_matches_commit_tree(
             f"git ls-tree failed for {commit_sha}: "
             f"{ls_proc.stderr.decode('utf-8', errors='replace').strip()}"
         )
-    expected_blobs: dict[str, tuple[str, str]] = {}
+    ls_blobs: dict[str, tuple[str, str]] = {}
     for rec in ls_proc.stdout.split(b"\x00"):
         if not rec:
             continue
@@ -528,8 +998,106 @@ def _verify_worktree_matches_commit_tree(
             raise TagBuildVerificationError(
                 f"unexpected non-blob tree entry ({obj_type}) in {commit_sha}: {rel_b!r}"
             )
-        rel_path = rel_b.decode("utf-8")
-        expected_blobs[rel_path] = (mode, oid.lower())
+        ls_blobs[rel_b.decode("utf-8")] = (mode, oid.lower())
+    if ls_blobs != expected_blobs:
+        raise TagBuildVerificationError(
+            f"git ls-tree output for {commit_sha} diverges from hash-verified commit/tree objects"
+        )
+
+    filter_names: set[str] = set()
+    if gitattributes_oids:
+        attr_blobs = _batch_read_verified_git_objects(
+            repo_or_wt, object_dirs, "blob", gitattributes_oids, git_env=git_env
+        )
+        for blob_bytes in attr_blobs.values():
+            filter_names.update(_extract_filter_names_from_attributes_bytes(blob_bytes))
+    for obj_dir in object_dirs:
+        info_attrs = obj_dir.parent / "info" / "attributes"
+        try:
+            st_attr = os.lstat(info_attrs)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise TagBuildVerificationError(
+                f"cannot inspect git info/attributes at {info_attrs}: {exc}"
+            ) from exc
+        if stat.S_ISLNK(st_attr.st_mode) or not stat.S_ISREG(st_attr.st_mode):
+            raise TagBuildVerificationError(
+                f"git info/attributes must be a regular non-symlink file: {info_attrs}"
+            )
+        filter_names.update(_extract_filter_names_from_attributes_bytes(info_attrs.read_bytes()))
+
+    return expected_blobs, frozenset(filter_names)
+
+
+def _checkout_worktree_no_filters(
+    repo: Path,
+    checkout_dir: Path,
+    *,
+    commit_sha: str,
+    git_env: Mapping[str, str],
+    filter_names: Sequence[str] | frozenset[str] = (),
+    verify_worktree_config: bool = True,
+) -> None:
+    """Create a detached worktree with --no-checkout, re-verify config, and checkout with all filters disabled."""
+    wt_add = subprocess.run(
+        _git_cmd(repo, "worktree", "add", "--no-checkout", "--detach", str(checkout_dir), commit_sha),
+        capture_output=True,
+        text=True,
+        env=dict(git_env),
+        timeout=120,
+        check=False,
+    )
+    if wt_add.returncode != 0:
+        raise TagBuildVerificationError(
+            f"git worktree add failed for {REQUIRED_KERNEL_TAG}: {wt_add.stderr.strip()}"
+        )
+
+    if verify_worktree_config:
+        # Re-run config inspection inside the newly created worktree where any worktree-scoped
+        # gitdir includeIf would become active, BEFORE checking out any working-tree files.
+        _verify_git_repo_integrity_for_tag_build(checkout_dir, git_env=git_env)
+
+    # Suppress all smudge/clean/process filters and external attributes files during checkout.
+    filter_override_args: list[str] = ["-c", "core.attributesFile=/dev/null"]
+    for fname in sorted(set(filter_names)):
+        filter_override_args.extend(
+            [
+                "-c",
+                f"filter.{fname}.smudge=",
+                "-c",
+                f"filter.{fname}.clean=",
+                "-c",
+                f"filter.{fname}.process=",
+                "-c",
+                f"filter.{fname}.required=false",
+            ]
+        )
+    co_proc = subprocess.run(
+        _git_cmd(checkout_dir, *filter_override_args, "checkout", "--force", commit_sha),
+        capture_output=True,
+        text=True,
+        env=dict(git_env),
+        timeout=120,
+        check=False,
+    )
+    if co_proc.returncode != 0:
+        raise TagBuildVerificationError(
+            f"git checkout failed in detached worktree for {REQUIRED_KERNEL_TAG}: {co_proc.stderr.strip()}"
+        )
+
+
+def _verify_worktree_matches_commit_tree(
+    worktree_dir: Path,
+    *,
+    commit_sha: str,
+    git_env: Mapping[str, str],
+) -> None:
+    """Verify commit SHA-1, every tree object SHA-1, and every tracked worktree file's blob SHA-1."""
+    wt = Path(worktree_dir).resolve()
+    expected_blobs, _filter_names = _collect_verified_commit_tree_blobs(
+        wt, commit_sha=commit_sha, git_env=git_env
+    )
 
     seen_rel: set[str] = set()
     for rel_path, (mode, expected_oid) in expected_blobs.items():
@@ -783,6 +1351,12 @@ def build_verified_v1_0_1_kernel_from_tag(
             f"expected {REQUIRED_KERNEL_COMMIT_SHA!r}"
         )
 
+    # Verify commit and every nested tree object SHA-1 BEFORE creating any worktree,
+    # and collect any filter names referenced by .gitattributes so checkout disables them.
+    _pre_blobs, attr_filter_names = _collect_verified_commit_tree_blobs(
+        repo, commit_sha=tag_commit, git_env=git_env
+    )
+
     cargo_exe, rustc_exe = _find_cargo_and_rustc(
         cargo_bin=cargo_bin,
         preferred_channel=REQUIRED_KERNEL_TOOLCHAIN_CHANNEL,
@@ -803,19 +1377,15 @@ def build_verified_v1_0_1_kernel_from_tag(
         # Check ambient cargo configs on ancestors and CARGO_HOME before checkout/build.
         _verify_no_ambient_cargo_config(checkout_dir, build_env=build_env)
 
-        wt_add = subprocess.run(
-            _git_cmd(repo, "worktree", "add", "--detach", str(checkout_dir), tag_commit),
-            capture_output=True,
-            text=True,
-            env=git_env,
-            timeout=120,
-            check=False,
-        )
-        if wt_add.returncode != 0:
-            raise TagBuildVerificationError(
-                f"git worktree add failed for {REQUIRED_KERNEL_TAG}: {wt_add.stderr.strip()}"
-            )
         worktree_added = True
+        _checkout_worktree_no_filters(
+            repo,
+            checkout_dir,
+            commit_sha=tag_commit,
+            git_env=git_env,
+            filter_names=attr_filter_names,
+            verify_worktree_config=True,
+        )
 
         # Re-check cargo configs including inside the newly checked-out worktree.
         _verify_no_ambient_cargo_config(checkout_dir, build_env=build_env)
@@ -1180,6 +1750,156 @@ def require_registered_kernel_binary_for_paid_entry(
             "paid evaluation refused: binary_sha256 does not equal REGISTERED_KERNEL_BINARY_SHA256"
         )
     return bin_sha
+
+
+def verify_registered_kernel_binary_for_paid_entry(
+    *,
+    rsia_binary: Path | str | None = None,
+    expected_binary_sha256: str | None = None,
+    backend_binary_info: Mapping[str, Any] | None = None,
+    registered_binary_sha256: str | None = None,
+    startup_timeout_secs: float = 20.0,
+) -> dict[str, Any]:
+    """Fail-closed live verification of a registered `rsia-v1.0.1-kernel` binary before paid dispatch.
+
+    Checks non-empty `REGISTERED_KERNEL_BINARY_SHA256`, refuses any supplied
+    `backend_binary_info` that does not satisfy `require_registered_kernel_binary_for_paid_entry`
+    (including `built_from_tag`), hashes the on-disk regular non-symlink executable
+    before spawning it, probes live authenticated `/v1/health` in an isolated
+    ephemeral `RsiaServeProcess`, re-checks on-disk digest parity, and enforces
+    `require_registered_kernel_binary_for_paid_entry` on the freshly verified report.
+    """
+    reg_raw = (
+        REGISTERED_KERNEL_BINARY_SHA256
+        if registered_binary_sha256 is None
+        else registered_binary_sha256
+    )
+    reg_norm = reg_raw.strip().lower() if isinstance(reg_raw, str) else ""
+    if not _is_sha256_hex(reg_norm):
+        raise PaidKernelIdentityError(
+            "paid evaluation refused: REGISTERED_KERNEL_BINARY_SHA256 is empty or invalid; "
+            "register the authoritative host binary digest before paid dispatch"
+        )
+
+    info_path: Path | None = None
+    info_sha: str | None = None
+    if backend_binary_info is not None:
+        info_sha = require_registered_kernel_binary_for_paid_entry(
+            backend_binary_info,
+            registered_binary_sha256=reg_norm,
+        )
+        raw_info_path = backend_binary_info.get("binary_path")
+        if type(raw_info_path) is not str or not raw_info_path:
+            raise PaidKernelIdentityError(
+                "paid evaluation refused: backend_binary_info is missing valid binary_path"
+            )
+        info_path = Path(raw_info_path)
+
+    if rsia_binary is not None:
+        if not isinstance(rsia_binary, (Path, str)) or not str(rsia_binary):
+            raise PaidKernelIdentityError(
+                "paid evaluation refused: rsia_binary must be a non-empty Path or string"
+            )
+        binary_path = Path(rsia_binary)
+        if info_path is not None:
+            try:
+                if binary_path.resolve() != info_path.resolve():
+                    raise PaidKernelIdentityError(
+                        "paid evaluation refused: rsia_binary path does not match backend_binary_info.binary_path"
+                    )
+            except OSError as exc:
+                raise PaidKernelIdentityError(
+                    f"paid evaluation refused: cannot resolve rsia_binary path: {exc}"
+                ) from exc
+    elif info_path is not None:
+        binary_path = info_path
+    else:
+        raise PaidKernelIdentityError(
+            "paid evaluation refused: rsia_binary path is required for non-loopback evaluation"
+        )
+
+    if not binary_path.is_absolute():
+        raise PaidKernelIdentityError(
+            f"paid evaluation refused: rsia_binary must be an absolute path: {binary_path!r}"
+        )
+
+    exp_norm: str | None = None
+    if expected_binary_sha256 is not None:
+        if type(expected_binary_sha256) is not str:
+            raise PaidKernelIdentityError(
+                "paid evaluation refused: rsia_binary_sha256 must be a 64-hex SHA-256 string"
+            )
+        exp_norm = expected_binary_sha256.strip().lower()
+        if info_sha is not None and not hmac.compare_digest(exp_norm, info_sha):
+            raise PaidKernelIdentityError(
+                "paid evaluation refused: rsia_binary_sha256 does not match backend_binary_info.binary_sha256"
+            )
+    elif info_sha is not None:
+        exp_norm = info_sha
+
+    if not _is_sha256_hex(exp_norm) or not hmac.compare_digest(exp_norm, reg_norm):
+        raise PaidKernelIdentityError(
+            "paid evaluation refused: rsia_binary_sha256 is missing or does not equal REGISTERED_KERNEL_BINARY_SHA256"
+        )
+
+    if not _is_executable_file(binary_path):
+        raise PaidKernelIdentityError(
+            f"paid evaluation refused: rsia_binary must be a regular non-symlink executable file: {binary_path}"
+        )
+
+    try:
+        disk_sha_before = sha256_file(binary_path)
+    except OSError as exc:
+        raise PaidKernelIdentityError(
+            f"paid evaluation refused: cannot hash rsia_binary {binary_path}: {exc}"
+        ) from exc
+
+    if not hmac.compare_digest(disk_sha_before, reg_norm):
+        raise PaidKernelIdentityError(
+            f"paid evaluation refused: on-disk rsia_binary SHA-256 ({disk_sha_before}) "
+            "does not equal REGISTERED_KERNEL_BINARY_SHA256"
+        )
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="rsia-paid-kernel-verify-") as tmp_dir:
+            srv = RsiaServeProcess(
+                rsia_binary=binary_path,
+                db_path=Path(tmp_dir) / "preflight.sqlite3",
+                http_token=secrets.token_hex(24),
+                namespace="rsia-paid-preflight",
+                actor="paid-preflight",
+                startup_timeout_secs=startup_timeout_secs,
+                require_empty_db=True,
+            )
+            srv.start()
+            try:
+                health_v1 = srv.fetch_v1_health()
+            finally:
+                srv.close()
+
+        live_info = inspect_rsia_binary(
+            binary_path,
+            health_v1=health_v1,
+            expected_binary_sha256=exp_norm,
+            registered_binary_sha256=reg_norm,
+        )
+        disk_sha_after = sha256_file(binary_path)
+    except PaidKernelIdentityError:
+        raise
+    except (OSError, RuntimeError, ValueError, TypeError) as exc:
+        raise PaidKernelIdentityError(
+            f"paid evaluation refused: live kernel binary verification failed: {exc}"
+        ) from exc
+
+    if not hmac.compare_digest(disk_sha_after, disk_sha_before):
+        raise PaidKernelIdentityError(
+            "paid evaluation refused: rsia_binary digest changed during verification"
+        )
+    require_registered_kernel_binary_for_paid_entry(
+        live_info,
+        registered_binary_sha256=reg_norm,
+    )
+    return live_info
 
 
 def verify_run_ids_in_sqlite(

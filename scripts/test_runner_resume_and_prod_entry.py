@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ast
 import fcntl
+import hashlib
 import http.server
 import importlib.util
 import json
@@ -22,7 +23,7 @@ import sys
 import tempfile
 import threading
 import unittest
-from typing import Any
+from typing import Any, Mapping
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -2784,6 +2785,10 @@ raise SystemExit(int(st["rc"]))
             "bwrap_executor_argv": ("/usr/bin/true",),
         }
         patch_stack2, roots2 = self._patch_fixed_roots(root, create_persistent_roots=True)
+        direct_kw_fixed_eval = dict(direct_kw, eval_root=roots2["fixed_eval_root"])
+        good_kernel_bin, good_kernel_sha = self._write_verified_kernel_stub(
+            root / "fake-registered-rsia"
+        )
         with (
             patch_stack2,
             mock.patch.object(
@@ -2801,9 +2806,17 @@ raise SystemExit(int(st["rc"]))
             self.assertEqual(spy_direct_pf.call_count, 0)
             self.assertEqual(spy_online_val.call_count, 0)
 
-            direct_kw_fixed_eval = dict(direct_kw, eval_root=roots2["fixed_eval_root"])
-            with self.assertRaisesRegex(self.runner.PreDispatchCheckError, "ledger_root"):
-                self.run_eval.run_production_evaluation(**direct_kw_fixed_eval)
+            with mock.patch.object(
+                self.run_eval._active_rsia_backend(),
+                "REGISTERED_KERNEL_BINARY_SHA256",
+                good_kernel_sha,
+            ):
+                with self.assertRaisesRegex(self.runner.PreDispatchCheckError, "ledger_root"):
+                    self.run_eval.run_production_evaluation(
+                        **direct_kw_fixed_eval,
+                        rsia_binary=good_kernel_bin,
+                        rsia_binary_sha256=good_kernel_sha,
+                    )
             self.assertEqual(spy_online_val.call_count, 0)
 
         # Subprocess end-to-end check: env vars and config overrides cannot bypass FIXED_EVAL_ROOT.
@@ -4016,105 +4029,119 @@ raise SystemExit(int(st["rc"]))
                     authorization_seq=ld_s2_ch.wal_header_authorization_seq,
                     limit_digest=ld_s2_ch.wal_header_limit_sha256,
                 )
-            for lbl, reg_id, lcfg in (
-                ("same_reg_seq2", "g0-prior-same", s2_same_cfg),
-                ("changed_reg_seq2", "g0-prior-next", s2_changed_cfg),
-            ):
-                with self.subTest(prior_ok=lbl):
-                    with self.dl.HardStopDispatchLedger(lcfg) as ld:
-                        ld.recover()
-                        with mock.patch.object(
-                            self.runner, "_verify_authorization_online", side_effect=_ReachedValidator("ok")
-                        ):
-                            with self.assertRaises(_ReachedValidator):
-                                self.run_eval.run_production_evaluation(
-                                    ledger=ld,
-                                    repo_root=auth_repo,
-                                    authorization_file=auth_rel,
-                                    model_endpoint="https://api.example.invalid/v1/messages",
-                                    network_allowlist=("api.example.invalid",),
-                                    prices=_sample_prices(),
-                                    profile_max_output_tokens=2000,
-                                    expected_model_version="syn-model-v1",
-                                    allowed_request_body_keys=("model", "max_tokens"),
-                                    allowed_request_headers=("content-type",),
-                                    registration_id=reg_id,
-                                    level="gate0",
-                                    eval_root=i_eval,
-                                    outcomes_path=root_i / f"out-{lbl}" / "outcomes.jsonl",
-                                    transcript_manifest_path=root_i / f"out-{lbl}" / "manifest.json",
-                                    registration_commit=main_sha,
-                                    shared_host_config_dir=cfg_dir,
-                                    expected_hook_config_sha256=hook_sha,
-                                    arm_loopback_port=18978,
-                                    agent_token_source=agent_tok,
-                                    budget_line="B-01",
-                                    part="main",
-                                    c_cap_usd_micros=90_000,
-                                    plan=plan_i,
-                                    expected_runs_per_arm=1,
-                                    interim_seed=7,
-                                    require_bwrap_isolation=True,
-                                    require_grader_bwrap_isolation=True,
-                                    bwrap_executor_argv=("/usr/bin/true",),
-                                )
-
-            # Prior dispatches_path pointing OUTSIDE FIXED_LEDGER_ROOT MUST be refused before validator!
-            outside_prior = root_i / "outside-prior" / "reports" / "gate0" / "g0-prior-same" / "dispatches.jsonl"
-            s2_bad_prior_cfg = self.dl.HardStopConfig(
-                budget_line="B-01",
-                registration_id="g0-prior-next",
-                authorization_seq=2,
-                limit_total_usd_micros=10_090_000,
-                part_limits_usd_micros={"smoke": 2_000_000, "pilot": 4_000_000, "canary": 4_000_000, "main": 90_000},
-                dispatches_path=s2_changed_dir / "dispatches.jsonl",
-                inflight_log_path=s2_changed_dir / "inflight.jsonl",
-                ledger_root=i_ledger_root,
-                prior_authorizations=(
-                    self.dl.PriorAuthorizationSpec(
-                        authorization_seq=1,
-                        dispatches_path=outside_prior,
-                        part_names=("main",),
-                        registration_id="g0-prior-same",
-                    ),
-                ),
+            good_kernel_i, good_kernel_sha_i = self._write_verified_kernel_stub(
+                root_i / "fake-registered-rsia-i"
             )
-            fake_bad_ledger = mock.Mock(spec=self.dl.HardStopDispatchLedger)
-            fake_bad_ledger.config = s2_bad_prior_cfg
-            with mock.patch.object(self.runner, "_verify_authorization_online") as spy_val_i:
-                with self.assertRaises(self.runner.PreDispatchCheckError):
-                    self.run_eval.run_production_evaluation(
-                        ledger=fake_bad_ledger,
-                        repo_root=auth_repo,
-                        authorization_file=auth_rel,
-                        model_endpoint="https://api.example.invalid/v1/messages",
-                        network_allowlist=("api.example.invalid",),
-                        prices=_sample_prices(),
-                        profile_max_output_tokens=2000,
-                        expected_model_version="syn-model-v1",
-                        allowed_request_body_keys=("model", "max_tokens"),
-                        allowed_request_headers=("content-type",),
-                        registration_id="g0-prior-next",
-                        level="gate0",
-                        eval_root=i_eval,
-                        outcomes_path=root_i / "out-bad-prior" / "outcomes.jsonl",
-                        transcript_manifest_path=root_i / "out-bad-prior" / "manifest.json",
-                        registration_commit=main_sha,
-                        shared_host_config_dir=cfg_dir,
-                        expected_hook_config_sha256=hook_sha,
-                        arm_loopback_port=18977,
-                        agent_token_source=agent_tok,
-                        budget_line="B-01",
-                        part="main",
-                        c_cap_usd_micros=90_000,
-                        plan=plan_i,
-                        expected_runs_per_arm=1,
-                        interim_seed=7,
-                        require_bwrap_isolation=True,
-                        require_grader_bwrap_isolation=True,
-                        bwrap_executor_argv=("/usr/bin/true",),
-                    )
-                self.assertEqual(spy_val_i.call_count, 0)
+            with mock.patch.object(
+                self.run_eval._active_rsia_backend(),
+                "REGISTERED_KERNEL_BINARY_SHA256",
+                good_kernel_sha_i,
+            ):
+                for lbl, reg_id, lcfg in (
+                    ("same_reg_seq2", "g0-prior-same", s2_same_cfg),
+                    ("changed_reg_seq2", "g0-prior-next", s2_changed_cfg),
+                ):
+                    with self.subTest(prior_ok=lbl):
+                        with self.dl.HardStopDispatchLedger(lcfg) as ld:
+                            ld.recover()
+                            with mock.patch.object(
+                                self.runner,
+                                "_verify_authorization_online",
+                                side_effect=_ReachedValidator("ok"),
+                            ):
+                                with self.assertRaises(_ReachedValidator):
+                                    self.run_eval.run_production_evaluation(
+                                        ledger=ld,
+                                        repo_root=auth_repo,
+                                        authorization_file=auth_rel,
+                                        model_endpoint="https://api.example.invalid/v1/messages",
+                                        network_allowlist=("api.example.invalid",),
+                                        prices=_sample_prices(),
+                                        profile_max_output_tokens=2000,
+                                        expected_model_version="syn-model-v1",
+                                        allowed_request_body_keys=("model", "max_tokens"),
+                                        allowed_request_headers=("content-type",),
+                                        registration_id=reg_id,
+                                        level="gate0",
+                                        eval_root=i_eval,
+                                        outcomes_path=root_i / f"out-{lbl}" / "outcomes.jsonl",
+                                        transcript_manifest_path=root_i / f"out-{lbl}" / "manifest.json",
+                                        registration_commit=main_sha,
+                                        shared_host_config_dir=cfg_dir,
+                                        expected_hook_config_sha256=hook_sha,
+                                        arm_loopback_port=18978,
+                                        agent_token_source=agent_tok,
+                                        budget_line="B-01",
+                                        part="main",
+                                        c_cap_usd_micros=90_000,
+                                        plan=plan_i,
+                                        expected_runs_per_arm=1,
+                                        interim_seed=7,
+                                        require_bwrap_isolation=True,
+                                        require_grader_bwrap_isolation=True,
+                                        bwrap_executor_argv=("/usr/bin/true",),
+                                        rsia_binary=good_kernel_i,
+                                        rsia_binary_sha256=good_kernel_sha_i,
+                                    )
+
+                # Prior dispatches_path pointing OUTSIDE FIXED_LEDGER_ROOT MUST be refused before validator!
+                outside_prior = root_i / "outside-prior" / "reports" / "gate0" / "g0-prior-same" / "dispatches.jsonl"
+                s2_bad_prior_cfg = self.dl.HardStopConfig(
+                    budget_line="B-01",
+                    registration_id="g0-prior-next",
+                    authorization_seq=2,
+                    limit_total_usd_micros=10_090_000,
+                    part_limits_usd_micros={"smoke": 2_000_000, "pilot": 4_000_000, "canary": 4_000_000, "main": 90_000},
+                    dispatches_path=s2_changed_dir / "dispatches.jsonl",
+                    inflight_log_path=s2_changed_dir / "inflight.jsonl",
+                    ledger_root=i_ledger_root,
+                    prior_authorizations=(
+                        self.dl.PriorAuthorizationSpec(
+                            authorization_seq=1,
+                            dispatches_path=outside_prior,
+                            part_names=("main",),
+                            registration_id="g0-prior-same",
+                        ),
+                    ),
+                )
+                fake_bad_ledger = mock.Mock(spec=self.dl.HardStopDispatchLedger)
+                fake_bad_ledger.config = s2_bad_prior_cfg
+                with mock.patch.object(self.runner, "_verify_authorization_online") as spy_val_i:
+                    with self.assertRaises(self.runner.PreDispatchCheckError):
+                        self.run_eval.run_production_evaluation(
+                            ledger=fake_bad_ledger,
+                            repo_root=auth_repo,
+                            authorization_file=auth_rel,
+                            model_endpoint="https://api.example.invalid/v1/messages",
+                            network_allowlist=("api.example.invalid",),
+                            prices=_sample_prices(),
+                            profile_max_output_tokens=2000,
+                            expected_model_version="syn-model-v1",
+                            allowed_request_body_keys=("model", "max_tokens"),
+                            allowed_request_headers=("content-type",),
+                            registration_id="g0-prior-next",
+                            level="gate0",
+                            eval_root=i_eval,
+                            outcomes_path=root_i / "out-bad-prior" / "outcomes.jsonl",
+                            transcript_manifest_path=root_i / "out-bad-prior" / "manifest.json",
+                            registration_commit=main_sha,
+                            shared_host_config_dir=cfg_dir,
+                            expected_hook_config_sha256=hook_sha,
+                            arm_loopback_port=18977,
+                            agent_token_source=agent_tok,
+                            budget_line="B-01",
+                            part="main",
+                            c_cap_usd_micros=90_000,
+                            plan=plan_i,
+                            expected_runs_per_arm=1,
+                            interim_seed=7,
+                            require_bwrap_isolation=True,
+                            require_grader_bwrap_isolation=True,
+                            bwrap_executor_argv=("/usr/bin/true",),
+                            rsia_binary=good_kernel_i,
+                            rsia_binary_sha256=good_kernel_sha_i,
+                        )
+                    self.assertEqual(spy_val_i.call_count, 0)
 
         # (j) Duplicate JSON keys at top-level and inside nested ledger object MUST raise PreDispatchCheckError("duplicate key").
         dup_top_path = root / "dup-top.json"
@@ -4757,6 +4784,754 @@ raise SystemExit(int(st["rc"]))
             _git(shallow_repo, "fetch", "--unshallow", "-q", "origin")
             with contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(self.run_eval.main(["--config", str(cfg_sh), "--init-ledger"]), 0)
+
+    def _write_verified_kernel_stub(
+        self,
+        bin_path: Path,
+        *,
+        git_sha: str | None = None,
+        schema_digests: Mapping[str, str] | None = None,
+    ) -> tuple[Path, str]:
+        """Write an offline stdlib-only rsia executable serving --version, /healthz, and /v1/health."""
+        rb = self.run_eval._active_rsia_backend()
+        eff_sha = rb.REQUIRED_KERNEL_COMMIT_SHA if git_sha is None else git_sha
+        if schema_digests is None:
+            mig_dir = ROOT / "crates" / "evo-storage" / "migrations"
+            eff_digests = {
+                m: hashlib.sha256((mig_dir / m).read_bytes()).hexdigest()
+                for m in sorted(rb.REQUIRED_KERNEL_SCHEMA_MIGRATIONS)
+            }
+        else:
+            eff_digests = dict(schema_digests)
+        health_payload = {
+            "version": "0.2.0",
+            "git_sha": eff_sha,
+            "schema_digests": eff_digests,
+            "guarantee_tier": "default_local_single_tenant",
+            "bank_epoch_id": None,
+        }
+        script = (
+            f"#!{sys.executable}\n"
+            "import http.server, json, os, signal, sys\n"
+            f"HEALTH = {health_payload!r}\n"
+            "args = sys.argv[1:]\n"
+            "if args == ['--version']:\n"
+            "    print('rsia 0.2.0')\n"
+            "    raise SystemExit(0)\n"
+            "if args and args[0] == 'serve':\n"
+            "    bind = args[args.index('--bind') + 1]\n"
+            "    token = os.environ.get('RSIA_HTTP_TOKEN', '')\n"
+            "    host, port_s = bind.rsplit(':', 1)\n"
+            "    class H(http.server.BaseHTTPRequestHandler):\n"
+            "        def log_message(self, fmt, *a):\n"
+            "            return\n"
+            "        def _send(self, code, obj):\n"
+            "            raw = json.dumps(obj, separators=(',', ':')).encode('utf-8')\n"
+            "            self.send_response(code)\n"
+            "            self.send_header('Content-Type', 'application/json')\n"
+            "            self.send_header('Content-Length', str(len(raw)))\n"
+            "            self.end_headers()\n"
+            "            self.wfile.write(raw)\n"
+            "        def do_GET(self):\n"
+            "            if self.path == '/healthz':\n"
+            "                self._send(200, {'ok': True})\n"
+            "                return\n"
+            "            if self.headers.get('Authorization') != f'Bearer {token}':\n"
+            "                self._send(401, {'error': 'unauthorized'})\n"
+            "                return\n"
+            "            if self.path == '/v1/health':\n"
+            "                self._send(200, HEALTH)\n"
+            "                return\n"
+            "            self._send(404, {'error': 'not_found'})\n"
+            "    srv = http.server.ThreadingHTTPServer((host, int(port_s)), H)\n"
+            "    def _stop(_sig, _frm):\n"
+            "        raise SystemExit(0)\n"
+            "    signal.signal(signal.SIGTERM, _stop)\n"
+            "    try:\n"
+            "        srv.serve_forever()\n"
+            "    finally:\n"
+            "        srv.server_close()\n"
+            "raise SystemExit(2)\n"
+        )
+        bin_path.parent.mkdir(parents=True, exist_ok=True)
+        bin_path.write_text(script, encoding="utf-8")
+        os.chmod(bin_path, 0o755)
+        return bin_path, rb.sha256_file(bin_path)
+
+    def test_paid_entry_enforces_registered_digest_only_and_refuses_built_from_tag(self) -> None:
+        """Paid entry in run_eval.py accepts ONLY registered_digest; refuses empty digest, built_from_tag, forged dicts, and health/disk tampering (plan2:LC-02a)."""
+        import contextlib, io
+
+        rb = self.run_eval._active_rsia_backend()
+        self.assertEqual(rb.REGISTERED_KERNEL_BINARY_SHA256, "")
+
+        root = self._make_owned_temp_base("rsia-paid-kernel-")
+        auth_repo, main_sha, auth_rel = _make_git_auth_repo(
+            root, registration_id="g0-paid-k1", limit_total=10_045_000, part_main=45_000
+        )
+        task_repo, base_commit = _make_task_repo(root)
+        cfg_dir, hook_sha = _make_host_config_dir(root, self.sb)
+        agent_tok = root / "agent.tok"
+        agent_tok.write_text("tok\n", encoding="utf-8")
+        os.chmod(agent_tok, 0o600)
+        exp_ans = root / "expected" / "ans.txt"
+        exp_ans.parent.mkdir()
+        exp_ans.write_text("ok\n", encoding="utf-8")
+
+        subtask = self.runner.SubtaskSpec(subtask_id="s1", prompt="p1", test_command=["/usr/bin/true"])
+        plan = [
+            self.runner.ArmRunSpec("syn/r", "c1", "No-Mem-Matched", 0, task_repo, base_commit, (subtask,))
+        ]
+
+        patch_stack, roots = self._patch_fixed_roots(root, create_persistent_roots=True)
+        self.addCleanup(patch_stack.close)
+        fixed_eval = roots["fixed_eval_root"]
+        fixed_ledger_root = roots["fixed_ledger_root"]
+        gh_patch, _gh = self._patch_budget_github(lambda: auth_repo)
+
+        mig_dir = ROOT / "crates" / "evo-storage" / "migrations"
+        real_digests = {
+            m: hashlib.sha256((mig_dir / m).read_bytes()).hexdigest()
+            for m in sorted(rb.REQUIRED_KERNEL_SCHEMA_MIGRATIONS)
+        }
+        good_bin, good_sha = self._write_verified_kernel_stub(root / "bins" / "rsia-good")
+        bad_sha_bin, bad_sha_digest = self._write_verified_kernel_stub(
+            root / "bins" / "rsia-bad-gitsha", git_sha="1" * 40
+        )
+        orig_d = real_digests["0001_runtime.sql"]
+        bad_mig_bin, bad_mig_digest = self._write_verified_kernel_stub(
+            root / "bins" / "rsia-bad-mig",
+            schema_digests={
+                **real_digests,
+                "0001_runtime.sql": ("1" if orig_d[0] == "0" else "0") + orig_d[1:],
+            },
+        )
+        symlink_bin = root / "bins" / "rsia-symlink"
+        symlink_bin.symlink_to(good_bin)
+
+        # Build a genuine in-process TagBuildResult (`backend_identity == "built_from_tag"`).
+        tag_repo = root / "synth-tag-repo"
+        tag_repo.mkdir()
+        git_env_clean = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "GIT_CONFIG_GLOBAL": "/dev/null",
+            "GIT_CONFIG_NOSYSTEM": "1",
+        }
+        subprocess.run(["git", "-C", str(tag_repo), "init", "-q"], env=git_env_clean, check=True)
+        lock_bytes = b"# synthetic Cargo.lock\nversion = 4\n"
+        (tag_repo / "Cargo.lock").write_bytes(lock_bytes)
+        lock_sha = hashlib.sha256(lock_bytes).hexdigest()
+        (tag_repo / "rust-toolchain.toml").write_text(
+            f'[toolchain]\nchannel = "{rb.REQUIRED_KERNEL_TOOLCHAIN_CHANNEL}"\n', encoding="utf-8"
+        )
+        t_mig = tag_repo / "crates" / "evo-storage" / "migrations"
+        t_mig.mkdir(parents=True)
+        for m in sorted(rb.REQUIRED_KERNEL_SCHEMA_MIGRATIONS):
+            (t_mig / m).write_bytes((mig_dir / m).read_bytes())
+        git_t = [
+            "git",
+            "-C",
+            str(tag_repo),
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "tag.gpgsign=false",
+        ]
+        subprocess.run([*git_t, "add", "."], env=git_env_clean, check=True)
+        subprocess.run([*git_t, "commit", "-q", "-m", "v101"], env=git_env_clean, check=True)
+        tag_commit = subprocess.run(
+            ["git", "-C", str(tag_repo), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            env=git_env_clean,
+            check=True,
+        ).stdout.strip().lower()
+        subprocess.run(
+            [*git_t, "tag", "-a", rb.REQUIRED_KERNEL_TAG, "-m", "tag", "HEAD"],
+            env=git_env_clean,
+            check=True,
+        )
+        tools_dir = root / "fake-tools"
+        tools_dir.mkdir()
+        (tools_dir / "rustc").write_text(
+            f"#!{sys.executable}\nprint('rustc {rb.REQUIRED_KERNEL_TOOLCHAIN_CHANNEL} (test)')\n",
+            encoding="utf-8",
+        )
+        os.chmod(tools_dir / "rustc", 0o755)
+        good_bin_src = good_bin.read_text(encoding="utf-8")
+        (tools_dir / "cargo").write_text(
+            f"#!{sys.executable}\n"
+            "import os, pathlib\n"
+            "d = pathlib.Path(os.environ['CARGO_TARGET_DIR']) / 'debug'\n"
+            "d.mkdir(parents=True, exist_ok=True)\n"
+            "p = d / 'rsia'\n"
+            f"p.write_text({good_bin_src!r}, encoding='utf-8')\n"
+            "os.chmod(p, 0o755)\n",
+            encoding="utf-8",
+        )
+        os.chmod(tools_dir / "cargo", 0o755)
+
+        clean_home = root / "clean-home"
+        clean_home.mkdir()
+        clean_cargo_home = root / "clean-cargo-home"
+        clean_cargo_home.mkdir()
+        with (
+            mock.patch.object(rb, "REQUIRED_KERNEL_COMMIT_SHA", tag_commit),
+            mock.patch.object(rb, "REQUIRED_KERNEL_CARGO_LOCK_SHA256", lock_sha),
+            mock.patch.dict(
+                os.environ,
+                {"HOME": str(clean_home), "CARGO_HOME": str(clean_cargo_home)},
+                clear=False,
+            ),
+        ):
+            tag_build = rb.build_verified_v1_0_1_kernel_from_tag(
+                tag_repo,
+                work_root=root / "tag-build-work",
+                cargo_bin=str(tools_dir / "cargo"),
+            )
+            built_info = rb.inspect_rsia_binary(
+                tag_build.binary_path,
+                health_v1={
+                    "version": "0.2.0",
+                    "git_sha": tag_commit,
+                    "schema_digests": real_digests,
+                    "guarantee_tier": "default_local_single_tenant",
+                    "bank_epoch_id": None,
+                },
+                in_process_tag_build=tag_build,
+            )
+        self.assertEqual(built_info["backend_identity"], "built_from_tag")
+        self.assertFalse(built_info["paid_entry_eligible"])
+
+        class _ReachedValidator(Exception):
+            pass
+
+        with patch_stack, gh_patch:
+            # Initialize ledger properly for g0-paid-k1 via --init-ledger and commit marker on main.
+            cfg_obj = self._base_cli_run_config(
+                work_dir=root / "work-paid-k1",
+                auth_repo=auth_repo,
+                main_sha=main_sha,
+                auth_rel=auth_rel,
+                task_repo=task_repo,
+                base_commit=base_commit,
+                cfg_dir=cfg_dir,
+                hook_sha=hook_sha,
+                agent_tok=agent_tok,
+                exp_ans=exp_ans,
+                endpoint="https://api.example.invalid/v1/messages",
+                allowlist=["api.example.invalid"],
+                reg_id="g0-paid-k1",
+                limit_total=10_045_000,
+                part_main=45_000,
+            )
+            cfg_obj["require_bwrap_isolation"] = True
+            cfg_obj["require_grader_bwrap_isolation"] = True
+            cfg_obj["bwrap_executor_argv"] = ["/usr/bin/true"]
+            cfg_path = root / "cfg-paid-k1.json"
+            cfg_path.write_text(json.dumps(cfg_obj), encoding="utf-8")
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(self.run_eval.main(["--config", str(cfg_path), "--init-ledger"]), 0)
+            _, hcfg = self.run_eval.build_hard_stop_config_from_run_config(cfg_obj)
+            with self.dl.HardStopDispatchLedger(hcfg) as ld:
+                ld.recover()
+                main_sha = _commit_marker_for_ledger(auth_repo, self.dl, ld)
+
+                base_kw: dict[str, Any] = {
+                    "ledger": ld,
+                    "repo_root": auth_repo,
+                    "authorization_file": auth_rel,
+                    "model_endpoint": "https://api.example.invalid/v1/messages",
+                    "network_allowlist": ("api.example.invalid",),
+                    "prices": _sample_prices(),
+                    "profile_max_output_tokens": 2000,
+                    "expected_model_version": "syn-model-v1",
+                    "allowed_request_body_keys": ("model", "max_tokens"),
+                    "allowed_request_headers": ("content-type",),
+                    "registration_id": "g0-paid-k1",
+                    "level": "gate0",
+                    "eval_root": fixed_eval,
+                    "outcomes_path": root / "out-k1" / "outcomes.jsonl",
+                    "transcript_manifest_path": root / "out-k1" / "manifest.json",
+                    "registration_commit": main_sha,
+                    "shared_host_config_dir": cfg_dir,
+                    "expected_hook_config_sha256": hook_sha,
+                    "arm_loopback_port": 18976,
+                    "agent_token_source": agent_tok,
+                    "budget_line": "B-01",
+                    "part": "main",
+                    "c_cap_usd_micros": 45_000,
+                    "plan": plan,
+                    "expected_runs_per_arm": 1,
+                    "interim_seed": 7,
+                    "require_bwrap_isolation": True,
+                    "require_grader_bwrap_isolation": True,
+                    "bwrap_executor_argv": ("/usr/bin/true",),
+                }
+
+                # (1) Default empty REGISTERED_KERNEL_BINARY_SHA256 refuses BOTH direct & built_from_tag with 0 factory/validator calls.
+                with (
+                    mock.patch.object(
+                        self.run_eval.runner_mod,
+                        "make_verified_bound_proxy_factory",
+                        wraps=self.run_eval.runner_mod.make_verified_bound_proxy_factory,
+                    ) as spy_pf,
+                    mock.patch.object(self.runner, "_verify_authorization_online") as spy_val,
+                ):
+                    for lbl, extra in (
+                        ("empty_reg_no_args", {}),
+                        ("empty_reg_with_good_bin", {"rsia_binary": good_bin, "rsia_binary_sha256": good_sha}),
+                        ("empty_reg_with_built_from_tag", {"backend_binary_info": built_info}),
+                    ):
+                        with self.subTest(empty_reg=lbl):
+                            with self.assertRaisesRegex(
+                                self.runner.PreDispatchCheckError,
+                                "REGISTERED_KERNEL_BINARY_SHA256 is empty",
+                            ) as err_ctx:
+                                self.run_eval.run_production_evaluation(**base_kw, **extra)
+                            self.assertIsInstance(err_ctx.exception.__cause__, rb.PaidKernelIdentityError)
+                    self.assertEqual(spy_pf.call_count, 0)
+                    self.assertEqual(spy_val.call_count, 0)
+
+                # (2) Even when REGISTERED_KERNEL_BINARY_SHA256 IS set to the exact built binary SHA-256,
+                #     passing built_from_tag into paid entry MUST STILL BE REFUSED!
+                with (
+                    mock.patch.object(rb, "REGISTERED_KERNEL_BINARY_SHA256", tag_build.binary_sha256),
+                    mock.patch.object(self.run_eval.runner_mod, "make_verified_bound_proxy_factory") as spy_pf2,
+                    mock.patch.object(self.runner, "_verify_authorization_online") as spy_val2,
+                ):
+                    for lbl, extra in (
+                        ("built_from_tag_only", {"backend_binary_info": built_info}),
+                        (
+                            "built_from_tag_plus_path_and_sha",
+                            {
+                                "backend_binary_info": built_info,
+                                "rsia_binary": tag_build.binary_path,
+                                "rsia_binary_sha256": tag_build.binary_sha256,
+                            },
+                        ),
+                    ):
+                        with self.subTest(bft=lbl):
+                            with self.assertRaisesRegex(
+                                self.runner.PreDispatchCheckError,
+                                "registered_digest.*built_from_tag",
+                            ) as err_bft:
+                                self.run_eval.run_production_evaluation(**base_kw, **extra)
+                            self.assertIsInstance(err_bft.exception.__cause__, rb.PaidKernelIdentityError)
+                    self.assertEqual(spy_pf2.call_count, 0)
+                    self.assertEqual(spy_val2.call_count, 0)
+
+                # (3) With REGISTERED_KERNEL_BINARY_SHA256 set to good_sha:
+                #     missing args, wrong digest, symlink binary, forged dicts with bad health -> all refused!
+                with (
+                    mock.patch.object(rb, "REGISTERED_KERNEL_BINARY_SHA256", good_sha),
+                    mock.patch.object(self.run_eval.runner_mod, "make_verified_bound_proxy_factory") as spy_pf3,
+                    mock.patch.object(self.runner, "_verify_authorization_online") as spy_val3,
+                ):
+                    bad_cases = (
+                        ("missing_binary", {}),
+                        ("missing_sha", {"rsia_binary": good_bin}),
+                        ("wrong_sha", {"rsia_binary": good_bin, "rsia_binary_sha256": "0" * 64}),
+                        ("relative_path", {"rsia_binary": Path("bins/rsia-good"), "rsia_binary_sha256": good_sha}),
+                        ("symlink_binary", {"rsia_binary": symlink_bin, "rsia_binary_sha256": good_sha}),
+                        (
+                            "on_disk_mismatch",
+                            {"rsia_binary": bad_sha_bin, "rsia_binary_sha256": good_sha},
+                        ),
+                    )
+                    for lbl, extra in bad_cases:
+                        with self.subTest(bad_paid=lbl):
+                            with self.assertRaises(self.runner.PreDispatchCheckError) as err_bad:
+                                self.run_eval.run_production_evaluation(**base_kw, **extra)
+                            self.assertIsInstance(err_bad.exception.__cause__, rb.PaidKernelIdentityError)
+                    self.assertEqual(spy_pf3.call_count, 0)
+                    self.assertEqual(spy_val3.call_count, 0)
+
+                # Forged backend_binary_info claiming registered_digest against binaries whose /v1/health lies
+                # MUST be caught by live /v1/health verification even when REGISTERED_KERNEL_BINARY_SHA256 matches!
+                for lbl, bad_bin, bad_dig in (
+                    ("forged_bad_git_sha", bad_sha_bin, bad_sha_digest),
+                    ("forged_bad_migrations", bad_mig_bin, bad_mig_digest),
+                ):
+                    with self.subTest(forged_health=lbl):
+                        forged_info = {
+                            "binary_path": str(bad_bin),
+                            "binary_sha256": bad_dig,
+                            "backend_identity": "registered_digest",
+                            "paid_entry_eligible": True,
+                            "git_sha_matches": True,
+                            "schema_digests_match": True,
+                            "binary_sha256_matches_registered": True,
+                        }
+                        with (
+                            mock.patch.object(rb, "REGISTERED_KERNEL_BINARY_SHA256", bad_dig),
+                            mock.patch.object(self.runner, "_verify_authorization_online") as spy_val_f,
+                        ):
+                            with self.assertRaises(self.runner.PreDispatchCheckError) as err_f:
+                                self.run_eval.run_production_evaluation(
+                                    **base_kw,
+                                    backend_binary_info=forged_info,
+                                )
+                            self.assertIsInstance(err_f.exception.__cause__, rb.PaidKernelIdentityError)
+                            self.assertEqual(spy_val_f.call_count, 0)
+
+                # (4) Positive registered_digest control: valid on-disk binary + matching SHA-256 + live /v1/health
+                #     passes kernel identity check and reaches _verify_authorization_online.
+                reg_info = rb.inspect_rsia_binary(
+                    good_bin,
+                    health_v1={
+                        "version": "0.2.0",
+                        "git_sha": rb.REQUIRED_KERNEL_COMMIT_SHA,
+                        "schema_digests": real_digests,
+                        "guarantee_tier": "default_local_single_tenant",
+                        "bank_epoch_id": None,
+                    },
+                    expected_binary_sha256=good_sha,
+                    registered_binary_sha256=good_sha,
+                )
+                self.assertEqual(reg_info["backend_identity"], "registered_digest")
+                with (
+                    mock.patch.object(rb, "REGISTERED_KERNEL_BINARY_SHA256", good_sha),
+                    mock.patch.object(
+                        self.runner, "_verify_authorization_online", side_effect=_ReachedValidator("ok")
+                    ),
+                ):
+                    with self.assertRaises(_ReachedValidator):
+                        self.run_eval.run_production_evaluation(
+                            **base_kw,
+                            rsia_binary=good_bin,
+                            rsia_binary_sha256=good_sha,
+                        )
+                    with self.assertRaises(_ReachedValidator):
+                        self.run_eval.run_production_evaluation(
+                            **base_kw,
+                            backend_binary_info=reg_info,
+                        )
+
+            # (5) CLI main() end-to-end (unmocked run_production_evaluation):
+            #     forbids smuggled provenance config keys, refuses empty REGISTERED_KERNEL_BINARY_SHA256,
+            #     and reaches _verify_authorization_online ONLY with verified registered_digest binary.
+            for bad_cfg_k, bad_cfg_v in (
+                ("backend_binary_info", {"backend_identity": "registered_digest"}),
+                ("in_process_tag_build", {"commit_sha": rb.REQUIRED_KERNEL_COMMIT_SHA}),
+                ("build_v1_0_1_kernel_from_tag", True),
+            ):
+                with self.subTest(cli_forbidden=bad_cfg_k):
+                    bad_cfg = dict(cfg_obj, **{bad_cfg_k: bad_cfg_v})
+                    bad_p = root / f"cfg-forbid-{bad_cfg_k}.json"
+                    bad_p.write_text(json.dumps(bad_cfg), encoding="utf-8")
+                    with self.assertRaisesRegex(self.runner.PreDispatchCheckError, bad_cfg_k):
+                        self.run_eval.main(["--config", str(bad_p)])
+
+            cfg_cli_good = dict(
+                cfg_obj,
+                rsia_binary=str(good_bin),
+                rsia_binary_sha256=good_sha,
+            )
+            cfg_cli_good_p = root / "cfg-cli-good.json"
+            cfg_cli_good_p.write_text(json.dumps(cfg_cli_good), encoding="utf-8")
+            with mock.patch.object(self.runner, "_verify_authorization_online") as spy_cli_val:
+                with self.assertRaisesRegex(
+                    self.runner.PreDispatchCheckError, "REGISTERED_KERNEL_BINARY_SHA256 is empty"
+                ):
+                    self.run_eval.main(["--config", str(cfg_cli_good_p)])
+                self.assertEqual(spy_cli_val.call_count, 0)
+
+            with (
+                mock.patch.object(rb, "REGISTERED_KERNEL_BINARY_SHA256", good_sha),
+                mock.patch.object(
+                    self.runner, "_verify_authorization_online", side_effect=_ReachedValidator("cli-ok")
+                ),
+            ):
+                with self.assertRaises(_ReachedValidator):
+                    self.run_eval.main(["--config", str(cfg_cli_good_p)])
+
+    def test_lost_ledger_refuses_same_reg_old_and_new_auth_and_allows_gate0_new_attempt_reg(
+        self,
+    ) -> None:
+        """Zero-paid-call lost-ledger lifecycle: after spend + full dir deletion, same-reg old & new auths refuse with 0 writes while Gate 0 new attempt + new reg initializes cleanly (plan2:P0-5, plan2:D-79, plan2:D-121)."""
+        import contextlib, io
+
+        root = self._make_owned_temp_base("rsia-lost-lifecycle-")
+        auth_repo, main_sha, auth_rel_a1 = _make_git_auth_repo(
+            root, registration_id="g0-void-a1", limit_total=10_045_000, part_main=45_000
+        )
+        task_repo, base_commit = _make_task_repo(root)
+        cfg_dir, hook_sha = _make_host_config_dir(root, self.sb)
+        agent_tok = root / "agent.tok"
+        agent_tok.write_text("tok\n", encoding="utf-8")
+        os.chmod(agent_tok, 0o600)
+        exp_ans = root / "expected" / "ans.txt"
+        exp_ans.parent.mkdir()
+        exp_ans.write_text("ok\n", encoding="utf-8")
+
+        def _snapshot_tree(base_dir: Path) -> list[tuple[str, bytes]]:
+            if not base_dir.exists():
+                return []
+            out: list[tuple[str, bytes]] = []
+            for p in sorted(base_dir.rglob("*")):
+                rel = p.relative_to(base_dir).as_posix()
+                out.append((rel, p.read_bytes() if p.is_file() else b"<DIR>"))
+            return out
+
+        def _write_gate0_auth_and_cfg(
+            name: str,
+            *,
+            budget_line: str,
+            attempt: int,
+            reg_id: str,
+            auth_seq: int,
+            priors: list[dict[str, Any]] | None = None,
+            commit_on_main: bool = False,
+            existing_auth_rel: str | None = None,
+        ) -> tuple[Path, str]:
+            if existing_auth_rel is not None:
+                use_auth_rel = existing_auth_rel
+            else:
+                seq_sfx = "" if auth_seq == 1 else f"-s{auth_seq}"
+                use_auth_rel = f"eval/gate0/{reg_id}/budget-auth-gate0-{reg_id}{seq_sfx}.json"
+                use_auth_path = auth_repo / use_auth_rel
+                use_auth_path.parent.mkdir(parents=True, exist_ok=True)
+                use_auth_path.write_text(
+                    json.dumps(
+                        {
+                            "schema": "rsia.budget_authorization.v1",
+                            "budget_line": budget_line,
+                            "attempt": attempt,
+                            "registration_id": reg_id,
+                            "authorization_seq": auth_seq,
+                            "limit_usd_micros": 10_045_000,
+                            "parts": [
+                                {"part": "canary", "limit_usd_micros": 4_000_000},
+                                {"part": "main", "limit_usd_micros": 45_000},
+                                {"part": "pilot", "limit_usd_micros": 4_000_000},
+                                {"part": "smoke", "limit_usd_micros": 2_000_000},
+                            ],
+                        },
+                        indent=2,
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
+                if commit_on_main:
+                    _git(auth_repo, "add", use_auth_rel)
+                    _git(auth_repo, "commit", "-m", f"commit auth {budget_line} {reg_id} seq={auth_seq}")
+                    _sync_origin_main(auth_repo)
+            cfg = self._base_cli_run_config(
+                work_dir=root / f"work-{name}",
+                auth_repo=auth_repo,
+                main_sha=main_sha,
+                auth_rel=use_auth_rel,
+                task_repo=task_repo,
+                base_commit=base_commit,
+                cfg_dir=cfg_dir,
+                hook_sha=hook_sha,
+                agent_tok=agent_tok,
+                exp_ans=exp_ans,
+                endpoint="https://api.example.invalid/v1/messages",
+                allowlist=["api.example.invalid"],
+                reg_id=reg_id,
+                limit_total=10_045_000,
+                part_main=45_000,
+            )
+            cfg["budget_line"] = budget_line
+            cfg["ledger"]["budget_line"] = budget_line
+            cfg["ledger"]["authorization_seq"] = auth_seq
+            if priors is not None:
+                cfg["ledger"]["prior_authorizations"] = priors
+            p = root / f"cfg-{name}.json"
+            p.write_text(json.dumps(cfg), encoding="utf-8")
+            return p, use_auth_rel
+
+        patch_stack, roots = self._patch_fixed_roots(root, create_persistent_roots=True)
+        fixed_ledger_root = roots["fixed_ledger_root"]
+        fixed_init_root = roots["fixed_init_root"]
+        gh_patch, _gh = self._patch_budget_github(lambda: auth_repo)
+
+        with patch_stack, gh_patch:
+            # --- Phase 1: B-01 attempt=1 reg=g0-void-a1 ---
+            cfg_a1_s1, _ = _write_gate0_auth_and_cfg(
+                "a1-s1",
+                budget_line="B-01",
+                attempt=1,
+                reg_id="g0-void-a1",
+                auth_seq=1,
+                existing_auth_rel=auth_rel_a1,
+            )
+            with mock.patch.object(self.run_eval, "run_production_evaluation") as spy_eval:
+                buf_a1 = io.StringIO()
+                with contextlib.redirect_stdout(buf_a1):
+                    self.assertEqual(
+                        self.run_eval.main(["--config", str(cfg_a1_s1), "--init-ledger"]), 0
+                    )
+                self.assertEqual(spy_eval.call_count, 0)
+            out_a1 = json.loads(buf_a1.getvalue().strip())
+            self.assertEqual(out_a1["status"], "initialized")
+
+            # Commit ledger-init.json onto origin/main as production requires.
+            marker_a1 = fixed_init_root / "reports" / "gate0" / "g0-void-a1" / "ledger-init.json"
+            main_marker_a1 = auth_repo / "reports" / "gate0" / "g0-void-a1" / "ledger-init.json"
+            main_marker_a1.parent.mkdir(parents=True, exist_ok=True)
+            main_marker_a1.write_bytes(marker_a1.read_bytes())
+            _git(auth_repo, "add", "reports/gate0/g0-void-a1/ledger-init.json")
+            _git(auth_repo, "commit", "-m", "commit g0-void-a1 ledger-init.json")
+            _sync_origin_main(auth_repo)
+
+            # Record one spend on g0-void-a1, then delete the ENTIRE ledger directory for g0-void-a1.
+            _, hcfg_a1 = self.run_eval.build_hard_stop_config_from_run_config(
+                json.loads(cfg_a1_s1.read_text(encoding="utf-8"))
+            )
+            self.assertEqual(
+                self._record_direct_spend(hcfg_a1, cluster_id="c-1", cost_usd_micros=15_000),
+                15_000,
+            )
+            series_dir_a1 = fixed_ledger_root / "reports" / "gate0" / "g0-void-a1"
+            shutil.rmtree(series_dir_a1)
+            self.assertFalse(series_dir_a1.exists())
+
+            # Prepare same-registration new authorization (seq=2) on g0-void-a1.
+            cfg_a1_s2, _ = _write_gate0_auth_and_cfg(
+                "a1-s2",
+                budget_line="B-01",
+                attempt=1,
+                reg_id="g0-void-a1",
+                auth_seq=2,
+                priors=[{"authorization_seq": 1}],
+                commit_on_main=False,
+            )
+
+            # (a) Same registration: BOTH original authorization (seq=1) AND new authorization (seq=2)
+            #     MUST refuse on both normal run and --init-ledger and write ZERO files!
+            snap_ledger_before = _snapshot_tree(fixed_ledger_root)
+            snap_init_before = _snapshot_tree(fixed_init_root)
+            with mock.patch.object(self.run_eval, "run_production_evaluation") as spy_eval_a:
+                for lbl, argv in (
+                    ("same_reg_orig_normal", ["--config", str(cfg_a1_s1)]),
+                    ("same_reg_orig_init", ["--config", str(cfg_a1_s1), "--init-ledger"]),
+                    ("same_reg_new_normal", ["--config", str(cfg_a1_s2)]),
+                    ("same_reg_new_init", ["--config", str(cfg_a1_s2), "--init-ledger"]),
+                ):
+                    with self.subTest(lost_case=lbl):
+                        with self.assertRaisesRegex(self.runner.PreDispatchCheckError, "ledger lost"):
+                            self.run_eval.main(argv)
+                        self.assertEqual(_snapshot_tree(fixed_ledger_root), snap_ledger_before)
+                        self.assertEqual(_snapshot_tree(fixed_init_root), snap_init_before)
+                self.assertEqual(spy_eval_a.call_count, 0)
+
+                # Even if local marker under FIXED_LEDGER_INIT_ROOT is ALSO deleted (only origin/main marker remains),
+                # --init-ledger for BOTH seq=1 and seq=2 MUST still refuse and write ZERO files!
+                marker_a1.unlink()
+                snap_init_no_local = _snapshot_tree(fixed_init_root)
+                for lbl, argv in (
+                    ("main_only_orig_init", ["--config", str(cfg_a1_s1), "--init-ledger"]),
+                    ("main_only_new_init", ["--config", str(cfg_a1_s2), "--init-ledger"]),
+                ):
+                    with self.subTest(lost_case=lbl):
+                        with self.assertRaisesRegex(self.runner.PreDispatchCheckError, "ledger lost"):
+                            self.run_eval.main(argv)
+                        self.assertEqual(_snapshot_tree(fixed_ledger_root), snap_ledger_before)
+                        self.assertEqual(_snapshot_tree(fixed_init_root), snap_init_no_local)
+                self.assertEqual(spy_eval_a.call_count, 0)
+
+            # (b) Gate 0 changing attempt (attempt=2 under B-12) AND changing registration_id (g0-void-a2)
+            #     MUST initialize cleanly!
+            cfg_a2_s1, _ = _write_gate0_auth_and_cfg(
+                "a2-s1",
+                budget_line="B-12",
+                attempt=2,
+                reg_id="g0-void-a2",
+                auth_seq=1,
+                commit_on_main=True,
+            )
+            with mock.patch.object(self.run_eval, "run_production_evaluation") as spy_eval_b:
+                buf_a2 = io.StringIO()
+                with contextlib.redirect_stdout(buf_a2):
+                    rc_a2 = self.run_eval.main(["--config", str(cfg_a2_s1), "--init-ledger"])
+                self.assertEqual(rc_a2, 0)
+                self.assertEqual(spy_eval_b.call_count, 0)
+            out_a2 = json.loads(buf_a2.getvalue().strip())
+            self.assertEqual(out_a2["status"], "initialized")
+            self.assertEqual(out_a2["budget_line"], "B-12")
+            self.assertEqual(out_a2["registration_id"], "g0-void-a2")
+            self.assertEqual(len(out_a2["ledger_instance_id"]), 64)
+            self.assertNotEqual(out_a2["ledger_instance_id"], out_a1["ledger_instance_id"])
+            series_dir_a2 = fixed_ledger_root / "reports" / "gate0" / "g0-void-a2"
+            marker_a2 = fixed_init_root / "reports" / "gate0" / "g0-void-a2" / "ledger-init.json"
+            self.assertTrue((series_dir_a2 / "dispatches.jsonl").is_file())
+            self.assertTrue((series_dir_a2 / "inflight.jsonl").is_file())
+            self.assertTrue(marker_a2.is_file())
+
+            # --- Phase 2: Repeat within B-12 (attempt=2 lost -> B-12 attempt=3 new reg initializes cleanly) ---
+            main_marker_a2 = auth_repo / "reports" / "gate0" / "g0-void-a2" / "ledger-init.json"
+            main_marker_a2.parent.mkdir(parents=True, exist_ok=True)
+            main_marker_a2.write_bytes(marker_a2.read_bytes())
+            _git(auth_repo, "add", "reports/gate0/g0-void-a2/ledger-init.json")
+            _git(auth_repo, "commit", "-m", "commit g0-void-a2 ledger-init.json")
+            _sync_origin_main(auth_repo)
+
+            _, hcfg_a2 = self.run_eval.build_hard_stop_config_from_run_config(
+                json.loads(cfg_a2_s1.read_text(encoding="utf-8"))
+            )
+            self.assertEqual(
+                self._record_direct_spend(hcfg_a2, cluster_id="c-2", cost_usd_micros=12_000),
+                12_000,
+            )
+            shutil.rmtree(series_dir_a2)
+            self.assertFalse(series_dir_a2.exists())
+
+            cfg_a2_s2, _ = _write_gate0_auth_and_cfg(
+                "a2-s2",
+                budget_line="B-12",
+                attempt=2,
+                reg_id="g0-void-a2",
+                auth_seq=2,
+                priors=[{"authorization_seq": 1}],
+                commit_on_main=False,
+            )
+            snap_ledger_b2 = _snapshot_tree(fixed_ledger_root)
+            snap_init_b2 = _snapshot_tree(fixed_init_root)
+            with mock.patch.object(self.run_eval, "run_production_evaluation") as spy_eval_b2:
+                for lbl, argv in (
+                    ("b12_a2_orig_normal", ["--config", str(cfg_a2_s1)]),
+                    ("b12_a2_orig_init", ["--config", str(cfg_a2_s1), "--init-ledger"]),
+                    ("b12_a2_new_normal", ["--config", str(cfg_a2_s2)]),
+                    ("b12_a2_new_init", ["--config", str(cfg_a2_s2), "--init-ledger"]),
+                ):
+                    with self.subTest(lost_case=lbl):
+                        with self.assertRaisesRegex(self.runner.PreDispatchCheckError, "ledger lost"):
+                            self.run_eval.main(argv)
+                        self.assertEqual(_snapshot_tree(fixed_ledger_root), snap_ledger_b2)
+                        self.assertEqual(_snapshot_tree(fixed_init_root), snap_init_b2)
+                self.assertEqual(spy_eval_b2.call_count, 0)
+
+            cfg_a3_s1, _ = _write_gate0_auth_and_cfg(
+                "a3-s1",
+                budget_line="B-12",
+                attempt=3,
+                reg_id="g0-void-a3",
+                auth_seq=1,
+                commit_on_main=True,
+            )
+            with mock.patch.object(self.run_eval, "run_production_evaluation") as spy_eval_b3:
+                buf_a3 = io.StringIO()
+                with contextlib.redirect_stdout(buf_a3):
+                    rc_a3 = self.run_eval.main(["--config", str(cfg_a3_s1), "--init-ledger"])
+                self.assertEqual(rc_a3, 0)
+                self.assertEqual(spy_eval_b3.call_count, 0)
+            out_a3 = json.loads(buf_a3.getvalue().strip())
+            self.assertEqual(out_a3["status"], "initialized")
+            self.assertEqual(out_a3["budget_line"], "B-12")
+            self.assertEqual(out_a3["registration_id"], "g0-void-a3")
+            self.assertTrue(
+                (fixed_ledger_root / "reports" / "gate0" / "g0-void-a3" / "dispatches.jsonl").is_file()
+            )
+            self.assertTrue(
+                (fixed_init_root / "reports" / "gate0" / "g0-void-a3" / "ledger-init.json").is_file()
+            )
 
     def test_zzz_real_host_fixed_roots_untouched_after_suite(self) -> None:
         """Test (k): real /var/lib/rsia-eval-ledger, /var/lib/rsia-eval-ledger-init, and /var/tmp/rsia-eval-root/ledger existence matches pre-suite snapshot."""
