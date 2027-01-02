@@ -952,6 +952,7 @@ type ApprovalPresenceProvider =
 pub struct ManagementDispatcher {
     store: Store,
     trusted_contexts: Arc<Vec<Context>>,
+    recovery_namespaces: Arc<BTreeSet<String>>,
     recovery_started: Arc<AtomicBool>,
     active_workers: Arc<Mutex<BTreeSet<String>>>,
     optimization_runtime: Option<Arc<OptimizationSource>>,
@@ -1029,23 +1030,31 @@ impl ManagementDispatcher {
     ) -> Result<Self> {
         let mut seen = BTreeSet::new();
         let mut unique = Vec::new();
+        let mut recovery_namespaces = BTreeSet::new();
         for context in trusted_contexts {
-            if !matches!(context.role(), Role::Admin | Role::Evaluator) {
-                return Err(Error::Forbidden);
-            }
-            let key = format!(
-                "{}\0{}\0{:?}",
-                context.namespace(),
-                context.actor(),
-                context.role()
-            );
-            if seen.insert(key) {
-                unique.push(context);
+            match context.role() {
+                Role::Admin | Role::Evaluator => {
+                    recovery_namespaces.insert(context.namespace().to_owned());
+                    let key = format!(
+                        "{}\0{}\0{:?}",
+                        context.namespace(),
+                        context.actor(),
+                        context.role()
+                    );
+                    if seen.insert(key) {
+                        unique.push(context);
+                    }
+                }
+                Role::Worker => {
+                    recovery_namespaces.insert(context.namespace().to_owned());
+                }
+                Role::Agent | Role::Host => return Err(Error::Forbidden),
             }
         }
         Ok(Self {
             store,
             trusted_contexts: Arc::new(unique),
+            recovery_namespaces: Arc::new(recovery_namespaces),
             recovery_started: Arc::new(AtomicBool::new(false)),
             active_workers: Arc::new(Mutex::new(BTreeSet::new())),
             optimization_runtime: runtime
@@ -1240,12 +1249,15 @@ impl ManagementDispatcher {
 
     async fn recover_pending_once(&self) -> Result<usize> {
         let mut pending = Vec::new();
-        for context in self.trusted_contexts.iter() {
+        let mut skipped_terminal_mismatches = 0_usize;
+        let mut skipped_terminal_by_namespace: BTreeMap<String, usize> = BTreeMap::new();
+        for namespace in self.recovery_namespaces.iter() {
+            let probe = recovery_probe_context(namespace)?;
             let mut session = self.store.session().await?;
             let mut cursor = None;
             let mut seen = 0_usize;
             loop {
-                let rows = session.object_rows_page(context, "job", cursor).await?;
+                let rows = session.object_rows_page(&probe, "job", cursor).await?;
                 if rows.is_empty() {
                     break;
                 }
@@ -1260,19 +1272,19 @@ impl ManagementDispatcher {
                         continue;
                     };
                     let identity = record.identity();
-                    if identity.owner_actor != context.actor()
-                        || identity.owner_role != context.role()
-                    {
-                        continue;
-                    }
-                    if row.owner != identity.owner_actor || row.id != identity.id {
-                        return Err(Error::Conflict(
-                            "management job physical binding differs".into(),
-                        ));
-                    }
                     if is_terminal(identity.state) {
+                        if reconstruct_persisted_job_context(namespace, row, &identity, &row.id)
+                            .is_err()
+                        {
+                            skipped_terminal_mismatches += 1;
+                            *skipped_terminal_by_namespace
+                                .entry(namespace.clone())
+                                .or_insert(0) += 1;
+                        }
                         continue;
                     }
+                    let job_ctx =
+                        reconstruct_persisted_job_context(namespace, row, &identity, &row.id)?;
                     if self
                         .active_workers
                         .lock()
@@ -1281,15 +1293,39 @@ impl ManagementDispatcher {
                     {
                         continue;
                     }
-                    pending.push((context.clone(), record));
+                    pending.push((job_ctx, record));
                 }
                 cursor = rows.last().map(|row| row.rowid);
             }
             session.commit().await?;
         }
+        if skipped_terminal_mismatches > 0 {
+            eprintln!(
+                "{}",
+                serde_json::json!({
+                    "event": "management_recovery_skipped_terminal_binding_mismatches",
+                    "skipped_count": skipped_terminal_mismatches,
+                    "by_namespace": skipped_terminal_by_namespace,
+                })
+            );
+        }
         let count = pending.len();
         for (ctx, record) in pending {
             let identity = record.identity();
+            if self.require_trusted(&ctx).is_err() {
+                eprintln!(
+                    "{}",
+                    serde_json::json!({
+                        "event": "management_recovery_unconfigured_actor_job",
+                        "namespace": ctx.namespace(),
+                        "job_id": identity.id,
+                        "owner_actor": identity.owner_actor,
+                        "owner_role": identity.owner_role,
+                        "operation": identity.operation,
+                        "state": identity.state,
+                    })
+                );
+            }
             if identity.state == ManagementJobState::Queued
                 && record.generation() == 0
                 && identity.lease_token.is_none()
@@ -1303,7 +1339,16 @@ impl ManagementDispatcher {
                 self.spawn_reconciliation(ctx, old, ObservedWorkerExit::Restarted)?;
             }
         }
+        self.report_unconfigured_namespace_non_terminal_jobs().await;
         Ok(count)
+    }
+
+    async fn report_unconfigured_namespace_non_terminal_jobs(&self) {
+        if let Some(report) =
+            collect_unconfigured_namespace_job_report(&self.store, &self.recovery_namespaces).await
+        {
+            eprintln!("{report}");
+        }
     }
 
     pub async fn submit(
@@ -1873,26 +1918,19 @@ impl ManagementDispatcher {
 
     async fn claim_or_close(&self, job_id: &str) -> Result<(Context, Claimed)> {
         identifier(job_id)?;
-        for trusted in self.trusted_contexts.iter() {
+        for namespace in self.recovery_namespaces.iter() {
+            let probe = recovery_probe_context(namespace)?;
             let mut session = self.store.session().await?;
-            let Some(row) = session.object_row(trusted, "job", job_id).await? else {
+            let Some(row) = session.object_row(&probe, "job", job_id).await? else {
                 session.commit().await?;
                 continue;
             };
             let record = evo_storage::decode_management_job(&row.body)?;
             let identity = record.identity();
-            if identity.owner_actor != trusted.actor() || identity.owner_role != trusted.role() {
-                session.commit().await?;
-                continue;
-            }
-            if row.owner != identity.owner_actor || identity.id != job_id {
-                return Err(Error::Conflict(
-                    "management job physical binding differs".into(),
-                ));
-            }
+            let job_ctx = reconstruct_persisted_job_context(namespace, &row, &identity, job_id)?;
             if is_terminal(identity.state) {
                 session.commit().await?;
-                return Ok((trusted.clone(), Claimed::Nothing));
+                return Ok((job_ctx, Claimed::Nothing));
             }
             if identity.state != ManagementJobState::Queued {
                 let draining = identity.state == ManagementJobState::Draining;
@@ -1903,25 +1941,25 @@ impl ManagementDispatcher {
                     && record.generation() == 0
                     && identity.lease_token.is_none()
                 {
-                    let job = load_job_record_in_session(trusted, &mut session, job_id)
+                    let job = load_job_record_in_session(&job_ctx, &mut session, job_id)
                         .await?
                         .into_unfinished_v2()?;
-                    if job_group_holds_rows(trusted, &mut session, &job).await? {
+                    if job_group_holds_rows(&job_ctx, &mut session, &job).await? {
                         session.commit().await?;
-                        return Ok((trusted.clone(), Claimed::Close(Box::new(job))));
+                        return Ok((job_ctx, Claimed::Close(Box::new(job))));
                     }
                 }
                 session.commit().await?;
                 if draining {
-                    consumer_progress_or_unknown(trusted, &self.store, &record).await?;
+                    consumer_progress_or_unknown(&job_ctx, &self.store, &record).await?;
                 }
                 // Without an observed exit/startup witness this caller may read
                 // provenance, but it cannot assume the old worker has stopped.
-                return Ok((trusted.clone(), Claimed::Nothing));
+                return Ok((job_ctx, Claimed::Nothing));
             }
             // Full stable physical/private identity is checked before any
             // capacity-wait, v1 continuation or fresh claim write.
-            let record = load_job_record_in_session(trusted, &mut session, job_id).await?;
+            let record = load_job_record_in_session(&job_ctx, &mut session, job_id).await?;
             let identity = record.identity();
             // Both cancellation and a new consumer need this same untouched
             // origin, before claim overwrites the original phase and fence.
@@ -1937,13 +1975,13 @@ impl ManagementDispatcher {
                 // private content; revoked input cannot prevent this close.
                 let job = record.into_unfinished_v2()?;
                 session.commit().await?;
-                return Ok((trusted.clone(), Claimed::Close(Box::new(job))));
+                return Ok((job_ctx, Claimed::Close(Box::new(job))));
             }
             // The physical read's Internal/Clock error propagates untouched.
             // Only an actually read missing/redacted/invalid private body is
             // the original private-input fault, not an inferred storage fault.
             let private = match private_input_body_in_session(
-                trusted,
+                &job_ctx,
                 &mut session,
                 identity.private_input_ref,
             )
@@ -1970,12 +2008,12 @@ impl ManagementDispatcher {
                 let mut job = record.into_unfinished_v2()?;
                 now()?;
                 job.state = ManagementJobState::Draining;
-                put_management_job(&mut session, trusted, trusted.actor(), &mut job).await?;
+                put_management_job(&mut session, &job_ctx, job_ctx.actor(), &mut job).await?;
                 session
-                    .audit(trusted, "management.job.unknown_continuation", &job.id)
+                    .audit(&job_ctx, "management.job.unknown_continuation", &job.id)
                     .await?;
                 session.commit().await?;
-                return Ok((trusted.clone(), Claimed::Nothing));
+                return Ok((job_ctx, Claimed::Nothing));
             }
             let loaded = match private {
                 Ok(loaded) => loaded,
@@ -1987,29 +2025,32 @@ impl ManagementDispatcher {
                     };
                     let mut job = record.into_unfinished_v2()?;
                     let at = now()?;
-                    if job_group_holds_rows(trusted, &mut session, &job).await? {
-                        return drain_for_closing(trusted, session, job, code, at).await;
+                    if job_group_holds_rows(&job_ctx, &mut session, &job).await? {
+                        return drain_for_closing(&job_ctx, session, job, code, at).await;
                     }
                     job.state = ManagementJobState::Failed;
                     job.step = phase.into();
                     job.error_code = Some(code.into());
-                    put_management_job(&mut session, trusted, trusted.actor(), &mut job).await?;
+                    put_management_job(&mut session, &job_ctx, job_ctx.actor(), &mut job).await?;
                     session
-                        .audit(trusted, "management.job.private_input_failed", &job.id)
+                        .audit(&job_ctx, "management.job.private_input_failed", &job.id)
                         .await?;
                     session.commit().await?;
-                    return Ok((trusted.clone(), Claimed::Nothing));
+                    return Ok((job_ctx, Claimed::Nothing));
                 }
             };
             let pre_claim_opt_v1_blocked = if identity.operation == "optimization.step" {
-                let admission = match validate_request_authority(trusted, &loaded.request) {
+                let admission = match required_management_role(&job_ctx, identity.operation)
+                    .and_then(|()| validate_request_authority(&job_ctx, &loaded.request))
+                {
                     Err(error) => Err(error),
                     Ok(()) => {
                         let dependencies =
-                            private_dependencies_for_loaded(trusted, &mut session, &loaded).await?;
+                            private_dependencies_for_loaded(&job_ctx, &mut session, &loaded)
+                                .await?;
                         crate::boxed(|| {
                             check_optimization_pre_claim_in_session(
-                                trusted,
+                                &job_ctx,
                                 &mut session,
                                 &loaded,
                                 &dependencies,
@@ -2028,28 +2069,31 @@ impl ManagementDispatcher {
                         let code = optimization_named_error_code(&error);
                         let mut job = record.into_unfinished_v2()?;
                         let at = now()?;
-                        if job_group_holds_rows(trusted, &mut session, &job).await? {
-                            return drain_for_closing(trusted, session, job, code, at).await;
+                        if job_group_holds_rows(&job_ctx, &mut session, &job).await? {
+                            return drain_for_closing(&job_ctx, session, job, code, at).await;
                         }
                         job.state = ManagementJobState::Failed;
                         job.step = "failed".into();
                         job.error_code = Some(code.into());
-                        put_management_job(&mut session, trusted, trusted.actor(), &mut job)
+                        put_management_job(&mut session, &job_ctx, job_ctx.actor(), &mut job)
                             .await?;
                         session
-                            .audit(trusted, "management.job.admission_failed", &job.id)
+                            .audit(&job_ctx, "management.job.admission_failed", &job.id)
                             .await?;
                         session.commit().await?;
-                        return Ok((trusted.clone(), Claimed::Nothing));
+                        return Ok((job_ctx, Claimed::Nothing));
                     }
                 }
             } else {
-                let admission = match validate_request_authority(trusted, &loaded.request) {
+                let admission = match required_management_role(&job_ctx, identity.operation)
+                    .and_then(|()| validate_request_authority(&job_ctx, &loaded.request))
+                {
                     Err(error) => Err(error),
                     Ok(()) => {
                         let dependencies =
-                            private_dependencies_for_loaded(trusted, &mut session, &loaded).await?;
-                        ensure_dependencies_live(trusted, &mut session, &dependencies).await
+                            private_dependencies_for_loaded(&job_ctx, &mut session, &loaded)
+                                .await?;
+                        ensure_dependencies_live(&job_ctx, &mut session, &dependencies).await
                     }
                 };
                 if let Err(error) = admission {
@@ -2058,28 +2102,28 @@ impl ManagementDispatcher {
                     }
                     let mut job = record.into_unfinished_v2()?;
                     let at = now()?;
-                    if job_group_holds_rows(trusted, &mut session, &job).await? {
+                    if job_group_holds_rows(&job_ctx, &mut session, &job).await? {
                         let code = error_code(&error);
-                        return drain_for_closing(trusted, session, job, code, at).await;
+                        return drain_for_closing(&job_ctx, session, job, code, at).await;
                     }
                     job.state = ManagementJobState::Failed;
                     job.step = "failed".into();
                     job.error_code = Some(error_code(&error).into());
-                    put_management_job(&mut session, trusted, trusted.actor(), &mut job).await?;
+                    put_management_job(&mut session, &job_ctx, job_ctx.actor(), &mut job).await?;
                     session
-                        .audit(trusted, "management.job.admission_failed", &job.id)
+                        .audit(&job_ctx, "management.job.admission_failed", &job.id)
                         .await?;
                     session.commit().await?;
-                    return Ok((trusted.clone(), Claimed::Nothing));
+                    return Ok((job_ctx, Claimed::Nothing));
                 }
                 false
             };
             if pre_claim_opt_v1_blocked {
                 let mut job = record.into_unfinished_v2()?;
                 let at = now()?;
-                if job_group_holds_rows(trusted, &mut session, &job).await? {
+                if job_group_holds_rows(&job_ctx, &mut session, &job).await? {
                     return drain_for_closing(
-                        trusted,
+                        &job_ctx,
                         session,
                         job,
                         "optimization_backend_unconfigured",
@@ -2090,12 +2134,12 @@ impl ManagementDispatcher {
                 job.state = ManagementJobState::Blocked;
                 job.step = "optimization_backend_unconfigured".into();
                 job.error_code = Some("optimization_backend_unconfigured".into());
-                put_management_job(&mut session, trusted, trusted.actor(), &mut job).await?;
+                put_management_job(&mut session, &job_ctx, job_ctx.actor(), &mut job).await?;
                 session
-                    .audit(trusted, "management.job.finish", &job.id)
+                    .audit(&job_ctx, "management.job.finish", &job.id)
                     .await?;
                 session.commit().await?;
-                return Ok((trusted.clone(), Claimed::Nothing));
+                return Ok((job_ctx, Claimed::Nothing));
             }
             let mut job = record.into_unfinished_v2()?;
             // One trusted clock observation precedes every new timing write.
@@ -2146,12 +2190,12 @@ impl ManagementDispatcher {
                 .ok_or_else(|| Error::Invalid("management lease clock exceeds i64".into()))?;
             job.state = ManagementJobState::Running;
             job.step = "claimed".into();
-            put_management_job(&mut session, trusted, trusted.actor(), &mut job).await?;
+            put_management_job(&mut session, &job_ctx, job_ctx.actor(), &mut job).await?;
             session
-                .audit(trusted, "management.job.claim", &job.id)
+                .audit(&job_ctx, "management.job.claim", &job.id)
                 .await?;
             session.commit().await?;
-            return Ok((trusted.clone(), Claimed::Run(Box::new(job))));
+            return Ok((job_ctx, Claimed::Run(Box::new(job))));
         }
         Err(Error::Forbidden)
     }
@@ -2177,30 +2221,23 @@ impl ManagementDispatcher {
             Error::Internal => return Err(Error::Internal),
             _ => {}
         }
-        for context in self.trusted_contexts.iter() {
+        for namespace in self.recovery_namespaces.iter() {
+            let probe = recovery_probe_context(namespace)?;
             let mut session = self.store.session().await?;
-            let Some(row) = session.object_row(context, "job", job_id).await? else {
+            let Some(row) = session.object_row(&probe, "job", job_id).await? else {
                 session.commit().await?;
                 continue;
             };
             let record = evo_storage::decode_management_job(&row.body)?;
             let identity = record.identity();
-            if identity.owner_actor != context.actor() || identity.owner_role != context.role() {
-                session.commit().await?;
-                continue;
-            }
+            let job_ctx = reconstruct_persisted_job_context(namespace, &row, &identity, job_id)?;
             if is_terminal(identity.state) {
                 session.commit().await?;
                 return Ok(false);
             }
-            if row.owner != identity.owner_actor || row.id != identity.id {
-                return Err(Error::Conflict(
-                    "management job physical binding differs".into(),
-                ));
-            }
             // Error handling is a writer too: a rejected stable/private ID
             // must not escape through a diagnostic or a fresh Queued failure.
-            let record = load_job_record_in_session(context, &mut session, job_id).await?;
+            let record = load_job_record_in_session(&job_ctx, &mut session, job_id).await?;
             let mut job = record.into_unfinished_v2()?;
             let code = match error {
                 Error::Conflict(reason)
@@ -2221,7 +2258,7 @@ impl ManagementDispatcher {
                 let unclaimed =
                     job.generation == 0 && job.lease_token.is_none() && job.result.is_none();
                 if unclaimed {
-                    close = job_group_holds_rows(context, &mut session, &job).await?;
+                    close = job_group_holds_rows(&job_ctx, &mut session, &job).await?;
                 }
                 if unclaimed && !close {
                     job.state = ManagementJobState::Failed;
@@ -2232,9 +2269,9 @@ impl ManagementDispatcher {
                     job.state = ManagementJobState::Draining;
                 }
             }
-            put_management_job(&mut session, context, context.actor(), &mut job).await?;
+            put_management_job(&mut session, &job_ctx, job_ctx.actor(), &mut job).await?;
             session
-                .audit(context, "management.job.background_failed", &job.id)
+                .audit(&job_ctx, "management.job.background_failed", &job.id)
                 .await?;
             session.commit().await?;
             return Ok(close);
@@ -2253,6 +2290,27 @@ impl ManagementDispatcher {
             Err(Error::Forbidden)
         }
     }
+}
+
+fn recovery_probe_context(namespace: &str) -> Result<Context> {
+    Context::new(namespace, "management-recovery-scope", Role::Worker)
+}
+
+fn reconstruct_persisted_job_context(
+    namespace: &str,
+    row: &evo_storage::ObjectRowSnapshot,
+    identity: &evo_storage::ManagementJobIdentity<'_>,
+    expected_id: &str,
+) -> Result<Context> {
+    let mismatch = || {
+        Error::Conflict(format!(
+            "management job physical binding differs (namespace={namespace}, job_id={expected_id})"
+        ))
+    };
+    if row.owner != identity.owner_actor || identity.id != expected_id || row.id != expected_id {
+        return Err(mismatch());
+    }
+    Context::new(namespace, identity.owner_actor, identity.owner_role).map_err(|_| mismatch())
 }
 
 impl ParsedRequest {
@@ -15703,6 +15761,133 @@ print(json.dumps(result,sort_keys=True))
     }
 
     #[tokio::test]
+    async fn unconfigured_namespace_report_counts_database_read_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("unconf-read-err.sqlite3");
+        let store = Store::open(&path).await.unwrap();
+        let recovery_namespaces = BTreeSet::from(["configured-ns".to_owned()]);
+
+        // Persist one valid non-terminal job in a healthy unconfigured namespace.
+        let good_ctx = Context::new("unconf-good", "admin", Role::Admin).unwrap();
+        let mut good_job = ag129_unit_job(ManagementJobState::Queued);
+        good_job.id = stable_id("management-job", &good_ctx, "meta.start", "good-key");
+        good_job.request_key = "good-key".into();
+        good_job.private_input_ref =
+            stable_id("management-input", &good_ctx, "meta.start", "good-key");
+        let mut setup = store.session().await.unwrap();
+        setup
+            .put(&good_ctx, "job", &good_job.id, good_ctx.actor(), &good_job)
+            .await
+            .unwrap();
+        setup.commit().await.unwrap();
+
+        // 1. Per-namespace scan read error on "unconf-bad" (invalid UTF-8 bytes
+        //    in `owner` cause `scan_unconfigured_job_rows_by_namespace` to fail
+        //    row decoding while `object_namespaces_by_kind("job")` still succeeds
+        //    and sibling namespace "unconf-good" is still counted).
+        let pool = evo_storage::sqlx::SqlitePool::connect(&format!("sqlite://{}", path.display()))
+            .await
+            .unwrap();
+        evo_storage::sqlx::query(
+            "INSERT INTO objects (namespace, kind, id, owner, body)
+             VALUES ('unconf-bad', 'job', 'job-bad-owner', X'ff', ?)",
+        )
+        .bind(r#"{"id":"job-bad-owner","state":"queued"}"#)
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+
+        let per_ns_report = collect_unconfigured_namespace_job_report(&store, &recovery_namespaces)
+            .await
+            .expect("per-namespace read error must emit unconfigured-namespace report");
+        assert_eq!(
+            per_ns_report["event"],
+            "management_recovery_unconfigured_namespace_jobs"
+        );
+        assert_eq!(per_ns_report["total_non_terminal"], 1);
+        assert_eq!(per_ns_report["namespaces"]["unconf-good"]["queued"], 1);
+        assert!(per_ns_report["namespaces"].get("unconf-bad").is_none());
+        assert_eq!(per_ns_report["truncated"], false);
+        assert_eq!(per_ns_report["read_errors"], 1);
+        assert_eq!(per_ns_report["decode_errors"], 0);
+
+        // 2. Session-open error after store close also reports read_errors == 1.
+        store.close().await;
+        let closed_report = collect_unconfigured_namespace_job_report(&store, &recovery_namespaces)
+            .await
+            .expect("session open error must emit unconfigured-namespace report");
+        assert_eq!(closed_report["total_non_terminal"], 0);
+        assert_eq!(closed_report["truncated"], false);
+        assert_eq!(closed_report["read_errors"], 1);
+        assert_eq!(closed_report["decode_errors"], 0);
+    }
+
+    #[tokio::test]
+    async fn unconfigured_namespace_report_counts_duplicate_state_key_decode_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("unconf-dup-state-report.sqlite3");
+        let store = Store::open(&path).await.unwrap();
+        let recovery_namespaces = BTreeSet::from(["configured-ns".to_owned()]);
+
+        let dup_ctx = Context::new("unconf-dup", "admin", Role::Admin).unwrap();
+        let mut dup_job = ag129_unit_job(ManagementJobState::Running);
+        dup_job.id = stable_id("management-job", &dup_ctx, "meta.start", "dup-key");
+        dup_job.request_key = "dup-key".into();
+        dup_job.private_input_ref =
+            stable_id("management-input", &dup_ctx, "meta.start", "dup-key");
+        let dup_raw = serde_json::to_string(&dup_job).unwrap().replacen(
+            r#""state":"running""#,
+            r#""state":"succeeded","state":"running""#,
+            1,
+        );
+        assert!(dup_raw.contains(r#""state":"succeeded","state":"running""#));
+
+        let mut clean_job = ag129_unit_job(ManagementJobState::Succeeded);
+        clean_job.id = stable_id("management-job", &dup_ctx, "meta.start", "clean-key");
+        clean_job.request_key = "clean-key".into();
+        clean_job.private_input_ref =
+            stable_id("management-input", &dup_ctx, "meta.start", "clean-key");
+        let clean_raw = serde_json::to_string(&clean_job).unwrap();
+
+        let pool = evo_storage::sqlx::SqlitePool::connect(&format!("sqlite://{}", path.display()))
+            .await
+            .unwrap();
+        evo_storage::sqlx::query(
+            "INSERT INTO objects (namespace, kind, id, owner, body)
+             VALUES ('unconf-dup', 'job', ?, 'admin', ?)",
+        )
+        .bind(&dup_job.id)
+        .bind(&dup_raw)
+        .execute(&pool)
+        .await
+        .unwrap();
+        evo_storage::sqlx::query(
+            "INSERT INTO objects (namespace, kind, id, owner, body)
+             VALUES ('unconf-dup', 'job', ?, 'admin', ?)",
+        )
+        .bind(&clean_job.id)
+        .bind(&clean_raw)
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+
+        let report = collect_unconfigured_namespace_job_report(&store, &recovery_namespaces)
+            .await
+            .expect("duplicate state key row must emit decode_errors in report");
+        assert_eq!(
+            report["event"],
+            "management_recovery_unconfigured_namespace_jobs"
+        );
+        assert_eq!(report["total_non_terminal"], 0);
+        assert_eq!(report["truncated"], false);
+        assert_eq!(report["read_errors"], 0);
+        assert_eq!(report["decode_errors"], 1);
+        store.close().await;
+    }
+
+    #[tokio::test]
     async fn optimization_step_queues_in_accepted_at_claim_when_optimization_slot_busy_and_runs_after_release()
      {
         use crate::broker::{
@@ -16680,6 +16865,107 @@ print(json.dumps(result,sort_keys=True))
         }
         s.commit().await.unwrap();
         store.close().await;
+    }
+}
+
+const UNCONFIGURED_NAMESPACE_SCAN_LIMIT: usize = 10_000;
+
+async fn collect_unconfigured_namespace_job_report(
+    store: &Store,
+    recovery_namespaces: &BTreeSet<String>,
+) -> Option<Value> {
+    let mut by_namespace: BTreeMap<String, BTreeMap<&'static str, usize>> = BTreeMap::new();
+    let mut total_non_terminal = 0_usize;
+    let mut truncated = false;
+    let mut read_errors = 0_usize;
+    let mut decode_errors = 0_usize;
+
+    match store.session().await {
+        Err(_) => {
+            read_errors += 1;
+        }
+        Ok(mut session) => {
+            match session.object_namespaces_by_kind("job").await {
+                Err(_) => {
+                    read_errors += 1;
+                }
+                Ok(namespaces) => {
+                    for namespace in namespaces {
+                        if recovery_namespaces.contains(&namespace) {
+                            continue;
+                        }
+                        let mut counts: BTreeMap<&'static str, usize> = BTreeMap::new();
+                        match session
+                            .scan_unconfigured_job_rows_by_namespace(
+                                &namespace,
+                                UNCONFIGURED_NAMESPACE_SCAN_LIMIT,
+                                |_priority, row| {
+                                    match evo_storage::decode_management_job_for_recovery(
+                                        &row.id, &row.body,
+                                    ) {
+                                        Err(_) => {
+                                            decode_errors += 1;
+                                        }
+                                        Ok(None) => {}
+                                        Ok(Some(record)) => {
+                                            let identity = record.identity();
+                                            if reconstruct_persisted_job_context(
+                                                &namespace, &row, &identity, &row.id,
+                                            )
+                                            .is_err()
+                                            {
+                                                decode_errors += 1;
+                                                return Ok(());
+                                            }
+                                            let state = identity.state;
+                                            if is_terminal(state) {
+                                                return Ok(());
+                                            }
+                                            let state_label = match state {
+                                                ManagementJobState::Queued => "queued",
+                                                ManagementJobState::Running => "running",
+                                                ManagementJobState::Draining => "draining",
+                                                _ => return Ok(()),
+                                            };
+                                            *counts.entry(state_label).or_insert(0) += 1;
+                                            total_non_terminal += 1;
+                                        }
+                                    }
+                                    Ok(())
+                                },
+                            )
+                            .await
+                        {
+                            Ok(ns_truncated) => {
+                                if ns_truncated {
+                                    truncated = true;
+                                }
+                            }
+                            Err(_) => {
+                                read_errors += 1;
+                            }
+                        }
+                        if !counts.is_empty() {
+                            by_namespace.insert(namespace, counts);
+                        }
+                    }
+                }
+            }
+            let _ = session.commit().await;
+        }
+    }
+
+    if total_non_terminal > 0 || truncated || read_errors > 0 || decode_errors > 0 {
+        Some(serde_json::json!({
+            "event": "management_recovery_unconfigured_namespace_jobs",
+            "total_non_terminal": total_non_terminal,
+            "namespaces": by_namespace,
+            "truncated": truncated,
+            "read_errors": read_errors,
+            "decode_errors": decode_errors,
+        }))
+    } else {
+        None
     }
 }
 

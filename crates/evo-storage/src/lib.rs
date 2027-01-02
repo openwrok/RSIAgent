@@ -6835,12 +6835,25 @@ impl Session {
         Ok(count.max(0) as u64)
     }
 
-    /// Read a bounded page without truncating the collection. Keep this Session
-    /// open and use the last rowid as the next cursor until an empty page.
-    /// Namespace and kind are always SQL predicates, including the first page.
-    pub async fn object_rows_page(
+    /// Distinct namespaces storing at least one object of `kind`, ordered
+    /// ascending (`plan2:AM-22`, `plan2:MT-12`).
+    pub async fn object_namespaces_by_kind(&mut self, kind: &str) -> Result<Vec<String>> {
+        sqlx::query_scalar(
+            "SELECT DISTINCT namespace FROM objects WHERE kind=? ORDER BY namespace ASC",
+        )
+        .bind(kind)
+        .fetch_all(&mut *self.tx)
+        .await
+        .map_err(internal)
+    }
+
+    /// Read a bounded page without truncating the collection for an explicit
+    /// namespace string. Keep this Session open and use the last rowid as the
+    /// next cursor until an empty page. Namespace and kind are always SQL
+    /// predicates, including the first page.
+    pub async fn object_rows_page_by_namespace(
         &mut self,
-        ctx: &Context,
+        namespace: &str,
         kind: &str,
         after_rowid: Option<i64>,
     ) -> Result<Vec<ObjectRowSnapshot>> {
@@ -6849,7 +6862,7 @@ impl Session {
              WHERE namespace=? AND kind=? AND (? IS NULL OR rowid>?)
              ORDER BY rowid LIMIT 64",
         )
-        .bind(ctx.namespace())
+        .bind(namespace)
         .bind(kind)
         .bind(after_rowid)
         .bind(after_rowid)
@@ -6866,6 +6879,110 @@ impl Session {
                 })
             })
             .collect()
+    }
+
+    /// Streams up to `limit` job rows in `namespace` in a single priority-ordered
+    /// SQL query (`priority ASC, rowid DESC`, `LIMIT limit + 1`) for unconfigured-
+    /// namespace recovery diagnostics (`plan2:AM-22`, `plan2:MT-12`).
+    ///
+    /// Rows that are not valid JSON objects with a single strictly terminal `state`
+    /// (`succeeded`, `failed`, `cancelled`, `blocked`) receive `priority = 0`
+    /// ahead of clean terminal rows (`priority = 1`), ordered newest-first
+    /// (`rowid DESC`). The temporary sort orders only `(priority, rowid)` and
+    /// joins back to `objects` by `rowid` to fetch bodies for the bounded window.
+    /// Each row up to `limit` is passed directly to `on_row` without buffering all
+    /// bodies in memory; returns `Ok(true)` when more than `limit` rows exist
+    /// (`truncated`).
+    pub async fn scan_unconfigured_job_rows_by_namespace<F>(
+        &mut self,
+        namespace: &str,
+        limit: usize,
+        mut on_row: F,
+    ) -> Result<bool>
+    where
+        F: FnMut(i64, ObjectRowSnapshot) -> Result<()> + Send,
+    {
+        let query_limit = i64::try_from(limit.checked_add(1).ok_or(Error::Internal)?)
+            .map_err(|_| Error::Internal)?;
+        let mut seen = 0_usize;
+        let mut truncated = false;
+        let mut callback_error: Option<Error> = None;
+        let result = sqlx::query(
+            "WITH top_rows AS MATERIALIZED (
+                 SELECT
+                     ranked_src.rowid AS row_id,
+                     CASE
+                         WHEN json_valid(ranked_src.body)
+                          AND json_type(ranked_src.body) = 'object'
+                          AND json_extract(ranked_src.body, '$.state') IN (
+                              'succeeded', 'failed', 'cancelled', 'blocked'
+                          )
+                          AND NOT EXISTS (
+                              SELECT 1 FROM json_each(ranked_src.body) m
+                              WHERE m.key = 'state'
+                              LIMIT 1 OFFSET 1
+                          )
+                         THEN 1
+                         ELSE 0
+                     END AS priority
+                 FROM objects AS ranked_src
+                 WHERE ranked_src.namespace = ? AND ranked_src.kind = 'job'
+                 ORDER BY priority ASC, ranked_src.rowid DESC
+                 LIMIT ?
+             )
+             SELECT
+                 top_rows.priority AS priority,
+                 o.rowid AS rowid,
+                 o.id AS id,
+                 o.owner AS owner,
+                 o.body AS body
+             FROM top_rows
+             JOIN objects AS o ON o.rowid = top_rows.row_id
+             ORDER BY top_rows.priority ASC, top_rows.row_id DESC",
+        )
+        .bind(namespace)
+        .bind(query_limit)
+        .try_map(|row: sqlx::sqlite::SqliteRow| {
+            if seen >= limit {
+                truncated = true;
+                return Ok(());
+            }
+            seen += 1;
+            let priority: i64 = row.try_get("priority")?;
+            let snapshot = ObjectRowSnapshot {
+                rowid: row.try_get("rowid")?,
+                id: row.try_get("id")?,
+                owner: row.try_get("owner")?,
+                body: row.try_get("body")?,
+            };
+            if let Err(error) = on_row(priority, snapshot) {
+                callback_error = Some(error);
+                return Err(sqlx::Error::Protocol(
+                    "unconfigured namespace row callback aborted".into(),
+                ));
+            }
+            Ok(())
+        })
+        .fetch_all(&mut *self.tx)
+        .await;
+        if let Some(error) = callback_error {
+            return Err(error);
+        }
+        result.map_err(internal)?;
+        Ok(truncated)
+    }
+
+    /// Read a bounded page without truncating the collection. Keep this Session
+    /// open and use the last rowid as the next cursor until an empty page.
+    /// Namespace and kind are always SQL predicates, including the first page.
+    pub async fn object_rows_page(
+        &mut self,
+        ctx: &Context,
+        kind: &str,
+        after_rowid: Option<i64>,
+    ) -> Result<Vec<ObjectRowSnapshot>> {
+        self.object_rows_page_by_namespace(ctx.namespace(), kind, after_rowid)
+            .await
     }
 
     /// The physical identity and untouched body at one exact object key.
@@ -13711,5 +13828,62 @@ mod q03_publication_tests {
                 .unwrap()
         );
         reopened.close().await;
+    }
+}
+
+#[cfg(test)]
+mod unconfigured_namespace_scan_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn scan_unconfigured_prioritizes_duplicate_state_key_ahead_of_newer_terminal_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("unconf-dup-state.sqlite3");
+        let store = Store::open(&db).await.unwrap();
+
+        let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", db.display()))
+            .await
+            .unwrap();
+        // Older row with duplicate `"state"` keys: SQLite's `json_extract` sees the
+        // first `'succeeded'` value, while the `NOT EXISTS` guard must assign
+        // priority 0 so malformed/non-terminal duplicate-key rows are never hidden
+        // behind newer clean terminal rows when the scan window is bounded.
+        sqlx::query(
+            "INSERT INTO objects (namespace, kind, id, owner, body)
+             VALUES ('unconf-dup', 'job', 'job-dup', 'admin', ?)",
+        )
+        .bind(r#"{"id":"job-dup","state":"succeeded","state":"running"}"#)
+        .execute(&pool)
+        .await
+        .unwrap();
+        // Newer clean terminal row with higher rowid.
+        sqlx::query(
+            "INSERT INTO objects (namespace, kind, id, owner, body)
+             VALUES ('unconf-dup', 'job', 'job-clean', 'admin', ?)",
+        )
+        .bind(r#"{"id":"job-clean","state":"succeeded"}"#)
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+
+        let mut session = store.session().await.unwrap();
+        let mut seen = Vec::new();
+        let truncated = session
+            .scan_unconfigured_job_rows_by_namespace("unconf-dup", 1, |priority, row| {
+                seen.push((priority, row.id));
+                Ok(())
+            })
+            .await
+            .unwrap();
+        session.commit().await.unwrap();
+
+        assert!(truncated, "two rows with limit=1 must report truncated");
+        assert_eq!(
+            seen,
+            vec![(0, "job-dup".to_owned())],
+            "duplicate state key must sort at priority 0 ahead of newer terminal row"
+        );
+        store.close().await;
     }
 }
