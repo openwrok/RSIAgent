@@ -1011,6 +1011,11 @@ def validate_outcome_row(
         if bpid is not None and (type(bpid) is not int or bpid <= 0):
             errors.append("backend_pid must be a positive integer or null")
 
+    if "endpoint_class" in row:
+        ec = row["endpoint_class"]
+        if ec not in ("loopback", "non_loopback"):
+            errors.append(f"invalid endpoint_class: {ec!r}")
+
     if level in ("l1", "l2", "l1l2"):
         cid = row["candidate_id"]
         if cid is not None and type(cid) is not str:
@@ -2838,6 +2843,7 @@ class TwoArmRunner:
         metrics: Mapping[str, Any] | None,
         kernel_binary_sha256: str | None = None,
         backend_pid: int | None = None,
+        endpoint_class: str | None = None,
     ) -> dict[str, Any]:
         if invalid_reason:
             y = None
@@ -2901,6 +2907,8 @@ class TwoArmRunner:
                 else (self.kernel_handle.binary_sha256 if self.kernel_handle is not None else None)
             )
             row["backend_pid"] = backend_pid
+        if endpoint_class is not None:
+            row["endpoint_class"] = endpoint_class
         schema_level = "gate0" if self.level == "gate0" else self.level
         errs = validate_outcome_row(row, level=schema_level)
         if errs:
@@ -3279,6 +3287,11 @@ class TwoArmRunner:
                     propagating_exc._latency_ms = cumulative_exec_ms  # type: ignore[attr-defined]
                     propagating_exc._backend_pid = attempt_backend_pid  # type: ignore[attr-defined]
                     propagating_exc._kernel_binary_sha256 = attempt_kernel_sha256  # type: ignore[attr-defined]
+                    propagating_exc._endpoint_class = (  # type: ignore[attr-defined]
+                        "loopback"
+                        if getattr(proxy, "upstream_is_loopback", None) is True
+                        else None
+                    )
                 except Exception:
                     pass
 
@@ -3337,6 +3350,11 @@ class TwoArmRunner:
             metrics=metrics_final,
             kernel_binary_sha256=attempt_kernel_sha256,
             backend_pid=attempt_backend_pid,
+            endpoint_class=(
+                "loopback"
+                if getattr(proxy, "upstream_is_loopback", None) is True
+                else None
+            ),
         )
         return row, transcript_hashes, budget_stopped
 
@@ -4136,6 +4154,15 @@ class TwoArmRunner:
                             metrics=settled_m,
                             kernel_binary_sha256=exc_ksha,
                             backend_pid=exc_bpid,
+                            endpoint_class=getattr(
+                                exc,
+                                "_endpoint_class",
+                                (
+                                    "loopback"
+                                    if getattr(self.proxy_factory, "upstream_is_loopback", None) is True
+                                    else None
+                                ),
+                            ),
                         )
                         final_hashes = []
                         cleanup_halted = True
@@ -4193,6 +4220,15 @@ class TwoArmRunner:
                                 metrics=settled_m,
                                 kernel_binary_sha256=exc_ksha,
                                 backend_pid=exc_bpid,
+                                endpoint_class=getattr(
+                                    exc,
+                                    "_endpoint_class",
+                                    (
+                                        "loopback"
+                                        if getattr(self.proxy_factory, "upstream_is_loopback", None) is True
+                                        else None
+                                    ),
+                                ),
                             )
                             final_hashes = []
                             break
@@ -4266,6 +4302,11 @@ class TwoArmRunner:
                     all_arms_completed=(stopped_reason is None),
                     expected_outcome_count=len(plan),
                 )
+            if (
+                getattr(self.proxy_factory, "upstream_is_loopback", None) is True
+                or any(r.get("endpoint_class") == "loopback" for r in outcomes)
+            ):
+                summary_out["endpoint_class"] = "loopback"
             return summary_out
         finally:
             self._release_outcomes_dir_lock(lock_fd, lock_key)
