@@ -285,7 +285,8 @@ REVIEWED_STEPS = {
         'ec4df22d439ddaa8b5ec35ee753434bd5baa5a8a10df33865f8d507c93c63026',
         '0d1c84a7e2650ac0d782ad3ea6e0e821d5e3c1469de85f7c347519dde2e5a129',
         '3d446a5256f1df06768e9ff1f4532028ec3afccad47c97387049faa68d104ae0',
-        'b97cd1e99a645c8641c2bac5281ad821e920553107deeda21b372c6961b62e46',
+        '9c8d64e70263fec116e477446386d8f337868cd06e53dd6b6336f9bc94b0847a',
+        'f89a0c345233efbbb7e482c021b23fe3f51a391190ad6dc5c29abf7d4ec0ef98',
         'fc5a7074a7f127d88a251e9c3821823eb8aa7b427e33c5ae59dcb4832a3d9d66',
         'fe9e90b15475f62728b9ded46643f6268cc88363cb07ec7933a5712ea38c6a07',
     )),
@@ -342,7 +343,8 @@ REQUIRED_CI_GATES = (
     ('Budget history check', 'b087b32c01c05b97f951b987bbfd7ee09daeb1cab8b391f40da3ff30c0f971ee'),
     ('Release debug flags', '0541ba19864ef9b7a1599ede7bb6577ab5869748039e3b9278825253982b14c0'),
     ('LC-02a live bwrap real backend smoke', 'cfc0311a1d213c1cd95f1b9c4ec1316f95ee75e0590a72d623ed7c7891ffd3eb'),
-    ('Quality gate', 'b97cd1e99a645c8641c2bac5281ad821e920553107deeda21b372c6961b62e46'),
+    ('LC-02a live bwrap v1.0.1 kernel tag smoke', '9c8d64e70263fec116e477446386d8f337868cd06e53dd6b6336f9bc94b0847a'),
+    ('Quality gate', 'f89a0c345233efbbb7e482c021b23fe3f51a391190ad6dc5c29abf7d4ec0ef98'),
 )
 
 # Only ci.yml verifies git ancestry, so only its first step fetches full history,
