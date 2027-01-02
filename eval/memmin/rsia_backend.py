@@ -12,6 +12,7 @@ import atexit
 import contextlib
 import ctypes
 import errno
+import fcntl
 import hashlib
 import hmac
 import json
@@ -95,15 +96,39 @@ _PROCESS_KERNEL_HANDLE_SECRET = secrets.token_bytes(32)
 _ELF_MAGIC = b"\x7fELF"
 KERNEL_ATTEMPT_RECORD_NAME = "kernel_attempt.json"
 KERNEL_ATTEMPT_RECORD_SCHEMA = "rsia.kernel_attempt_record.v1"
+KERNEL_STAGE_DIR_PREFIX = "rsia-verified-kernel-"
+_STAGE_OWNER_LOCK_NAME = ".owner.lock"
 _PR_SET_PDEATHSIG = 1
 _SOCKET_INODE_RE = re.compile(r"\Asocket:\[(\d+)\]\Z")
 _RLOCK_TYPE = type(threading.RLock())
 _ACTIVE_HANDLES_LOCK = threading.Lock()
 _ACTIVE_KERNEL_HANDLES: set[Any] = set()
+_ACTIVE_PREFLIGHT_RESOURCES: set[Any] = set()
 _SIGNAL_CLEANUP_LOCK = threading.Lock()
 _SIGNAL_CLEANUP_IN_PROGRESS = False
 _LIBC_PRCTL_CACHE: Any = None
 _LIBC_PRCTL_LOADED = False
+
+
+class _ActivePreflightResource:
+    """In-flight preflight staging/serve resources tracked for deterministic signal cleanup."""
+
+    __slots__ = ("stage_dir", "staged_fd", "stage_lock_fd", "serve_proc", "tmp_dir")
+
+    def __init__(
+        self,
+        *,
+        stage_dir: Path | None = None,
+        staged_fd: int | None = None,
+        stage_lock_fd: int | None = None,
+        serve_proc: Any | None = None,
+        tmp_dir: Path | None = None,
+    ) -> None:
+        self.stage_dir = stage_dir
+        self.staged_fd = staged_fd
+        self.stage_lock_fd = stage_lock_fd
+        self.serve_proc = serve_proc
+        self.tmp_dir = tmp_dir
 
 # Strictly allowlisted host keys passed to `cargo build` when compiling the
 # pinned rsia-v1.0.1-kernel tag in a clean detached worktree. Never inherit
@@ -1618,14 +1643,29 @@ def persist_kernel_attempt_record(
     *,
     arm_run_id: str,
     kernel_binary_sha256: str,
+    ledger_instance_id: str | None = None,
+    attempt_nonce: str | None = None,
 ) -> Path:
-    """Durably persist `{arm_run_id, kernel_binary_sha256}` with fsync BEFORE spawning backend."""
+    """Atomically persist `kernel_attempt.json` via temp file + fsync + os.replace BEFORE spawning backend."""
     if type(arm_run_id) is not str or not arm_run_id:
         raise PaidKernelIdentityError("kernel attempt record requires non-empty arm_run_id")
     if not _is_sha256_hex(kernel_binary_sha256):
         raise PaidKernelIdentityError(
             "kernel attempt record requires 64-hex lowercase kernel_binary_sha256"
         )
+    if (ledger_instance_id is None) != (attempt_nonce is None):
+        raise PaidKernelIdentityError(
+            "kernel attempt record requires both ledger_instance_id and attempt_nonce together"
+        )
+    if ledger_instance_id is not None:
+        if not _is_sha256_hex(ledger_instance_id):
+            raise PaidKernelIdentityError(
+                "kernel attempt record requires 64-hex lowercase ledger_instance_id"
+            )
+        if not _is_sha256_hex(attempt_nonce):
+            raise PaidKernelIdentityError(
+                "kernel attempt record requires 64-hex lowercase attempt_nonce"
+            )
     inst_dir = Path(instance_dir)
     try:
         dir_st = os.lstat(inst_dir)
@@ -1638,24 +1678,35 @@ def persist_kernel_attempt_record(
             f"kernel attempt record instance_dir is not a real directory: {inst_dir}"
         )
     rec_path = inst_dir / KERNEL_ATTEMPT_RECORD_NAME
+    if os.path.lexists(rec_path):
+        raise PaidKernelIdentityError(
+            f"kernel attempt record already exists at {rec_path}; refusing to overwrite"
+        )
+    doc: dict[str, str] = {
+        "schema": KERNEL_ATTEMPT_RECORD_SCHEMA,
+        "arm_run_id": arm_run_id,
+        "kernel_binary_sha256": kernel_binary_sha256,
+    }
+    if ledger_instance_id is not None and attempt_nonce is not None:
+        doc["ledger_instance_id"] = ledger_instance_id
+        doc["attempt_nonce"] = attempt_nonce
     payload = (
         json.dumps(
-            {
-                "schema": KERNEL_ATTEMPT_RECORD_SCHEMA,
-                "arm_run_id": arm_run_id,
-                "kernel_binary_sha256": kernel_binary_sha256,
-            },
+            doc,
             sort_keys=True,
             separators=(",", ":"),
         )
         + "\n"
     ).encode("utf-8")
+    tmp_path = inst_dir / f".{KERNEL_ATTEMPT_RECORD_NAME}.{os.getpid()}.{secrets.token_hex(8)}.tmp"
+    created_tmp = False
     try:
         fd = os.open(
-            os.fsencode(str(rec_path)),
+            os.fsencode(str(tmp_path)),
             os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
             0o600,
         )
+        created_tmp = True
         try:
             view = memoryview(payload)
             written = 0
@@ -1667,9 +1718,27 @@ def persist_kernel_attempt_record(
             os.fsync(fd)
         finally:
             os.close(fd)
+        if os.path.lexists(rec_path):
+            raise PaidKernelIdentityError(
+                f"kernel attempt record already exists at {rec_path}; refusing to overwrite"
+            )
+        os.replace(tmp_path, rec_path)
+        created_tmp = False
         _fsync_dir(inst_dir)
         _fsync_dir(inst_dir.parent)
+    except PaidKernelIdentityError:
+        if created_tmp:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
     except OSError as exc:
+        if created_tmp:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
         raise PaidKernelIdentityError(
             f"failed to persist durable kernel attempt record at {rec_path}: {exc}"
         ) from exc
@@ -1680,10 +1749,27 @@ def read_kernel_attempt_record_strict(
     instance_dir: Path,
     *,
     expected_arm_run_id: str,
+    expected_ledger_instance_id: str | None = None,
+    expected_attempt_nonce: str | None = None,
+    require_ledger_binding: bool = False,
 ) -> str:
     """Strictly read and validate `<instance_dir>/kernel_attempt.json`, returning 64-hex digest."""
     if type(expected_arm_run_id) is not str or not expected_arm_run_id:
         raise PaidKernelIdentityError("expected_arm_run_id must be a non-empty string")
+    enforce_binding = bool(
+        require_ledger_binding
+        or expected_ledger_instance_id is not None
+        or expected_attempt_nonce is not None
+    )
+    if enforce_binding:
+        if not _is_sha256_hex(expected_ledger_instance_id):
+            raise PaidKernelIdentityError(
+                "expected_ledger_instance_id must be a 64-hex lowercase string when ledger binding is verified"
+            )
+        if not _is_sha256_hex(expected_attempt_nonce):
+            raise PaidKernelIdentityError(
+                "expected_attempt_nonce must be a 64-hex lowercase string when ledger binding is verified"
+            )
     inst_dir = Path(instance_dir)
     try:
         dir_st = os.lstat(inst_dir)
@@ -1745,6 +1831,33 @@ def read_kernel_attempt_record_strict(
         raise PaidKernelIdentityError(
             f"prior attempt kernel digest record has invalid kernel_binary_sha256: {digest!r}"
         )
+    rec_led_id = doc.get("ledger_instance_id")
+    rec_nonce = doc.get("attempt_nonce")
+    if ("ledger_instance_id" in doc) != ("attempt_nonce" in doc):
+        raise PaidKernelIdentityError(
+            f"prior attempt kernel digest record has incomplete ledger binding fields: {rec_path}"
+        )
+    if "ledger_instance_id" in doc:
+        if not _is_sha256_hex(rec_led_id) or not _is_sha256_hex(rec_nonce):
+            raise PaidKernelIdentityError(
+                f"prior attempt kernel digest record has malformed ledger_instance_id or attempt_nonce: {rec_path}"
+            )
+    if enforce_binding:
+        assert expected_ledger_instance_id is not None and expected_attempt_nonce is not None
+        if not _is_sha256_hex(rec_led_id) or not hmac.compare_digest(
+            rec_led_id, expected_ledger_instance_id
+        ):
+            raise PaidKernelIdentityError(
+                f"prior attempt kernel digest record ledger_instance_id ({rec_led_id!r}) "
+                f"does not match dispatch ledger ({expected_ledger_instance_id!r})"
+            )
+        if not _is_sha256_hex(rec_nonce) or not hmac.compare_digest(
+            rec_nonce, expected_attempt_nonce
+        ):
+            raise PaidKernelIdentityError(
+                f"prior attempt kernel digest record attempt_nonce ({rec_nonce!r}) "
+                "does not match dispatch ledger binding"
+            )
     return digest
 
 
@@ -1952,9 +2065,21 @@ def _run_from_exec_fd(
     )
     try:
         out, err = proc.communicate(input=input_bytes, timeout=timeout_secs)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.wait(timeout=5.0)
+    except BaseException:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=5.0)
+        except Exception:
+            pass
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
         raise
     return int(proc.returncode), out, err
 
@@ -2214,7 +2339,8 @@ def _unlock_and_remove_stage_dir(stage_dir: Path | None) -> None:
     try:
         for child in stage_dir.iterdir():
             try:
-                os.chmod(child, 0o700)
+                if not child.is_symlink():
+                    os.chmod(child, 0o700)
             except OSError:
                 pass
     except OSError:
@@ -2225,12 +2351,96 @@ def _unlock_and_remove_stage_dir(stage_dir: Path | None) -> None:
 _COPY_CHUNK_BYTES = 65536
 
 
+def cleanup_stale_kernel_stage_dirs(parent_dir: Path | None = None) -> list[Path]:
+    """Safely remove orphaned private staging dirs from dead processes (e.g. after SIGKILL).
+
+    Never follows symlinks, never touches other users' directories, and never
+    removes a staging directory held by any live process (verified both via
+    in-process active registries and non-blocking exclusive `fcntl.flock` on
+    `.owner.lock`).
+    """
+    base = Path(tempfile.gettempdir()) if parent_dir is None else Path(parent_dir)
+    try:
+        base_resolved = base.resolve()
+        entries = list(base_resolved.iterdir())
+    except OSError:
+        return []
+
+    active_realpaths: set[str] = set()
+    with _ACTIVE_HANDLES_LOCK:
+        for h in _ACTIVE_KERNEL_HANDLES:
+            try:
+                if type(h) is VerifiedKernelHandle:
+                    sd = object.__getattribute__(h, "_stage_dir")
+                    if isinstance(sd, Path):
+                        active_realpaths.add(os.path.realpath(str(sd)))
+            except Exception:
+                pass
+        for pr in _ACTIVE_PREFLIGHT_RESOURCES:
+            try:
+                sd = pr.stage_dir
+                if isinstance(sd, Path):
+                    active_realpaths.add(os.path.realpath(str(sd)))
+            except Exception:
+                pass
+
+    my_euid = os.geteuid()
+    removed: list[Path] = []
+    for cand in entries:
+        if not cand.name.startswith(KERNEL_STAGE_DIR_PREFIX):
+            continue
+        try:
+            st = os.lstat(cand)
+        except OSError:
+            continue
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode) or st.st_uid != my_euid:
+            continue
+        if os.path.realpath(str(cand)) in active_realpaths:
+            continue
+        lock_path = cand / _STAGE_OWNER_LOCK_NAME
+        lock_fd = -1
+        try:
+            lock_fd = os.open(
+                os.fsencode(str(lock_path)),
+                os.O_RDWR | getattr(os, "O_NOFOLLOW", 0),
+            )
+            lst = os.fstat(lock_fd)
+            if not stat.S_ISREG(lst.st_mode) or lst.st_uid != my_euid:
+                continue
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                continue
+            # Re-verify directory identity while holding exclusive flock.
+            st2 = os.lstat(cand)
+            if (
+                stat.S_ISLNK(st2.st_mode)
+                or not stat.S_ISDIR(st2.st_mode)
+                or st2.st_uid != my_euid
+                or int(st2.st_dev) != int(st.st_dev)
+                or int(st2.st_ino) != int(st.st_ino)
+            ):
+                continue
+            _unlock_and_remove_stage_dir(cand)
+            if not os.path.lexists(cand):
+                removed.append(cand)
+        except OSError:
+            continue
+        finally:
+            if lock_fd >= 0:
+                try:
+                    os.close(lock_fd)
+                except OSError:
+                    pass
+    return removed
+
+
 def _copy_and_hash_binary_from_single_fd(
     binary_path: Path,
     *,
     forbidden_roots: Sequence[Path] = (),
-) -> tuple[Path, Path, int, str, int, int]:
-    """Open `binary_path` once (O_NOFOLLOW), copy into a private 0700 dir / 0500 file owned by euid, and keep an open O_RDONLY fd.
+) -> tuple[Path, Path, int, str, int, int, int]:
+    """Open `binary_path` once (O_NOFOLLOW), copy into a private 0700 dir / 0500 file owned by euid, acquire exclusive `.owner.lock`, and keep open fds.
 
     Detects in-place modifications during the copy via pre/post `os.fstat(src_fd)`
     size/timestamp/inode verification in addition to streaming SHA-256. Refuses if
@@ -2248,6 +2458,7 @@ def _copy_and_hash_binary_from_single_fd(
 
     stage_dir: Path | None = None
     staged_fd: int | None = None
+    stage_lock_fd: int | None = None
     try:
         before_st = os.fstat(src_fd)
         if not stat.S_ISREG(before_st.st_mode):
@@ -2263,7 +2474,7 @@ def _copy_and_hash_binary_from_single_fd(
                 f"paid evaluation refused: rsia_binary is empty: {binary_path}"
             )
 
-        stage_dir = Path(tempfile.mkdtemp(prefix="rsia-verified-kernel-")).resolve()
+        stage_dir = Path(tempfile.mkdtemp(prefix=KERNEL_STAGE_DIR_PREFIX)).resolve()
         os.chmod(stage_dir, 0o700)
         dir_st = os.lstat(stage_dir)
         if (
@@ -2281,6 +2492,16 @@ def _copy_and_hash_binary_from_single_fd(
                     f"paid evaluation refused: private staging directory ({stage_dir}) "
                     f"overlaps forbidden root ({forb})"
                 )
+
+        lock_path = stage_dir / _STAGE_OWNER_LOCK_NAME
+        stage_lock_fd = os.open(
+            os.fsencode(str(lock_path)),
+            os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+        )
+        fcntl.flock(stage_lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        os.write(stage_lock_fd, f"{os.getpid()}\n".encode("ascii"))
+        os.fsync(stage_lock_fd)
 
         staged_bin = stage_dir / "rsia"
         dst_fd = os.open(
@@ -2357,6 +2578,7 @@ def _copy_and_hash_binary_from_single_fd(
             copied_sha256,
             int(dst_st.st_dev),
             int(dst_st.st_ino),
+            stage_lock_fd,
         )
     except PaidKernelIdentityError:
         if staged_fd is not None:
@@ -2365,6 +2587,11 @@ def _copy_and_hash_binary_from_single_fd(
             except OSError:
                 pass
         _unlock_and_remove_stage_dir(stage_dir)
+        if stage_lock_fd is not None:
+            try:
+                os.close(stage_lock_fd)
+            except OSError:
+                pass
         raise
     except OSError as exc:
         if staged_fd is not None:
@@ -2373,6 +2600,11 @@ def _copy_and_hash_binary_from_single_fd(
             except OSError:
                 pass
         _unlock_and_remove_stage_dir(stage_dir)
+        if stage_lock_fd is not None:
+            try:
+                os.close(stage_lock_fd)
+            except OSError:
+                pass
         raise PaidKernelIdentityError(
             f"paid evaluation refused: failed to stage verified kernel binary: {exc}"
         ) from exc
@@ -2639,9 +2871,47 @@ def _get_handle_lock(handle: Any) -> Any:
 
 
 def cleanup_all_active_kernel_handles() -> None:
-    """Stop every live managed backend/surrogate and remove every private staging directory."""
+    """Stop every live managed/preflight backend and remove every active private staging directory."""
     with _ACTIVE_HANDLES_LOCK:
         handles = list(_ACTIVE_KERNEL_HANDLES)
+        preflights = list(_ACTIVE_PREFLIGHT_RESOURCES)
+        _ACTIVE_PREFLIGHT_RESOURCES.clear()
+    for pr in preflights:
+        srv = pr.serve_proc
+        pr.serve_proc = None
+        if srv is not None:
+            try:
+                srv.close()
+            except Exception:
+                pass
+        fd = pr.staged_fd
+        pr.staged_fd = None
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        sd = pr.stage_dir
+        pr.stage_dir = None
+        if sd is not None:
+            try:
+                _unlock_and_remove_stage_dir(sd)
+            except Exception:
+                pass
+        td = pr.tmp_dir
+        pr.tmp_dir = None
+        if td is not None:
+            try:
+                shutil.rmtree(td, ignore_errors=True)
+            except Exception:
+                pass
+        lfd = pr.stage_lock_fd
+        pr.stage_lock_fd = None
+        if lfd is not None:
+            try:
+                os.close(lfd)
+            except OSError:
+                pass
     for h in handles:
         try:
             if type(h) is VerifiedKernelHandle:
@@ -2655,14 +2925,14 @@ atexit.register(cleanup_all_active_kernel_handles)
 
 @contextlib.contextmanager
 def install_kernel_handle_signal_cleanup() -> Iterator[None]:
-    """Install main-thread SIGTERM/SIGINT handlers that close all active VerifiedKernelHandles."""
+    """Install main-thread SIGTERM/SIGINT handlers that clean up active/preflight resources and chain prior handlers."""
     if threading.current_thread() is not threading.main_thread():
         yield
         return
 
     prev_handlers: dict[int, Any] = {}
 
-    def _handle_termination_signal(signum: int, _frame: Any) -> None:
+    def _handle_termination_signal(signum: int, frame: Any) -> None:
         global _SIGNAL_CLEANUP_IN_PROGRESS
         with _SIGNAL_CLEANUP_LOCK:
             if _SIGNAL_CLEANUP_IN_PROGRESS:
@@ -2673,11 +2943,18 @@ def install_kernel_handle_signal_cleanup() -> Iterator[None]:
         finally:
             with _SIGNAL_CLEANUP_LOCK:
                 _SIGNAL_CLEANUP_IN_PROGRESS = False
+        prev = prev_handlers.get(int(signum))
+        if callable(prev):
+            prev(signum, frame)
+            return
         raise SystemExit(128 + int(signum))
 
     for sig in (signal.SIGTERM, signal.SIGINT):
         try:
-            prev_handlers[int(sig)] = signal.getsignal(sig)
+            prev = signal.getsignal(sig)
+            if prev == signal.SIG_IGN:
+                continue
+            prev_handlers[int(sig)] = prev
             signal.signal(sig, _handle_termination_signal)
         except (OSError, ValueError):
             pass
@@ -2686,7 +2963,8 @@ def install_kernel_handle_signal_cleanup() -> Iterator[None]:
     finally:
         for sig_num, prev in prev_handlers.items():
             try:
-                signal.signal(sig_num, prev)
+                if signal.getsignal(sig_num) is _handle_termination_signal:
+                    signal.signal(sig_num, prev)
             except (OSError, ValueError):
                 pass
 
@@ -2715,6 +2993,7 @@ class VerifiedKernelHandle:
         "_stage_dir",
         "_staged_binary_path",
         "_staged_fd",
+        "_stage_lock_fd",
         "_source_binary_path",
         "_binary_sha256",
         "_staged_dev",
@@ -2744,6 +3023,7 @@ class VerifiedKernelHandle:
         stage_dir: Path,
         staged_binary_path: Path,
         staged_fd: int,
+        stage_lock_fd: int | None = None,
         source_binary_path: Path,
         binary_sha256: str,
         staged_dev: int,
@@ -2758,6 +3038,7 @@ class VerifiedKernelHandle:
         self._stage_dir = Path(stage_dir).resolve()
         self._staged_binary_path = Path(staged_binary_path).resolve()
         self._staged_fd: int | None = int(staged_fd)
+        self._stage_lock_fd: int | None = int(stage_lock_fd) if stage_lock_fd is not None else None
         self._source_binary_path = Path(source_binary_path)
         self._binary_sha256 = str(binary_sha256)
         self._staged_dev = int(staged_dev)
@@ -2813,6 +3094,11 @@ class VerifiedKernelHandle:
     def is_closed(self) -> bool:
         with self._lock:
             return self._closed
+
+    @property
+    def active_arm_run_id(self) -> str | None:
+        with self._lock:
+            return self._active_arm_run_id
 
     @property
     def active_port(self) -> int | None:
@@ -2927,15 +3213,18 @@ class VerifiedKernelHandle:
         actor: str,
         startup_timeout_secs: float = 20.0,
         forbidden_ports: Sequence[int] = (),
+        ledger_instance_id: str | None = None,
+        attempt_nonce: str | None = None,
     ) -> tuple[int, str, int]:
         """Start a fresh per-attempt backend (and surrogate for Gate 0 arms) strictly from verified exec_fd.
 
-        Durably persists `{arm_run_id, kernel_binary_sha256}` to
-        `<instance_dir>/kernel_attempt.json` (with fsync) BEFORE spawning any
-        backend process, verifies `/proc/<pid>/exe` and listening socket PID
-        ownership BEFORE probing `/v1/health` or handing out tokens, and
-        refuses to reuse any previous `arm_run_id` or existing `instance_dir`.
-        Returns `(sandbox_arm_port, sandbox_agent_token, backend_pid)`.
+        Atomically persists `kernel_attempt.json` (temp + fsync + os.replace,
+        bound to `(ledger_instance_id, attempt_nonce)` when supplied) BEFORE
+        spawning any backend process, verifies `/proc/<pid>/exe` and listening
+        socket PID ownership BEFORE probing `/v1/health` or handing out tokens,
+        and refuses to reuse any previous `arm_run_id` or existing
+        `instance_dir`. Returns `(sandbox_arm_port, sandbox_agent_token,
+        backend_pid)`.
         """
         lock = _get_handle_lock(self)
         with lock:
@@ -2960,6 +3249,8 @@ class VerifiedKernelHandle:
                 inst_dir,
                 arm_run_id=arm_run_id,
                 kernel_binary_sha256=self._binary_sha256,
+                ledger_instance_id=ledger_instance_id,
+                attempt_nonce=attempt_nonce,
             )
             db_path = inst_dir / "rsia.sqlite3"
             forb = {int(p) for p in forbidden_ports if p is not None}
@@ -3269,7 +3560,7 @@ class VerifiedKernelHandle:
             return summary
 
     def close(self) -> None:
-        """Stop any active backend/surrogate, close staged fd, invalidate handle, and delete stage_dir."""
+        """Stop any active backend/surrogate, close staged fd, invalidate handle, delete stage_dir, and release owner lock."""
         lock = _get_handle_lock(self)
         with _ACTIVE_HANDLES_LOCK:
             _ACTIVE_KERNEL_HANDLES.discard(self)
@@ -3284,6 +3575,13 @@ class VerifiedKernelHandle:
                 except OSError:
                     pass
             _unlock_and_remove_stage_dir(self._stage_dir)
+            lfd = self._stage_lock_fd
+            self._stage_lock_fd = None
+            if lfd is not None:
+                try:
+                    os.close(lfd)
+                except OSError:
+                    pass
 
     def __enter__(self) -> "VerifiedKernelHandle":
         _require_exact_verified_handle(self)
@@ -3329,6 +3627,7 @@ def verify_registered_kernel_binary_for_paid_entry(
     re-verifies staged dir/file/fd integrity, and mints `VerifiedKernelHandle`.
     """
     _require_linux_for_paid_kernel()
+    cleanup_stale_kernel_stage_dirs()
     reg_norm = _authoritative_registered_digest()
 
     info_path: Path | None = None
@@ -3389,9 +3688,16 @@ def verify_registered_kernel_binary_for_paid_entry(
             "paid evaluation refused: rsia_binary_sha256 is missing or does not equal REGISTERED_KERNEL_BINARY_SHA256"
         )
 
-    stage_dir, staged_bin, staged_fd, staged_sha256, staged_dev, staged_ino = (
+    stage_dir, staged_bin, staged_fd, staged_sha256, staged_dev, staged_ino, stage_lock_fd = (
         _copy_and_hash_binary_from_single_fd(binary_path, forbidden_roots=forbidden_roots)
     )
+    preflight_res = _ActivePreflightResource(
+        stage_dir=stage_dir,
+        staged_fd=staged_fd,
+        stage_lock_fd=stage_lock_fd,
+    )
+    with _ACTIVE_HANDLES_LOCK:
+        _ACTIVE_PREFLIGHT_RESOURCES.add(preflight_res)
     ownership_transferred = False
     try:
         # Pre-execution digest check: NEVER spawn or execute a binary whose copied bytes
@@ -3404,6 +3710,7 @@ def verify_registered_kernel_binary_for_paid_entry(
 
         with tempfile.TemporaryDirectory(prefix="rsia-paid-kernel-verify-") as tmp_dir:
             tmp_p = Path(tmp_dir)
+            preflight_res.tmp_dir = tmp_p
             probe_token = secrets.token_hex(24)
             srv = RsiaServeProcess(
                 rsia_binary=staged_bin,
@@ -3415,6 +3722,7 @@ def verify_registered_kernel_binary_for_paid_entry(
                 require_empty_db=True,
                 exec_fd=staged_fd,
             )
+            preflight_res.serve_proc = srv
             srv.start()
             try:
                 if srv._proc is None:
@@ -3441,7 +3749,10 @@ def verify_registered_kernel_binary_for_paid_entry(
                 )
                 _verify_listening_socket_owned_by_pid(int(srv._proc.pid), int(srv.port))
             finally:
-                srv.close()
+                try:
+                    srv.close()
+                finally:
+                    preflight_res.serve_proc = None
 
             canonical_tools_bytes, _tools_sha = capture_rsia_mcp_tools_list(
                 staged_bin,
@@ -3450,6 +3761,7 @@ def verify_registered_kernel_binary_for_paid_entry(
                 actor="paid-preflight-mcp",
                 exec_fd=staged_fd,
             )
+            preflight_res.tmp_dir = None
 
         live_info = inspect_rsia_binary(
             staged_bin,
@@ -3485,6 +3797,7 @@ def verify_registered_kernel_binary_for_paid_entry(
             stage_dir=stage_dir,
             staged_binary_path=staged_bin,
             staged_fd=staged_fd,
+            stage_lock_fd=stage_lock_fd,
             source_binary_path=binary_path,
             binary_sha256=staged_sha256,
             staged_dev=staged_dev,
@@ -3494,6 +3807,11 @@ def verify_registered_kernel_binary_for_paid_entry(
             canonical_tools_list_bytes=canonical_tools_bytes,
             _process_token=token,
         )
+        with _ACTIVE_HANDLES_LOCK:
+            _ACTIVE_PREFLIGHT_RESOURCES.discard(preflight_res)
+            preflight_res.stage_dir = None
+            preflight_res.staged_fd = None
+            preflight_res.stage_lock_fd = None
         ownership_transferred = True
         return handle
     except PaidKernelIdentityError:
@@ -3503,12 +3821,34 @@ def verify_registered_kernel_binary_for_paid_entry(
             f"paid evaluation refused: live kernel binary verification failed: {exc}"
         ) from exc
     finally:
+        with _ACTIVE_HANDLES_LOCK:
+            _ACTIVE_PREFLIGHT_RESOURCES.discard(preflight_res)
         if not ownership_transferred:
-            try:
-                os.close(staged_fd)
-            except OSError:
-                pass
-            _unlock_and_remove_stage_dir(stage_dir)
+            srv_left = preflight_res.serve_proc
+            preflight_res.serve_proc = None
+            if srv_left is not None:
+                try:
+                    srv_left.close()
+                except Exception:
+                    pass
+            fd_left = preflight_res.staged_fd
+            preflight_res.staged_fd = None
+            if fd_left is not None:
+                try:
+                    os.close(fd_left)
+                except OSError:
+                    pass
+            sd_left = preflight_res.stage_dir
+            preflight_res.stage_dir = None
+            if sd_left is not None:
+                _unlock_and_remove_stage_dir(sd_left)
+            lfd_left = preflight_res.stage_lock_fd
+            preflight_res.stage_lock_fd = None
+            if lfd_left is not None:
+                try:
+                    os.close(lfd_left)
+                except OSError:
+                    pass
 
 
 def verify_run_ids_in_sqlite(

@@ -749,27 +749,27 @@ def run_production_evaluation(
 
     rb_mod = _active_rsia_backend()
     kernel_handle: Any | None = None
-    if not is_loopback:
-        stage_forbidden_roots: list[Path] = [
-            Path(eval_root),
-            Path(shared_host_config_dir),
-            Path(repo_root),
-            *(Path(p) for p in bwrap_extra_ro_paths),
-        ]
-        if bwrap_executor_argv:
-            stage_forbidden_roots.append(Path(bwrap_executor_argv[0]))
+    with rb_mod.install_kernel_handle_signal_cleanup():
         try:
-            kernel_handle = rb_mod.verify_registered_kernel_binary_for_paid_entry(
-                rsia_binary=rsia_binary,
-                expected_binary_sha256=rsia_binary_sha256,
-                backend_binary_info=backend_binary_info,
-                forbidden_roots=tuple(stage_forbidden_roots),
-            )
-        except rb_mod.PaidKernelIdentityError as exc:
-            raise runner_mod.PreDispatchCheckError(str(exc)) from exc
+            if not is_loopback:
+                stage_forbidden_roots: list[Path] = [
+                    Path(eval_root),
+                    Path(shared_host_config_dir),
+                    Path(repo_root),
+                    *(Path(p) for p in bwrap_extra_ro_paths),
+                ]
+                if bwrap_executor_argv:
+                    stage_forbidden_roots.append(Path(bwrap_executor_argv[0]))
+                try:
+                    kernel_handle = rb_mod.verify_registered_kernel_binary_for_paid_entry(
+                        rsia_binary=rsia_binary,
+                        expected_binary_sha256=rsia_binary_sha256,
+                        backend_binary_info=backend_binary_info,
+                        forbidden_roots=tuple(stage_forbidden_roots),
+                    )
+                except rb_mod.PaidKernelIdentityError as exc:
+                    raise runner_mod.PreDispatchCheckError(str(exc)) from exc
 
-    try:
-        with rb_mod.install_kernel_handle_signal_cleanup():
             effective_on_arm_complete = on_arm_complete
             if level == "gate0" and part == "main":
                 if on_arm_complete is not None:
@@ -877,9 +877,9 @@ def run_production_evaluation(
             summary = runner.run_all(plan)
             summary["verified_main_commit"] = verified_main_commit
             return summary
-    finally:
-        if kernel_handle is not None and type(kernel_handle) is rb_mod.VerifiedKernelHandle:
-            rb_mod.VerifiedKernelHandle.close(kernel_handle)
+        finally:
+            if kernel_handle is not None and type(kernel_handle) is rb_mod.VerifiedKernelHandle:
+                rb_mod.VerifiedKernelHandle.close(kernel_handle)
 
 
 def _build_plan_from_config(raw_plan: Sequence[Mapping[str, Any]]) -> list[Any]:

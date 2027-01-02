@@ -7733,12 +7733,21 @@ with _seam(), mock.patch.object(rb, "REGISTERED_KERNEL_BINARY_SHA256", cfg["sha"
                         )
                         for att in range(3)
                     ]
+                    ex_bindings: list[dict[str, str]] = []
                     for idx_ex, ex_aid in enumerate(ex_aids):
                         ex_inst = ex_eval / "g0-sigkill-1" / "instances" / ex_aid
                         ex_inst.mkdir(mode=0o700, parents=True)
+                        b_ex = led.record_kernel_attempt(
+                            arm_run_id=ex_aid, kernel_binary_sha256=sha_v1
+                        )
+                        ex_bindings.append(b_ex)
                         if idx_ex < 2:
                             rb.persist_kernel_attempt_record(
-                                ex_inst, arm_run_id=ex_aid, kernel_binary_sha256=sha_v1
+                                ex_inst,
+                                arm_run_id=ex_aid,
+                                kernel_binary_sha256=sha_v1,
+                                ledger_instance_id=b_ex["ledger_instance_id"],
+                                attempt_nonce=b_ex["attempt_nonce"],
                             )
                     # Attempt 2 is missing kernel_attempt.json -> MUST REFUSE (no backfill on start_attempt > max_infra_reruns)!
                     r_ex = self.runner.TwoArmRunner(
@@ -7772,6 +7781,8 @@ with _seam(), mock.patch.object(rb, "REGISTERED_KERNEL_BINARY_SHA256", cfg["sha"
                         ex_eval / "g0-sigkill-1" / "instances" / ex_aids[2],
                         arm_run_id=ex_aids[2],
                         kernel_binary_sha256=sha_v1,
+                        ledger_instance_id=ex_bindings[2]["ledger_instance_id"],
+                        attempt_nonce=ex_bindings[2]["attempt_nonce"],
                     )
                     ex_sum = r_ex.run_all([ex_spec])
                     self.assertEqual(ex_sum["outcomes"][0]["invalid_reason"], "infra_failure")
@@ -8484,15 +8495,22 @@ with _seam(), mock.patch.object(rb, "REGISTERED_KERNEL_BINARY_SHA256", cfg["sha"
             )
             inst0_rec = eval_rec / "g0-rec-1" / "instances" / aid0_rec
             inst0_rec.mkdir(mode=0o700, parents=True)
-            rb.persist_kernel_attempt_record(
-                inst0_rec, arm_run_id=aid0_rec, kernel_binary_sha256=sha_v1
-            )
 
             h_rec = rb.verify_registered_kernel_binary_for_paid_entry(
                 rsia_binary=bin_v1, expected_binary_sha256=sha_v1
             )
             try:
                 with self.dl.HardStopDispatchLedger.initialize_new(hcfg_rec) as led_rec:
+                    b0_rec = led_rec.record_kernel_attempt(
+                        arm_run_id=aid0_rec, kernel_binary_sha256=sha_v1
+                    )
+                    rb.persist_kernel_attempt_record(
+                        inst0_rec,
+                        arm_run_id=aid0_rec,
+                        kernel_binary_sha256=sha_v1,
+                        ledger_instance_id=b0_rec["ledger_instance_id"],
+                        attempt_nonce=b0_rec["attempt_nonce"],
+                    )
                     lb_sha_rec = _commit_marker_for_ledger(lb_repo_rec, self.dl, led_rec)
                     pf_rec = self.runner.make_loopback_test_proxy_factory(
                         model_endpoint=f"http://127.0.0.1:{upstream_rec.port}/v1/messages",
@@ -8559,7 +8577,11 @@ with _seam(), mock.patch.object(rb, "REGISTERED_KERNEL_BINARY_SHA256", cfg["sha"
 
                     # Mismatched prior attempt-0 digest during manifest recovery is also refused.
                     rb.persist_kernel_attempt_record(
-                        inst0_rec, arm_run_id=aid0_rec, kernel_binary_sha256=sha_v2
+                        inst0_rec,
+                        arm_run_id=aid0_rec,
+                        kernel_binary_sha256=sha_v2,
+                        ledger_instance_id=b0_rec["ledger_instance_id"],
+                        attempt_nonce=b0_rec["attempt_nonce"],
                     )
                     with self.assertRaisesRegex(
                         self.runner.PreDispatchCheckError,
@@ -8571,7 +8593,11 @@ with _seam(), mock.patch.object(rb, "REGISTERED_KERNEL_BINARY_SHA256", cfg["sha"
                     # Persist matching attempt-0 kernel_attempt.json -> manifest recovery succeeds.
                     rec0_path.unlink()
                     rb.persist_kernel_attempt_record(
-                        inst0_rec, arm_run_id=aid0_rec, kernel_binary_sha256=sha_v1
+                        inst0_rec,
+                        arm_run_id=aid0_rec,
+                        kernel_binary_sha256=sha_v1,
+                        ledger_instance_id=b0_rec["ledger_instance_id"],
+                        attempt_nonce=b0_rec["attempt_nonce"],
                     )
                     rec_sum = _make_rec_runner().run_all([spec_rec])
                     self.assertEqual(len(rec_sum["outcomes"]), 1)
@@ -8654,6 +8680,9 @@ with _seam(), mock.patch.object(rb, "REGISTERED_KERNEL_BINARY_SHA256", cfg["sha"
             )
             try:
                 with self.dl.HardStopDispatchLedger.initialize_new(hcfg_pf) as led_pf:
+                    b_pf1 = led_pf.record_kernel_attempt(
+                        arm_run_id=aid_pf1_att0, kernel_binary_sha256=sha_v1
+                    )
                     lb_sha_pf = _commit_marker_for_ledger(lb_repo_pf, self.dl, led_pf)
                     pf_pf = self.runner.make_loopback_test_proxy_factory(
                         model_endpoint=f"http://127.0.0.1:{upstream_pf.port}/v1/messages",
@@ -8728,14 +8757,22 @@ with _seam(), mock.patch.object(rb, "REGISTERED_KERNEL_BINARY_SHA256", cfg["sha"
                     )
                     self.assertNotEqual(wrong_aid, aid_pf1_att0)
                     rb.persist_kernel_attempt_record(
-                        inst_pf1_att0, arm_run_id=wrong_aid, kernel_binary_sha256=sha_v1
+                        inst_pf1_att0,
+                        arm_run_id=wrong_aid,
+                        kernel_binary_sha256=sha_v1,
+                        ledger_instance_id=b_pf1["ledger_instance_id"],
+                        attempt_nonce=b_pf1["attempt_nonce"],
                     )
                     with self.assertRaisesRegex(
                         rb.PaidKernelIdentityError,
                         "arm_run_id.*does not match expected",
                     ):
                         rb.read_kernel_attempt_record_strict(
-                            inst_pf1_att0, expected_arm_run_id=aid_pf1_att0
+                            inst_pf1_att0,
+                            expected_arm_run_id=aid_pf1_att0,
+                            expected_ledger_instance_id=b_pf1["ledger_instance_id"],
+                            expected_attempt_nonce=b_pf1["attempt_nonce"],
+                            require_ledger_binding=True,
                         )
                     with self.assertRaisesRegex(
                         self.runner.PreDispatchCheckError,
@@ -8751,7 +8788,11 @@ with _seam(), mock.patch.object(rb, "REGISTERED_KERNEL_BINARY_SHA256", cfg["sha"
                     # Persist matching arm_run_id & sha_v1 -> BOTH arms succeed cleanly!
                     (inst_pf1_att0 / rb.KERNEL_ATTEMPT_RECORD_NAME).unlink()
                     rb.persist_kernel_attempt_record(
-                        inst_pf1_att0, arm_run_id=aid_pf1_att0, kernel_binary_sha256=sha_v1
+                        inst_pf1_att0,
+                        arm_run_id=aid_pf1_att0,
+                        kernel_binary_sha256=sha_v1,
+                        ledger_instance_id=b_pf1["ledger_instance_id"],
+                        attempt_nonce=b_pf1["attempt_nonce"],
                     )
                     ok_pf = _make_pf_runner().run_all([spec_pf0, spec_pf1])
                     self.assertEqual(len(ok_pf["outcomes"]), 2)
@@ -8760,6 +8801,850 @@ with _seam(), mock.patch.object(rb, "REGISTERED_KERNEL_BINARY_SHA256", cfg["sha"
                     self.assertEqual(upstream_pf.call_count, 2)
             finally:
                 rb.VerifiedKernelHandle.close(h_pf)
+
+    def test_prepaid_item1_kernel_attempt_and_dispatch_ledger_mutual_binding(self) -> None:
+        """Mutual binding between instances/<aid>/kernel_attempt.json and dispatch ledger WAL blocks backfilling, post-dispatch append, and swapped old directories (plan2:LC-02a, plan2:P0-5, plan2:D-79)."""
+        rb = self.run_eval._active_rsia_backend()
+        root = self._make_owned_temp_base("rsia-prepaid-bind-")
+        task_repo, base_commit = _make_task_repo(root)
+        cfg_dir, hook_sha = _make_host_config_dir(root, self.sb)
+        agent_tok = root / "agent.tok"
+        agent_tok.write_text("unused\n", encoding="utf-8")
+        os.chmod(agent_tok, 0o600)
+        exp_ans = root / "expected" / "ans.txt"
+        exp_ans.parent.mkdir()
+        exp_ans.write_text("ok\n", encoding="utf-8")
+
+        bin_v1, sha_v1 = self._write_verified_kernel_stub(root / "bins" / "rsia-b1", salt="bind-v1")
+        _bin_v2, sha_v2 = self._write_verified_kernel_stub(root / "bins" / "rsia-b2", salt="bind-v2")
+        subtask = self.runner.SubtaskSpec(
+            subtask_id="s1",
+            prompt="p1",
+            answer_file=Path("ans.txt"),
+            expected_answer_path=exp_ans,
+        )
+
+        def _make_ledger_env(tag: str, reg_id: str) -> tuple[Path, str, Any, Path]:
+            lb_repo, lb_sha, _ = _make_git_auth_repo(
+                root / f"lb-{tag}",
+                registration_id=reg_id,
+                limit_total=10_045_000,
+                part_main=500_000,
+            )
+            lb_led = root / f"led-{tag}"
+            lb_led.mkdir(mode=0o700)
+            sdir = lb_led / "reports" / "gate0" / reg_id
+            hcfg = self.dl.HardStopConfig(
+                budget_line="B-01",
+                registration_id=reg_id,
+                authorization_seq=1,
+                limit_total_usd_micros=10_045_000,
+                part_limits_usd_micros={"main": 500_000, "pilot": 4_000_000, "smoke": 2_000_000, "canary": 4_000_000},
+                dispatches_path=sdir / "dispatches.jsonl",
+                inflight_log_path=sdir / "inflight.jsonl",
+                ledger_root=lb_led,
+            )
+            return lb_repo, lb_sha, hcfg, sdir
+
+        upstream = _ScriptedUpstream([{"status": 200}] * 8)
+        self.addCleanup(upstream.close)
+
+        with self._linux_exec_fd_seam(rb), mock.patch.object(
+            rb, "REGISTERED_KERNEL_BINARY_SHA256", sha_v1
+        ):
+            # --- Part A: Ledger WAL op="kernel_attempt" + anti-duplicate + anti-post-dispatch-backfill ---
+            lb_repo_a, _lb_sha_a, hcfg_a, _sdir_a = _make_ledger_env("a", "g0-bind-a")
+            aid_a0 = self.dl.derive_arm_run_id(
+                registration_id="g0-bind-a",
+                cluster_id="c-b-1",
+                arm="No-Mem-Matched",
+                candidate_id=None,
+                run_index=0,
+                attempt_no=0,
+            )
+            aid_a1 = self.dl.derive_arm_run_id(
+                registration_id="g0-bind-a",
+                cluster_id="c-b-1",
+                arm="No-Mem-Matched",
+                candidate_id=None,
+                run_index=0,
+                attempt_no=1,
+            )
+            with self.dl.HardStopDispatchLedger.initialize_new(hcfg_a) as led_a:
+                lb_sha_a = _commit_marker_for_ledger(lb_repo_a, self.dl, led_a)
+                bind_a0 = led_a.record_kernel_attempt(
+                    arm_run_id=aid_a0, kernel_binary_sha256=sha_v1
+                )
+                self.assertEqual(bind_a0["ledger_instance_id"], led_a.ledger_instance_id)
+                self.assertEqual(bind_a0["arm_run_id"], aid_a0)
+                self.assertEqual(bind_a0["kernel_binary_sha256"], sha_v1)
+                self.assertEqual(len(bind_a0["attempt_nonce"]), 64)
+                self.assertIn(aid_a0, led_a.recorded_kernel_attempt_ids())
+                self.assertEqual(led_a.kernel_attempt_binding(aid_a0), bind_a0)
+                # Duplicate record_kernel_attempt for same arm_run_id MUST refuse!
+                with self.assertRaises(self.dl.LedgerStateError):
+                    led_a.record_kernel_attempt(arm_run_id=aid_a0, kernel_binary_sha256=sha_v1)
+
+            # Reopen ledger -> binding survives recover() cleanly!
+            with self.dl.HardStopDispatchLedger(hcfg_a) as led_a_re:
+                led_a_re.recover()
+                self.assertEqual(led_a_re.kernel_attempt_binding(aid_a0), bind_a0)
+                self.assertIn(aid_a0, led_a_re.recorded_kernel_attempt_ids())
+
+            # Appending a post-hoc kernel_attempt AFTER a WAL begin for the same arm_run_id -> LedgerDamagedError!
+            lb_repo_ph, _lb_sha_ph, hcfg_ph, _ = _make_ledger_env("posthoc", "g0-bind-ph")
+            aid_ph0 = self.dl.derive_arm_run_id(
+                registration_id="g0-bind-ph",
+                cluster_id="c-b-1",
+                arm="No-Mem-Matched",
+                candidate_id=None,
+                run_index=0,
+                attempt_no=0,
+            )
+            with self.dl.HardStopDispatchLedger.initialize_new(hcfg_ph) as led_ph:
+                _commit_marker_for_ledger(lb_repo_ph, self.dl, led_ph)
+                req_ctx = self.mp.PreForwardContext(
+                    bound_context=self.mp.BoundDispatchContext(
+                        budget_line="B-01",
+                        registration_id="g0-bind-ph",
+                        preimage=self.mp.ArmRunPreimage(
+                            registration_id="g0-bind-ph",
+                            cluster_id="c-b-1",
+                            arm="No-Mem-Matched",
+                            candidate_id=None,
+                            run_index=0,
+                            attempt_no=0,
+                        ),
+                        part="main",
+                        attempt_no=0,
+                        c_cap_usd_micros=500_000,
+                    ),
+                    reserve_u=1000,
+                )
+                self.assertEqual(req_ctx.arm_run_id, aid_ph0)
+                dec = led_ph.before_forward(req_ctx)
+                self.assertTrue(dec.allowed)
+                led_ph.after_settle(
+                    req_ctx,
+                    dec.token,
+                    settled_usd_micros=500,
+                    settled_by="usage",
+                    terminal_reason="completed",
+                )
+                # Backfilling record_kernel_attempt AFTER dispatch -> LedgerStateError!
+                with self.assertRaises(self.dl.LedgerStateError):
+                    led_ph.record_kernel_attempt(arm_run_id=aid_ph0, kernel_binary_sha256=sha_v1)
+                ph_inst_id = led_ph.ledger_instance_id
+            # Manually append post-hoc kernel_attempt line to WAL -> recover() MUST mark damaged!
+            with hcfg_ph.inflight_log_path.open("ab") as wf:
+                wf.write(
+                    (
+                        json.dumps(
+                            {
+                                "op": "kernel_attempt",
+                                "budget_line": "B-01",
+                                "authorization_seq": 1,
+                                "ledger_instance_id": ph_inst_id,
+                                "arm_run_id": aid_ph0,
+                                "kernel_binary_sha256": sha_v1,
+                                "attempt_nonce": "a" * 64,
+                            },
+                            sort_keys=True,
+                            separators=(",", ":"),
+                        )
+                        + "\n"
+                    ).encode("utf-8")
+                )
+            with self.dl.HardStopDispatchLedger(hcfg_ph) as led_ph_bad:
+                with self.assertRaises(self.dl.LedgerDamagedError):
+                    led_ph_bad.recover()
+
+            # --- Part B: End-to-end TwoArmRunner mutual binding & all 4 tamper/swap attacks ---
+            lb_repo_b, _lb_sha_b, hcfg_b, _ = _make_ledger_env("b", "g0-bind-b")
+            eval_b = root / "eval-bind-b"
+            out_b = root / "out-bind-b" / "outcomes.jsonl"
+            man_b = root / "out-bind-b" / "manifest.json"
+            spec_b = self.runner.ArmRunSpec(
+                repo="repo-b",
+                cluster_id="c-b-1",
+                arm="No-Mem-Matched",
+                run_index=0,
+                repo_source=task_repo,
+                base_commit=base_commit,
+                subtasks=(subtask,),
+            )
+            aid_b0 = self.dl.derive_arm_run_id(
+                registration_id="g0-bind-b",
+                cluster_id="c-b-1",
+                arm="No-Mem-Matched",
+                candidate_id=None,
+                run_index=0,
+                attempt_no=0,
+            )
+            aid_b1 = self.dl.derive_arm_run_id(
+                registration_id="g0-bind-b",
+                cluster_id="c-b-1",
+                arm="No-Mem-Matched",
+                candidate_id=None,
+                run_index=0,
+                attempt_no=1,
+            )
+
+            h_b = rb.verify_registered_kernel_binary_for_paid_entry(
+                rsia_binary=bin_v1, expected_binary_sha256=sha_v1
+            )
+            try:
+                with self.dl.HardStopDispatchLedger.initialize_new(hcfg_b) as led_b:
+                    lb_sha_b = _commit_marker_for_ledger(lb_repo_b, self.dl, led_b)
+                    pf_b = self.runner.make_loopback_test_proxy_factory(
+                        model_endpoint=f"http://127.0.0.1:{upstream.port}/v1/messages",
+                        network_allowlist=("127.0.0.1",),
+                        prices=_sample_prices(),
+                        profile_max_output_tokens=2000,
+                        ledger=led_b,
+                        repo_root=lb_repo_b,
+                        expected_main_commit=lb_sha_b,
+                        expected_model_version="syn-model-v1",
+                        allowed_request_body_keys=("model", "max_tokens"),
+                        allowed_request_headers=("content-type",),
+                        kernel_handle=h_b,
+                    )
+
+                    def _exec_b(ctx: Any) -> Any:
+                        self.assertEqual(
+                            _post_model_call(ctx.proxy_url, f"127.0.0.1:{upstream.port}"), 200
+                        )
+                        (ctx.sandbox.worktree_dir / "ans.txt").write_text("ANSWER: ok\n", encoding="utf-8")
+                        return self.runner.ExecutorSessionResult(transcript="ANSWER: ok\n", elapsed_ms=10)
+
+                    def _mk_runner(allow_res: bool = True) -> Any:
+                        return self.runner.TwoArmRunner(
+                            registration_id="g0-bind-b",
+                            level="gate0",
+                            eval_root=eval_b,
+                            outcomes_path=out_b,
+                            transcript_manifest_path=man_b,
+                            registration_repo_root=lb_repo_b,
+                            registration_commit=lb_sha_b,
+                            shared_host_config_dir=cfg_dir,
+                            expected_hook_config_sha256=hook_sha,
+                            proxy_factory=pf_b,
+                            kernel_handle=h_b,
+                            agent_token_source=agent_tok,
+                            budget_line="B-01",
+                            part="main",
+                            c_cap_usd_micros=500_000,
+                            price_snapshot=_sample_prices(),
+                            expected_model_version="syn-model-v1",
+                            executor_fn=_exec_b,
+                            allow_resume=allow_res,
+                        )
+
+                    # Attack 1: Planted/backfilled disk kernel_attempt.json WITHOUT ledger entry -> REFUSED!
+                    inst_b0 = eval_b / "g0-bind-b" / "instances" / aid_b0
+                    inst_b0.mkdir(mode=0o700, parents=True)
+                    rb.persist_kernel_attempt_record(
+                        inst_b0,
+                        arm_run_id=aid_b0,
+                        kernel_binary_sha256=sha_v1,
+                        ledger_instance_id=led_b.ledger_instance_id,
+                        attempt_nonce="b" * 64,
+                    )
+                    with self.assertRaisesRegex(
+                        self.runner.PreDispatchCheckError, "no matching kernel_attempt binding in dispatch ledger"
+                    ):
+                        _mk_runner(True).run_all([spec_b])
+                    self.assertEqual(h_b.managed_launches, 0)
+                    self.assertEqual(upstream.call_count, 0)
+
+                    # Now legitimately bind attempt 0 in ledger!
+                    bind_b0 = led_b.record_kernel_attempt(
+                        arm_run_id=aid_b0, kernel_binary_sha256=sha_v1
+                    )
+                    # Attack 2: Old directory with WRONG attempt_nonce (still "b"*64 != bind_b0["attempt_nonce"]) -> REFUSED!
+                    with self.assertRaisesRegex(
+                        self.runner.PreDispatchCheckError, "attempt_nonce"
+                    ):
+                        _mk_runner(True).run_all([spec_b])
+                    self.assertEqual(h_b.managed_launches, 0)
+
+                    # Attack 3: Swapped directory from ANOTHER ledger (wrong ledger_instance_id) -> REFUSED!
+                    (inst_b0 / rb.KERNEL_ATTEMPT_RECORD_NAME).unlink()
+                    rb.persist_kernel_attempt_record(
+                        inst_b0,
+                        arm_run_id=aid_b0,
+                        kernel_binary_sha256=sha_v1,
+                        ledger_instance_id="c" * 64,
+                        attempt_nonce=bind_b0["attempt_nonce"],
+                    )
+                    with self.assertRaisesRegex(
+                        self.runner.PreDispatchCheckError, "ledger_instance_id"
+                    ):
+                        _mk_runner(True).run_all([spec_b])
+                    self.assertEqual(h_b.managed_launches, 0)
+
+                    # Attack 4: Delete entire instances/<aid_b0> directory while ledger has kernel_attempt ->
+                    # STILL caught via recorded_kernel_attempt_ids() and REFUSED (both allow_resume=True and False)!
+                    shutil.rmtree(inst_b0)
+                    with self.assertRaisesRegex(
+                        self.runner.PreDispatchCheckError, "missing or invalid kernel digest record"
+                    ):
+                        _mk_runner(True).run_all([spec_b])
+                    with self.assertRaisesRegex(
+                        self.runner.PreDispatchCheckError, "kernel_attempt|already contains"
+                    ):
+                        _mk_runner(False).run_all([spec_b])
+                    self.assertEqual(h_b.managed_launches, 0)
+
+                    # Attack 5: _KernelBoundDispatchGate refuses forwarding for an unbound arm_run_id!
+                    gate_b = pf_b.dispatch_gate
+                    unbound_aid = self.dl.derive_arm_run_id(
+                        registration_id="g0-bind-b",
+                        cluster_id="c-unbound",
+                        arm="No-Mem-Matched",
+                        candidate_id=None,
+                        run_index=0,
+                        attempt_no=0,
+                    )
+                    inst_unb = eval_b / "g0-bind-b" / "instances" / unbound_aid
+                    rb.VerifiedKernelHandle.start_arm_attempt(
+                        h_b,
+                        arm_run_id=unbound_aid,
+                        instance_dir=inst_unb,
+                        arm="No-Mem-Matched",
+                        namespace="ns-unb",
+                        actor="actor-unb",
+                    )
+                    try:
+                        unbound_ctx = self.mp.PreForwardContext(
+                            bound_context=self.mp.BoundDispatchContext(
+                                budget_line="B-01",
+                                registration_id="g0-bind-b",
+                                preimage=self.mp.ArmRunPreimage(
+                                    registration_id="g0-bind-b",
+                                    cluster_id="c-unbound",
+                                    arm="No-Mem-Matched",
+                                    candidate_id=None,
+                                    run_index=0,
+                                    attempt_no=0,
+                                ),
+                                part="main",
+                                attempt_no=0,
+                                c_cap_usd_micros=500_000,
+                            ),
+                            reserve_u=1000,
+                        )
+                        self.assertEqual(unbound_ctx.arm_run_id, unbound_aid)
+                        dec_unb = gate_b.before_forward(unbound_ctx)
+                        self.assertFalse(dec_unb.allowed)
+                        self.assertEqual(dec_unb.http_status, 503)
+                        self.assertEqual(dec_unb.reason, "kernel_identity_violation")
+                    finally:
+                        rb.VerifiedKernelHandle.stop_arm_attempt(h_b)
+                        shutil.rmtree(inst_unb, ignore_errors=True)
+                    # Clear test-induced gate violation via a fresh proxy_factory for positive control.
+                    pf_b = self.runner.make_loopback_test_proxy_factory(
+                        model_endpoint=f"http://127.0.0.1:{upstream.port}/v1/messages",
+                        network_allowlist=("127.0.0.1",),
+                        prices=_sample_prices(),
+                        profile_max_output_tokens=2000,
+                        ledger=led_b,
+                        repo_root=lb_repo_b,
+                        expected_main_commit=lb_sha_b,
+                        expected_model_version="syn-model-v1",
+                        allowed_request_body_keys=("model", "max_tokens"),
+                        allowed_request_headers=("content-type",),
+                        kernel_handle=h_b,
+                    )
+
+                    # Positive control: restore matching 4-tuple kernel_attempt.json -> resume skips aid_b0,
+                    # binds aid_b1 in BOTH ledger WAL and instances/<aid_b1>/kernel_attempt.json, succeeds!
+                    inst_b0.mkdir(mode=0o700, parents=True)
+                    rb.persist_kernel_attempt_record(
+                        inst_b0,
+                        arm_run_id=aid_b0,
+                        kernel_binary_sha256=sha_v1,
+                        ledger_instance_id=bind_b0["ledger_instance_id"],
+                        attempt_nonce=bind_b0["attempt_nonce"],
+                    )
+                    res_ok = _mk_runner(True).run_all([spec_b])
+                    self.assertEqual(res_ok["outcomes"][0]["arm_run_id"], aid_b1)
+                    self.assertEqual(res_ok["outcomes"][0]["y"], 1)
+                    bind_b1 = led_b.kernel_attempt_binding(aid_b1)
+                    self.assertIsNotNone(bind_b1)
+                    assert bind_b1 is not None
+                    self.assertEqual(bind_b1["kernel_binary_sha256"], sha_v1)
+                    inst_b1 = eval_b / "g0-bind-b" / "instances" / aid_b1
+                    self.assertEqual(
+                        rb.read_kernel_attempt_record_strict(
+                            inst_b1,
+                            expected_arm_run_id=aid_b1,
+                            expected_ledger_instance_id=bind_b1["ledger_instance_id"],
+                            expected_attempt_nonce=bind_b1["attempt_nonce"],
+                            require_ledger_binding=True,
+                        ),
+                        sha_v1,
+                    )
+            finally:
+                rb.VerifiedKernelHandle.close(h_b)
+
+    def test_prepaid_item2_atomic_temp_rename_kernel_attempt_record(self) -> None:
+        """persist_kernel_attempt_record writes to a temp file, fsyncs, and atomically commits via os.replace without partial files or clobbering (plan2:LC-02a, plan2:P0-5)."""
+        rb = self.run_eval._active_rsia_backend()
+        root = self._make_owned_temp_base("rsia-prepaid-atomic-")
+        inst = root / "inst-0"
+        inst.mkdir(mode=0o700)
+        sha_ok = "1" * 64
+        led_id = "2" * 64
+        nonce = "3" * 64
+
+        # 1) Normal write goes through os.replace from a .tmp file in inst_dir and leaves 0 .tmp files.
+        replace_calls: list[tuple[Path, Path]] = []
+        orig_replace = os.replace
+
+        def _spy_replace(src: Any, dst: Any) -> None:
+            replace_calls.append((Path(src), Path(dst)))
+            orig_replace(src, dst)
+
+        with mock.patch.object(rb.os, "replace", side_effect=_spy_replace):
+            rec_path = rb.persist_kernel_attempt_record(
+                inst,
+                arm_run_id="aid-atomic-0",
+                kernel_binary_sha256=sha_ok,
+                ledger_instance_id=led_id,
+                attempt_nonce=nonce,
+            )
+        self.assertEqual(len(replace_calls), 1)
+        src_p, dst_p = replace_calls[0]
+        self.assertEqual(src_p.parent, inst)
+        self.assertTrue(src_p.name.endswith(".tmp"))
+        self.assertEqual(dst_p, rec_path)
+        self.assertEqual([p.name for p in inst.iterdir()], [rb.KERNEL_ATTEMPT_RECORD_NAME])
+        self.assertEqual(
+            rb.read_kernel_attempt_record_strict(
+                inst,
+                expected_arm_run_id="aid-atomic-0",
+                expected_ledger_instance_id=led_id,
+                expected_attempt_nonce=nonce,
+                require_ledger_binding=True,
+            ),
+            sha_ok,
+        )
+
+        # 2) Anti-overwrite: existing kernel_attempt.json is NOT overwritten and leaves 0 .tmp files.
+        orig_bytes = rec_path.read_bytes()
+        with self.assertRaisesRegex(rb.PaidKernelIdentityError, "already exists"):
+            rb.persist_kernel_attempt_record(
+                inst,
+                arm_run_id="aid-atomic-0",
+                kernel_binary_sha256="9" * 64,
+                ledger_instance_id=led_id,
+                attempt_nonce=nonce,
+            )
+        self.assertEqual(rec_path.read_bytes(), orig_bytes)
+        self.assertEqual([p.name for p in inst.iterdir()], [rb.KERNEL_ATTEMPT_RECORD_NAME])
+
+        # 3) Crash/failure mid-write: kernel_attempt.json NEVER appears and temp file is cleaned up!
+        inst_fail_w = root / "inst-fail-write"
+        inst_fail_w.mkdir(mode=0o700)
+        with mock.patch.object(rb.os, "write", side_effect=OSError("simulated disk full")):
+            with self.assertRaises(rb.PaidKernelIdentityError):
+                rb.persist_kernel_attempt_record(
+                    inst_fail_w,
+                    arm_run_id="aid-atomic-1",
+                    kernel_binary_sha256=sha_ok,
+                    ledger_instance_id=led_id,
+                    attempt_nonce=nonce,
+                )
+        self.assertEqual(list(inst_fail_w.iterdir()), [])
+
+        # 4) Failure during os.replace: kernel_attempt.json NEVER appears and temp file is cleaned up!
+        inst_fail_r = root / "inst-fail-replace"
+        inst_fail_r.mkdir(mode=0o700)
+        with mock.patch.object(rb.os, "replace", side_effect=OSError("simulated rename failure")):
+            with self.assertRaises(rb.PaidKernelIdentityError):
+                rb.persist_kernel_attempt_record(
+                    inst_fail_r,
+                    arm_run_id="aid-atomic-2",
+                    kernel_binary_sha256=sha_ok,
+                    ledger_instance_id=led_id,
+                    attempt_nonce=nonce,
+                )
+        self.assertEqual(list(inst_fail_r.iterdir()), [])
+
+    def test_prepaid_item3_and_item4_preflight_signal_cleanup_and_chained_handlers(self) -> None:
+        """Paid preflight is wrapped in install_kernel_handle_signal_cleanup (SIGTERM mid-preflight kills preflight rsia serve & deletes stage_dir), and signal cleanup chains existing callable/default/SIG_IGN handlers (plan2:LC-02a, plan2:P0-5)."""
+        import signal, time
+
+        rb = self.run_eval._active_rsia_backend()
+        root = self._make_owned_temp_base("rsia-prepaid-sig-")
+        good_bin, good_sha = self._write_verified_kernel_stub(root / "bins" / "rsia-sig", salt="sig")
+
+        # ------------------------------------------------------------------
+        # 1) Signal handler chaining: custom callable, SIGINT default_int_handler,
+        #    SIG_IGN preservation, and nested chaining + clean restoration.
+        # ------------------------------------------------------------------
+        events: list[str] = []
+        orig_term = signal.getsignal(signal.SIGTERM)
+        orig_int = signal.getsignal(signal.SIGINT)
+        try:
+            def _custom_term(signum: int, _frame: Any) -> None:
+                events.append(f"prev:{signum}")
+
+            signal.signal(signal.SIGTERM, _custom_term)
+            with mock.patch.object(
+                rb,
+                "cleanup_all_active_kernel_handles",
+                side_effect=lambda: events.append("cleanup"),
+            ):
+                with rb.install_kernel_handle_signal_cleanup():
+                    with rb.install_kernel_handle_signal_cleanup():
+                        os.kill(os.getpid(), signal.SIGTERM)
+            # Cleanup MUST run before chaining prev_handler, and prev_handler MUST be invoked!
+            self.assertGreaterEqual(len(events), 2)
+            self.assertEqual(events[0], "cleanup")
+            self.assertEqual(events[-1], f"prev:{int(signal.SIGTERM)}")
+            self.assertIs(signal.getsignal(signal.SIGTERM), _custom_term)
+
+            # SIGINT with default_int_handler -> cleans up AND chains to raise KeyboardInterrupt!
+            int_events: list[str] = []
+            signal.signal(signal.SIGINT, signal.default_int_handler)
+            with mock.patch.object(
+                rb,
+                "cleanup_all_active_kernel_handles",
+                side_effect=lambda: int_events.append("cleanup_int"),
+            ):
+                with self.assertRaises(KeyboardInterrupt):
+                    with rb.install_kernel_handle_signal_cleanup():
+                        os.kill(os.getpid(), signal.SIGINT)
+            self.assertEqual(int_events, ["cleanup_int"])
+            self.assertIs(signal.getsignal(signal.SIGINT), signal.default_int_handler)
+
+            # SIG_IGN MUST be preserved untouched!
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            with rb.install_kernel_handle_signal_cleanup():
+                self.assertEqual(signal.getsignal(signal.SIGTERM), signal.SIG_IGN)
+            self.assertEqual(signal.getsignal(signal.SIGTERM), signal.SIG_IGN)
+        finally:
+            signal.signal(signal.SIGTERM, orig_term)
+            signal.signal(signal.SIGINT, orig_int)
+
+        # ------------------------------------------------------------------
+        # 2) Real SIGTERM DURING run_production_evaluation paid preflight
+        #    (while preflight rsia serve is running BEFORE VerifiedKernelHandle is returned!):
+        #    Preflight rsia serve PID MUST exit, stage_dir MUST be deleted, and
+        #    an outer custom SIGTERM handler MUST be chained!
+        # ------------------------------------------------------------------
+        ready_pf = root / "preflight-ready.json"
+        chained_marker = root / "preflight-chained.txt"
+        pf_child_code = """
+import contextlib, ctypes, fcntl, json, os, platform, signal, subprocess, sys, time
+from pathlib import Path
+from unittest import mock
+
+cfg = json.loads(sys.argv[1])
+sys.path.insert(0, cfg["repo_root"])
+from eval.memmin import rsia_backend as rb
+from eval.runner import run_eval
+
+@contextlib.contextmanager
+def _seam():
+    if platform.system() == "Linux":
+        yield
+        return
+    lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+    lib.proc_pidpath.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+    lib.proc_pidpath.restype = ctypes.c_int
+    def _mac_spawn(exec_fd, argv_tail, *, env, stdin=subprocess.DEVNULL, stdout=None, stderr=None):
+        p_bytes = fcntl.fcntl(exec_fd, 50, b"\\x00" * 1024).split(b"\\x00", 1)[0]
+        return subprocess.Popen(["rsia", *argv_tail], executable=p_bytes.decode("utf-8"), stdin=stdin, stdout=stdout, stderr=stderr, env=dict(env))
+    def _mac_stat_exe(pid):
+        buf = ctypes.create_string_buffer(4096)
+        if lib.proc_pidpath(int(pid), buf, 4096) <= 0:
+            raise FileNotFoundError(f"pid {pid} gone")
+        st = os.stat(buf.value.decode("utf-8"))
+        return int(st.st_dev), int(st.st_ino)
+    def _mac_hdr(fd):
+        m = os.pread(fd, 4, 0)
+        if m not in (b"\\x7fELF", b"\\xcf\\xfa\\xed\\xfe", b"\\xfe\\xed\\xfa\\xcf", b"\\xce\\xfa\\xed\\xfe", b"\\xca\\xfe\\xba\\xbe"):
+            raise rb.PaidKernelIdentityError("bad header")
+    def _mac_sock(pid, port, **_kw):
+        os.kill(int(pid), 0)
+    with (
+        mock.patch.object(sys, "platform", "linux"),
+        mock.patch.object(rb, "_spawn_from_exec_fd", _mac_spawn),
+        mock.patch.object(rb, "_stat_proc_pid_exe", _mac_stat_exe),
+        mock.patch.object(rb, "_verify_elf_executable_header", _mac_hdr),
+        mock.patch.object(rb, "_verify_listening_socket_owned_by_pid", _mac_sock),
+    ):
+        yield
+
+def _outer_sigterm(signum, _frame):
+    Path(cfg["chained_marker"]).write_text(f"chained:{signum}\\n", encoding="utf-8")
+    raise SystemExit(77)
+
+signal.signal(signal.SIGTERM, _outer_sigterm)
+
+orig_fetch = rb.RsiaServeProcess.fetch_v1_health
+def _pause_in_preflight(self_srv, *args, **kwargs):
+    res = orig_fetch(self_srv, *args, **kwargs)
+    with rb._ACTIVE_HANDLES_LOCK:
+        pf_stage_dirs = [str(r.stage_dir) for r in rb._ACTIVE_PREFLIGHT_RESOURCES if r.stage_dir is not None]
+    info = {
+        "preflight_pid": int(self_srv._proc.pid),
+        "stage_dir": pf_stage_dirs[0] if pf_stage_dirs else "",
+    }
+    tmp_r = Path(cfg["ready_path"] + ".tmp")
+    tmp_r.write_text(json.dumps(info), encoding="utf-8")
+    os.replace(tmp_r, cfg["ready_path"])
+    time.sleep(60)
+    return res
+
+with (
+    _seam(),
+    mock.patch.object(rb, "REGISTERED_KERNEL_BINARY_SHA256", cfg["sha"]),
+    mock.patch.object(rb.RsiaServeProcess, "fetch_v1_health", _pause_in_preflight),
+    mock.patch.object(run_eval, "_validate_eval_root_for_endpoint", return_value=None),
+):
+    run_eval.run_production_evaluation(
+        ledger=None,
+        repo_root=Path(cfg["repo_root"]),
+        authorization_file="auth.md",
+        model_endpoint="https://api.example.invalid/v1/messages",
+        network_allowlist=("api.example.invalid",),
+        prices={},
+        profile_max_output_tokens=1000,
+        expected_model_version="m1",
+        allowed_request_body_keys=("model",),
+        allowed_request_headers=("content-type",),
+        registration_id="g0-pf-sig-1",
+        level="gate0",
+        eval_root=Path(cfg["eval_root"]),
+        outcomes_path=Path(cfg["eval_root"]) / "outcomes.jsonl",
+        transcript_manifest_path=Path(cfg["eval_root"]) / "manifest.json",
+        registration_commit="a" * 40,
+        shared_host_config_dir=Path(cfg["cfg_dir"]),
+        expected_hook_config_sha256="b" * 64,
+        agent_token_source=Path(cfg["agent_tok"]),
+        budget_line="B-01",
+        part="main",
+        c_cap_usd_micros=500_000,
+        plan=(),
+        require_bwrap_isolation=True,
+        require_grader_bwrap_isolation=True,
+        bwrap_executor_argv=("/usr/bin/true",),
+        rsia_binary=Path(cfg["bin"]),
+        rsia_binary_sha256=cfg["sha"],
+    )
+"""
+        cfg_dir, _ = _make_host_config_dir(root, self.sb)
+        agent_tok = root / "agent-pf.tok"
+        agent_tok.write_text("unused\n", encoding="utf-8")
+        os.chmod(agent_tok, 0o600)
+        pf_cfg = {
+            "repo_root": str(ROOT),
+            "bin": str(good_bin),
+            "sha": good_sha,
+            "eval_root": str(root / "eval-pf-sig"),
+            "cfg_dir": str(cfg_dir),
+            "agent_tok": str(agent_tok),
+            "ready_path": str(ready_pf),
+            "chained_marker": str(chained_marker),
+        }
+        pproc = subprocess.Popen(
+            [sys.executable, "-B", "-c", pf_child_code, json.dumps(pf_cfg)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        pinfo: dict[str, Any] | None = None
+        try:
+            dl_end = time.monotonic() + 20.0
+            while time.monotonic() < dl_end:
+                if ready_pf.exists():
+                    pinfo = json.loads(ready_pf.read_text(encoding="utf-8"))
+                    break
+                if pproc.poll() is not None:
+                    out_s, err_s = pproc.communicate(timeout=5.0)
+                    self.fail(f"preflight SIGTERM child exited early ({pproc.returncode}): {out_s}\n{err_s}")
+                time.sleep(0.05)
+            self.assertIsNotNone(pinfo)
+            assert pinfo is not None
+            pf_pid = int(pinfo["preflight_pid"])
+            pf_stage = Path(pinfo["stage_dir"])
+            self.assertTrue(pf_stage.is_dir())
+            os.kill(pf_pid, 0)
+
+            os.kill(pproc.pid, signal.SIGTERM)
+            rc_p = pproc.wait(timeout=10.0)
+            self.assertEqual(rc_p, 77, "chained outer SIGTERM handler did not execute")
+            self.assertEqual(
+                chained_marker.read_text(encoding="utf-8").strip(),
+                f"chained:{int(signal.SIGTERM)}",
+            )
+            dead = False
+            dl_dead = time.monotonic() + 5.0
+            while time.monotonic() < dl_dead:
+                try:
+                    os.kill(pf_pid, 0)
+                except ProcessLookupError:
+                    dead = True
+                    break
+                time.sleep(0.05)
+            self.assertTrue(dead, f"preflight rsia serve pid={pf_pid} survived SIGTERM")
+            self.assertFalse(pf_stage.exists(), f"preflight stage_dir survived SIGTERM: {pf_stage}")
+        finally:
+            if pproc.poll() is None:
+                pproc.kill()
+                pproc.wait(timeout=5.0)
+            if pproc.stdout is not None:
+                pproc.stdout.close()
+            if pproc.stderr is not None:
+                pproc.stderr.close()
+            if pinfo is not None:
+                try:
+                    os.kill(int(pinfo["preflight_pid"]), signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                if pinfo.get("stage_dir"):
+                    rb._unlock_and_remove_stage_dir(Path(pinfo["stage_dir"]))
+
+    def test_prepaid_item5_stale_stage_dir_cleanup_and_live_lock_safety(self) -> None:
+        """Stale private stage_dir left by SIGKILL is cleaned up on next startup via flock owner lock while live handles and symlinks are never touched (plan2:LC-02a, plan2:P0-5)."""
+        import signal, time
+
+        rb = self.run_eval._active_rsia_backend()
+        root = self._make_owned_temp_base("rsia-prepaid-stale-")
+        iso_tmp = root / "iso-tmp"
+        iso_tmp.mkdir(mode=0o700)
+        victim_dir = root / "victim-dir"
+        victim_dir.mkdir(mode=0o700)
+        (victim_dir / "keep.txt").write_text("safe\n", encoding="utf-8")
+        sym_stage = iso_tmp / f"{rb.KERNEL_STAGE_DIR_PREFIX}symlink"
+        os.symlink(victim_dir, sym_stage)
+
+        good_bin, good_sha = self._write_verified_kernel_stub(root / "bins" / "rsia-st", salt="stale")
+        ready_st = root / "stale-ready.json"
+        child_code = """
+import contextlib, ctypes, fcntl, json, os, platform, subprocess, sys, time
+from pathlib import Path
+from unittest import mock
+
+cfg = json.loads(sys.argv[1])
+sys.path.insert(0, cfg["repo_root"])
+from eval.memmin import rsia_backend as rb
+
+@contextlib.contextmanager
+def _seam():
+    if platform.system() == "Linux":
+        yield
+        return
+    lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+    lib.proc_pidpath.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+    lib.proc_pidpath.restype = ctypes.c_int
+    def _mac_spawn(exec_fd, argv_tail, *, env, stdin=subprocess.DEVNULL, stdout=None, stderr=None):
+        p_bytes = fcntl.fcntl(exec_fd, 50, b"\\x00" * 1024).split(b"\\x00", 1)[0]
+        return subprocess.Popen(["rsia", *argv_tail], executable=p_bytes.decode("utf-8"), stdin=stdin, stdout=stdout, stderr=stderr, env=dict(env))
+    def _mac_stat_exe(pid):
+        buf = ctypes.create_string_buffer(4096)
+        if lib.proc_pidpath(int(pid), buf, 4096) <= 0:
+            raise FileNotFoundError(f"pid {pid} gone")
+        st = os.stat(buf.value.decode("utf-8"))
+        return int(st.st_dev), int(st.st_ino)
+    def _mac_hdr(fd):
+        m = os.pread(fd, 4, 0)
+        if m not in (b"\\x7fELF", b"\\xcf\\xfa\\xed\\xfe", b"\\xfe\\xed\\xfa\\xcf", b"\\xce\\xfa\\xed\\xfe", b"\\xca\\xfe\\xba\\xbe"):
+            raise rb.PaidKernelIdentityError("bad header")
+    def _mac_sock(pid, port, **_kw):
+        os.kill(int(pid), 0)
+    with (
+        mock.patch.object(sys, "platform", "linux"),
+        mock.patch.object(rb, "_spawn_from_exec_fd", _mac_spawn),
+        mock.patch.object(rb, "_stat_proc_pid_exe", _mac_stat_exe),
+        mock.patch.object(rb, "_verify_elf_executable_header", _mac_hdr),
+        mock.patch.object(rb, "_verify_listening_socket_owned_by_pid", _mac_sock),
+    ):
+        yield
+
+with _seam(), mock.patch.object(rb, "REGISTERED_KERNEL_BINARY_SHA256", cfg["sha"]):
+    h = rb.verify_registered_kernel_binary_for_paid_entry(
+        rsia_binary=Path(cfg["bin"]), expected_binary_sha256=cfg["sha"]
+    )
+    tmp_r = Path(cfg["ready_path"] + ".tmp")
+    tmp_r.write_text(json.dumps({"stage_dir": str(rb.VerifiedKernelHandle.stage_dir.fget(h))}), encoding="utf-8")
+    os.replace(tmp_r, cfg["ready_path"])
+    time.sleep(60)
+"""
+        env_iso = dict(os.environ)
+        env_iso["TMPDIR"] = str(iso_tmp)
+        cproc = subprocess.Popen(
+            [
+                sys.executable,
+                "-B",
+                "-c",
+                child_code,
+                json.dumps({"repo_root": str(ROOT), "bin": str(good_bin), "sha": good_sha, "ready_path": str(ready_st)}),
+            ],
+            env=env_iso,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        orphan_stage: Path | None = None
+        try:
+            dl_end = time.monotonic() + 20.0
+            while time.monotonic() < dl_end:
+                if ready_st.exists():
+                    orphan_stage = Path(json.loads(ready_st.read_text(encoding="utf-8"))["stage_dir"])
+                    break
+                if cproc.poll() is not None:
+                    out_s, err_s = cproc.communicate(timeout=5.0)
+                    self.fail(f"stale-stage child exited early ({cproc.returncode}): {out_s}\n{err_s}")
+                time.sleep(0.05)
+            self.assertIsNotNone(orphan_stage)
+            assert orphan_stage is not None
+            self.assertTrue(orphan_stage.is_dir())
+
+            # While child is ALIVE, cleanup_stale_kernel_stage_dirs MUST NOT delete live stage_dir!
+            removed_live = rb.cleanup_stale_kernel_stage_dirs(parent_dir=iso_tmp)
+            self.assertEqual(removed_live, [])
+            self.assertTrue(orphan_stage.is_dir())
+
+            # SIGKILL child -> orphan stage_dir remains on disk!
+            os.kill(cproc.pid, signal.SIGKILL)
+            self.assertEqual(cproc.wait(timeout=10.0), -int(signal.SIGKILL))
+            self.assertTrue(orphan_stage.is_dir())
+        finally:
+            if cproc.poll() is None:
+                cproc.kill()
+                cproc.wait(timeout=5.0)
+            if cproc.stdout is not None:
+                cproc.stdout.close()
+            if cproc.stderr is not None:
+                cproc.stderr.close()
+
+        # Next startup (verify_registered_kernel_binary_for_paid_entry in same TMPDIR)
+        # MUST automatically remove orphan_stage while keeping its own new stage_dir and victim_dir intact!
+        with (
+            self._linux_exec_fd_seam(rb),
+            mock.patch.object(rb, "REGISTERED_KERNEL_BINARY_SHA256", good_sha),
+            mock.patch.dict(os.environ, {"TMPDIR": str(iso_tmp)}),
+            mock.patch.object(tempfile, "tempdir", str(iso_tmp)),
+        ):
+            h_next = rb.verify_registered_kernel_binary_for_paid_entry(
+                rsia_binary=good_bin, expected_binary_sha256=good_sha
+            )
+            try:
+                assert orphan_stage is not None
+                self.assertFalse(orphan_stage.exists(), f"stale stage_dir not cleaned on next startup: {orphan_stage}")
+                self.assertTrue(h_next.stage_dir.is_dir())
+                # Symlink victim directory MUST remain completely untouched!
+                self.assertTrue((victim_dir / "keep.txt").is_file())
+                # Same-process cleanup call MUST NOT remove our own active h_next.stage_dir!
+                self.assertEqual(rb.cleanup_stale_kernel_stage_dirs(parent_dir=iso_tmp), [])
+                self.assertTrue(h_next.stage_dir.is_dir())
+            finally:
+                rb.VerifiedKernelHandle.close(h_next)
 
     def test_zzz_real_host_fixed_roots_untouched_after_suite(self) -> None:
         """Test (k): real /var/lib/rsia-eval-ledger, /var/lib/rsia-eval-ledger-init, and /var/tmp/rsia-eval-root/ledger existence matches pre-suite snapshot."""

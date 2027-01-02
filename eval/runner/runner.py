@@ -414,6 +414,30 @@ class _KernelBoundDispatchGate:
         return str(self._inner_gate.budget_line)
 
     @property
+    def ledger_instance_id(self) -> str | None:
+        return getattr(self._inner_gate, "ledger_instance_id", None)
+
+    def record_kernel_attempt(
+        self, *, arm_run_id: str, kernel_binary_sha256: str
+    ) -> dict[str, str]:
+        return self._inner_gate.record_kernel_attempt(
+            arm_run_id=arm_run_id,
+            kernel_binary_sha256=kernel_binary_sha256,
+        )
+
+    def kernel_attempt_binding(self, arm_run_id: str) -> dict[str, str] | None:
+        fn = getattr(self._inner_gate, "kernel_attempt_binding", None)
+        if callable(fn):
+            return fn(arm_run_id)
+        return None
+
+    def recorded_kernel_attempt_ids(self) -> frozenset[str]:
+        fn = getattr(self._inner_gate, "recorded_kernel_attempt_ids", None)
+        if callable(fn):
+            return frozenset(fn())
+        return frozenset()
+
+    @property
     def identity_violation(self) -> str | None:
         with self._lock:
             return self._identity_violation
@@ -450,6 +474,31 @@ class _KernelBoundDispatchGate:
                     f"(got {type(self._kernel_handle).__name__})"
                 )
             rb.VerifiedKernelHandle.assert_backend_alive(self._kernel_handle)
+            # Verify the dispatch ledger has a durable kernel_attempt binding for this arm_run_id
+            # matching the active attempt, active ledger_instance_id, and this handle's verified digest.
+            kb_fn = getattr(self._inner_gate, "kernel_attempt_binding", None)
+            if not unit_id or not callable(kb_fn):
+                raise rb.PaidKernelIdentityError(
+                    "paid evaluation refused: dispatch gate lacks arm_run_id or kernel_attempt_binding"
+                )
+            binding = kb_fn(unit_id)
+            handle_sha = rb.VerifiedKernelHandle.binary_sha256.fget(self._kernel_handle)
+            active_aid = rb.VerifiedKernelHandle.active_arm_run_id.fget(self._kernel_handle)
+            led_inst = getattr(self._inner_gate, "ledger_instance_id", None)
+            if (
+                not isinstance(binding, Mapping)
+                or type(binding.get("kernel_binary_sha256")) is not str
+                or not hmac.compare_digest(binding["kernel_binary_sha256"], handle_sha)
+                or type(led_inst) is not str
+                or type(binding.get("ledger_instance_id")) is not str
+                or not hmac.compare_digest(binding["ledger_instance_id"], led_inst)
+                or type(active_aid) is not str
+                or active_aid != unit_id
+            ):
+                raise rb.PaidKernelIdentityError(
+                    f"paid evaluation refused: arm_run_id {unit_id!r} lacks a matching "
+                    "active kernel_attempt binding in dispatch ledger"
+                )
         except rb.ManagedBackendExitedError as exc:
             with self._lock:
                 self._lost_by_arm_id[unit_id or "__unknown__"] = str(exc)
@@ -566,6 +615,10 @@ def _make_bound_proxy_factory(
     _factory.dispatch_gate = effective_gate  # type: ignore[attr-defined]
     _factory.recorded_arm_run_ids = effective_gate.recorded_arm_run_ids  # type: ignore[attr-defined]
     _factory.arm_spend_summary = effective_gate.arm_spend_summary  # type: ignore[attr-defined]
+    _factory.record_kernel_attempt = effective_gate.record_kernel_attempt  # type: ignore[attr-defined]
+    _factory.kernel_attempt_binding = effective_gate.kernel_attempt_binding  # type: ignore[attr-defined]
+    _factory.recorded_kernel_attempt_ids = effective_gate.recorded_kernel_attempt_ids  # type: ignore[attr-defined]
+    _factory.ledger_instance_id = effective_gate.ledger_instance_id  # type: ignore[attr-defined]
     _factory.kernel_handle = kernel_handle  # type: ignore[attr-defined]
     _factory.upstream_is_loopback = is_loopback  # type: ignore[attr-defined]
     return _factory
@@ -2636,6 +2689,15 @@ class TwoArmRunner:
                     "dispatch ledger already contains rows for planned arm_run_id(s): "
                     f"{overlap}; refusing to run or re-dispatch"
                 )
+        ka_fn = getattr(self.proxy_factory, "recorded_kernel_attempt_ids", None)
+        if callable(ka_fn):
+            existing_ka = frozenset(ka_fn())
+            ka_overlap = sorted(planned_ids & existing_ka)
+            if ka_overlap:
+                raise PreDispatchCheckError(
+                    "dispatch ledger already contains kernel_attempt record(s) for planned arm_run_id(s): "
+                    f"{ka_overlap}; refusing to run or re-dispatch"
+                )
         return planned_ids
 
     def _run_pre_first_dispatch_once(self) -> None:
@@ -3021,6 +3083,23 @@ class TwoArmRunner:
                                 "paid evaluation refused: exact VerifiedKernelHandle instance is required "
                                 f"(got {type(self.kernel_handle).__name__})"
                             )
+                        if os.path.lexists(instance_dir):
+                            raise rb.PaidKernelIdentityError(
+                                f"paid evaluation refused: instance directory already exists for {arm_run_id!r}: {instance_dir}"
+                            )
+                        rec_ka_fn, _kb_fn, _ka_ids_fn, _led_inst_id = (
+                            self._require_kernel_attempt_ledger_binding()
+                        )
+                        handle_sha = rb.VerifiedKernelHandle.binary_sha256.fget(self.kernel_handle)
+                        try:
+                            ka_binding = rec_ka_fn(
+                                arm_run_id=arm_run_id,
+                                kernel_binary_sha256=handle_sha,
+                            )
+                        except Exception as exc:
+                            raise PreDispatchCheckError(
+                                f"failed to bind kernel_attempt in dispatch ledger for {arm_run_id!r}: {exc}"
+                            ) from exc
                         effective_arm_port, managed_tok, attempt_backend_pid = (
                             rb.VerifiedKernelHandle.start_arm_attempt(
                                 self.kernel_handle,
@@ -3029,6 +3108,8 @@ class TwoArmRunner:
                                 arm=spec.arm,
                                 namespace=f"{self.registration_id}-{arm_run_id}",
                                 actor=f"arm-{spec.arm}",
+                                ledger_instance_id=ka_binding["ledger_instance_id"],
+                                attempt_nonce=ka_binding["attempt_nonce"],
                             )
                         )
                     except rb.PaidKernelIdentityError as exc:
@@ -3717,6 +3798,27 @@ class TwoArmRunner:
             )
         return recovered
 
+    def _require_kernel_attempt_ledger_binding(
+        self,
+    ) -> tuple[Callable[..., dict[str, str]], Callable[[str], dict[str, str] | None], Callable[[], frozenset[str]], str]:
+        """Require dispatch-ledger mutual-binding hooks on proxy_factory whenever kernel_handle is active."""
+        rec_fn = getattr(self.proxy_factory, "record_kernel_attempt", None)
+        kb_fn = getattr(self.proxy_factory, "kernel_attempt_binding", None)
+        ids_fn = getattr(self.proxy_factory, "recorded_kernel_attempt_ids", None)
+        led_inst = getattr(self.proxy_factory, "ledger_instance_id", None)
+        if (
+            not callable(rec_fn)
+            or not callable(kb_fn)
+            or not callable(ids_fn)
+            or not dispatch_ledger.is_valid_ledger_instance_id(led_inst)
+        ):
+            raise PreDispatchCheckError(
+                "kernel_handle runs require a dispatch ledger exposing record_kernel_attempt, "
+                "kernel_attempt_binding, recorded_kernel_attempt_ids, and a valid ledger_instance_id"
+            )
+        assert isinstance(led_inst, str)
+        return rec_fn, kb_fn, ids_fn, led_inst
+
     def _verify_prior_used_attempt_kernel_digest(
         self,
         *,
@@ -3724,17 +3826,44 @@ class TwoArmRunner:
         instances_parent: Path,
         expected_ksha: str,
     ) -> str:
-        """Read and verify `<instances_parent>/<aid>/kernel_attempt.json` against `expected_ksha`.
+        """Mutually verify `<instances_parent>/<aid>/kernel_attempt.json` AND dispatch ledger WAL against `expected_ksha`.
 
         Never backfills a missing digest from the current handle; fails closed
-        with `PreDispatchCheckError` whenever the durable per-attempt record is
-        missing, corrupt, unreadable, or recorded under a different kernel digest.
+        with `PreDispatchCheckError` whenever either the dispatch ledger WAL
+        binding or the on-disk record is missing, corrupt, unreadable,
+        cross-ledger swapped, or recorded under a different kernel digest.
         """
+        _rec_fn, kb_fn, _ids_fn, expected_led_inst = self._require_kernel_attempt_ledger_binding()
+        ledger_binding = kb_fn(aid)
+        if not isinstance(ledger_binding, Mapping):
+            raise PreDispatchCheckError(
+                f"resume refused: prior used attempt {aid!r} has no matching kernel_attempt "
+                "binding in dispatch ledger (possible backfilled or swapped directory)"
+            )
+        b_led_inst = ledger_binding.get("ledger_instance_id")
+        b_ksha = ledger_binding.get("kernel_binary_sha256")
+        b_nonce = ledger_binding.get("attempt_nonce")
+        if (
+            type(b_led_inst) is not str
+            or not hmac.compare_digest(b_led_inst, expected_led_inst)
+        ):
+            raise PreDispatchCheckError(
+                f"resume refused: prior used attempt {aid!r} dispatch ledger binding "
+                f"ledger_instance_id ({b_led_inst!r}) does not match active ledger ({expected_led_inst!r})"
+            )
+        if type(b_ksha) is not str or not hmac.compare_digest(b_ksha, expected_ksha):
+            raise PreDispatchCheckError(
+                f"resume refused: prior used attempt {aid!r} dispatch ledger kernel_binary_sha256 "
+                f"({b_ksha!r}) does not match current VerifiedKernelHandle ({expected_ksha!r})"
+            )
         rb = _active_rsia_backend()
         try:
             prior_ksha = rb.read_kernel_attempt_record_strict(
                 instances_parent / aid,
                 expected_arm_run_id=aid,
+                expected_ledger_instance_id=b_led_inst,
+                expected_attempt_nonce=b_nonce if isinstance(b_nonce, str) else None,
+                require_ledger_binding=True,
             )
         except rb.PaidKernelIdentityError as exc:
             raise PreDispatchCheckError(
@@ -4027,6 +4156,9 @@ class TwoArmRunner:
             rec_fn = getattr(self.proxy_factory, "recorded_arm_run_ids", None)
             if callable(rec_fn):
                 existing_ledger_ids = frozenset(rec_fn())
+            ka_ids_fn = getattr(self.proxy_factory, "recorded_kernel_attempt_ids", None)
+            if callable(ka_ids_fn):
+                existing_ledger_ids = existing_ledger_ids | frozenset(ka_ids_fn())
             self._recover_missing_manifest_entries(
                 existing_rows=existing_rows,
                 manifest_entries=manifest_entries,
