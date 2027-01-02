@@ -404,6 +404,8 @@ def _make_bound_proxy_factory(
     _factory.dispatch_gate = guarded_gate  # type: ignore[attr-defined]
     _factory.recorded_arm_run_ids = guarded_gate.recorded_arm_run_ids  # type: ignore[attr-defined]
     _factory.arm_spend_summary = guarded_gate.arm_spend_summary  # type: ignore[attr-defined]
+    _scheme, _host, _port, _path = metering_proxy._parse_http_url(model_endpoint)
+    _factory.upstream_is_loopback = metering_proxy._is_loopback_ip_literal(_host)  # type: ignore[attr-defined]
     return _factory
 
 
@@ -846,6 +848,11 @@ def validate_outcome_row(
     hsha = row["host_config_paths_sha256"]
     if type(hsha) is not str or _HEX64_RE.fullmatch(hsha) is None:
         errors.append("host_config_paths_sha256 must be 64 lowercase hex characters")
+
+    if "endpoint_class" in row:
+        ec = row["endpoint_class"]
+        if ec not in ("loopback", "non_loopback"):
+            errors.append(f"invalid endpoint_class: {ec!r}")
 
     if level in ("l1", "l2", "l1l2"):
         cid = row["candidate_id"]
@@ -2511,6 +2518,7 @@ class TwoArmRunner:
         latency_ms: int | None,
         subtasks: list[dict[str, Any]] | None,
         metrics: Mapping[str, Any] | None,
+        endpoint_class: str | None = None,
     ) -> dict[str, Any]:
         if invalid_reason:
             y = None
@@ -2567,6 +2575,8 @@ class TwoArmRunner:
         }
         if self.level in ("l1", "l2"):
             row["candidate_id"] = spec.candidate_id
+        if endpoint_class is not None:
+            row["endpoint_class"] = endpoint_class
         schema_level = "gate0" if self.level == "gate0" else self.level
         errs = validate_outcome_row(row, level=schema_level)
         if errs:
@@ -2888,6 +2898,11 @@ class TwoArmRunner:
                     propagating_exc._settled_metrics = self._extract_proxy_metrics(proxy, arm_run_id)  # type: ignore[attr-defined]
                     propagating_exc._moved_paths = sorted(moved_paths_set)  # type: ignore[attr-defined]
                     propagating_exc._latency_ms = cumulative_exec_ms  # type: ignore[attr-defined]
+                    propagating_exc._endpoint_class = (  # type: ignore[attr-defined]
+                        "loopback"
+                        if getattr(proxy, "upstream_is_loopback", None) is True
+                        else None
+                    )
                 except Exception:
                     pass
 
@@ -2942,6 +2957,11 @@ class TwoArmRunner:
             latency_ms=cumulative_exec_ms,
             subtasks=None if invalid_reason else subtask_results,
             metrics=metrics_final,
+            endpoint_class=(
+                "loopback"
+                if getattr(proxy, "upstream_is_loopback", None) is True
+                else None
+            ),
         )
         return row, transcript_hashes, budget_stopped
 
@@ -3687,6 +3707,15 @@ class TwoArmRunner:
                             latency_ms=getattr(exc, "_latency_ms", None),
                             subtasks=None,
                             metrics=settled_m,
+                            endpoint_class=getattr(
+                                exc,
+                                "_endpoint_class",
+                                (
+                                    "loopback"
+                                    if getattr(self.proxy_factory, "upstream_is_loopback", None) is True
+                                    else None
+                                ),
+                            ),
                         )
                         final_hashes = []
                         cleanup_halted = True
@@ -3734,6 +3763,15 @@ class TwoArmRunner:
                                 latency_ms=getattr(exc, "_latency_ms", None),
                                 subtasks=None,
                                 metrics=settled_m,
+                                endpoint_class=getattr(
+                                    exc,
+                                    "_endpoint_class",
+                                    (
+                                        "loopback"
+                                        if getattr(self.proxy_factory, "upstream_is_loopback", None) is True
+                                        else None
+                                    ),
+                                ),
                             )
                             final_hashes = []
                             break
@@ -3787,7 +3825,7 @@ class TwoArmRunner:
                     stopped_reason = "callback_stop"
                     break
 
-            return {
+            summary_out: dict[str, Any] = {
                 "registration_id": self.registration_id,
                 "level": self.level,
                 "outcomes": outcomes,
@@ -3800,6 +3838,12 @@ class TwoArmRunner:
                     manifest_entries
                 ),
             }
+            if (
+                getattr(self.proxy_factory, "upstream_is_loopback", None) is True
+                or any(r.get("endpoint_class") == "loopback" for r in outcomes)
+            ):
+                summary_out["endpoint_class"] = "loopback"
+            return summary_out
         finally:
             self._release_outcomes_dir_lock(lock_fd, lock_key)
 

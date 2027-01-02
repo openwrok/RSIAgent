@@ -309,7 +309,7 @@ def _make_proxy_factory_and_ledger(
     dl = runner_mod.dispatch_ledger
     tmp.mkdir(parents=True, exist_ok=True)
     cred_path = tmp / "provider.key"
-    _write_0600(cred_path, b"sk-test-fixture-credential-0123456789abcdef")
+    _write_0600(cred_path, b"rsia-loopback-placeholder-fixture-0123456789abcdef")
     ledger_dir = tmp / dl.expected_dispatch_relative_dir(budget_line, registration_id)
     dispatches_path = ledger_dir / "dispatches.jsonl"
     wal_path = ledger_dir / "inflight.jsonl"
@@ -2302,7 +2302,7 @@ class RunnerAuditContractTests(unittest.TestCase):
                 agent_tok = tmp / "agent.token"
                 _write_0600(agent_tok, b"agent-tok-guard")
                 cred_file = tmp / "cred.txt"
-                _write_0600(cred_file, b"sk-test-guard")
+                _write_0600(cred_file, b"rsia-loopback-placeholder-guard")
 
                 # Tamper settled_usd_micros from 1000 to 999 in the proxy's prior dispatches.jsonl!
                 tampered_row = json.loads(clean_prior_bytes.decode("utf-8").strip())
@@ -2579,7 +2579,7 @@ class MandatoryDispatchGateEnforcementTests(unittest.TestCase):
             ledger, repo, main_sha, _auth_rel = self._make_ledger_and_repo(tmp)
             self.addCleanup(ledger.close)
             cred_file = tmp / "cred.key"
-            _write_0600(cred_file, b"sk-test-gate1")
+            _write_0600(cred_file, b"rsia-loopback-placeholder-gate1")
 
             with mock.patch.object(
                 self.runner.metering_proxy, "MeteringProxyServer", wraps=self.runner.metering_proxy.MeteringProxyServer
@@ -2693,7 +2693,7 @@ class MandatoryDispatchGateEnforcementTests(unittest.TestCase):
             ledger, repo, main_sha, _auth_rel = self._make_ledger_and_repo(tmp)
             self.addCleanup(ledger.close)
             cred_file = tmp / "cred.key"
-            _write_0600(cred_file, b"sk-test-gate2")
+            _write_0600(cred_file, b"rsia-loopback-placeholder-gate2")
             mp = self.runner.metering_proxy
             bound = mp.BoundDispatchContext(
                 budget_line="B-01",
@@ -2836,7 +2836,7 @@ class MandatoryDispatchGateEnforcementTests(unittest.TestCase):
             ledger, repo, main_sha, auth_rel = self._make_ledger_and_repo(tmp)
             self.addCleanup(ledger.close)
             cred_file = tmp / "cred.key"
-            _write_0600(cred_file, b"sk-test-gate4")
+            _write_0600(cred_file, b"rsia-loopback-placeholder-gate4")
 
             fake_validator = tmp / "fake_budget_validator.py"
             state_file = tmp / "validator_response.json"
@@ -5224,6 +5224,115 @@ class RunnerHardStopInterlockAndNoResumeTests(unittest.TestCase):
             self.assertEqual(len(res["outcomes"]), 2)
             self.assertEqual([o["probe_id"] for o in res["outcomes"]], ["p-00", "p-00"])
             self.assertEqual([o["repeat"] for o in res["outcomes"]], [0, 1])
+
+    def test_loopback_runner_marks_endpoint_class_loopback_on_rows_and_summary(self) -> None:
+        """Loopback evaluation runs stamp endpoint_class='loopback' on every outcome row and run summary (plan2:P0-5, plan2:LC-02a)."""
+        up = _FakeModelUpstream(model="syn-model-loopback-ec")
+        self.addCleanup(up.close)
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            base_commit, repo_src, _exp, tasks = self._build_answer_tasks(tmp, name="ec")
+            cfg_dir, hook_sha = _make_shared_host_config_dir(tmp)
+            agent_tok = tmp / "agent.token"
+            _write_0600(agent_tok, b"tok-ec")
+            _, _, pf, ledger, _ = _make_proxy_factory_and_ledger(
+                tmp / "l-ec",
+                runner_mod=self.runner,
+                upstream=up,
+                budget_line="B-01",
+                registration_id="reg-ec-lb",
+            )
+            self.addCleanup(ledger.close)
+            self.assertIs(pf.upstream_is_loopback, True)
+
+            def _exec_ans(ctx: Any) -> Any:
+                req = urllib.request.Request(
+                    f"{ctx.proxy_url}/v1/messages",
+                    data=json.dumps({"model": up.model, "max_tokens": 500}).encode("utf-8"),
+                    headers={
+                        "Host": f"{up.host}:{up.port}",
+                        "Content-Type": "application/json",
+                    },
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    self.assertEqual(resp.status, 200)
+                    resp.read()
+                (ctx.sandbox.worktree_dir / "ans.txt").write_text("ANSWER: ok\n", encoding="utf-8")
+                return self.runner.ExecutorSessionResult(transcript="ANSWER: ok\n", elapsed_ms=10)
+
+            outcomes_p = tmp / "out-ec" / "outcomes.jsonl"
+            manifest_p = tmp / "out-ec" / "manifest.json"
+            r = self.runner.TwoArmRunner(
+                registration_id="reg-ec-lb",
+                level="gate0",
+                eval_root=tmp / "eval-ec",
+                outcomes_path=outcomes_p,
+                transcript_manifest_path=manifest_p,
+                registration_repo_root=REPO_ROOT,
+                registration_commit=_repo_head_sha(REPO_ROOT),
+                shared_host_config_dir=cfg_dir,
+                expected_hook_config_sha256=hook_sha,
+                proxy_factory=pf,
+                arm_loopback_port=18990,
+                agent_token_source=agent_tok,
+                budget_line="B-01",
+                part="main",
+                c_cap_usd_micros=10_000_000,
+                price_snapshot=_sample_price_snapshot(),
+                expected_model_version=up.model,
+                executor_fn=_exec_ans,
+            )
+            spec = self.runner.ArmRunSpec("syn/r", "c1", "No-Mem-Matched", 0, repo_src, base_commit, (tasks[0],))
+            summary = r.run_all([spec])
+            self.assertEqual(summary.get("endpoint_class"), "loopback")
+            self.assertEqual(len(summary["outcomes"]), 1)
+            self.assertEqual(summary["outcomes"][0].get("endpoint_class"), "loopback")
+            persisted = [
+                json.loads(line)
+                for line in outcomes_p.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            self.assertEqual(len(persisted), 1)
+            self.assertEqual(persisted[0].get("endpoint_class"), "loopback")
+            self.assertEqual(self.runner.validate_outcome_row(persisted[0], level="gate0"), [])
+            bad_row = dict(persisted[0], endpoint_class="bogus")
+            self.assertTrue(self.runner.validate_outcome_row(bad_row, level="gate0"))
+
+            # Non-loopback endpoints still accept real-style credentials (never blocked by loopback placeholder guard).
+            real_key_file = tmp / "real-provider.key"
+            _write_0600(real_key_file, b"sk-ant-api03-real-looking-non-loopback-key-0123456789")
+            mp = self.runner.metering_proxy
+            bound_nl = mp.BoundDispatchContext(
+                budget_line="B-01",
+                registration_id="reg-ec-lb",
+                preimage=mp.ArmRunPreimage(
+                    registration_id="reg-ec-lb",
+                    cluster_id="c1",
+                    arm="No-Mem-Matched",
+                    candidate_id=None,
+                    run_index=0,
+                    attempt_no=0,
+                ),
+                part="main",
+                attempt_no=0,
+                c_cap_usd_micros=10_000_000,
+            )
+            p_nl = mp.MeteringProxyServer(
+                mp.MeteringProxyConfig(
+                    model_endpoint="https://api.example.invalid/v1/messages",
+                    network_allowlist=("api.example.invalid",),
+                    prices=mp.PriceSnapshot.from_dict(_sample_price_snapshot()),
+                    profile_max_output_tokens=2000,
+                    bound_context=bound_nl,
+                    dispatch_gate=pf.dispatch_gate,
+                    expected_model_version=up.model,
+                    allowed_request_body_keys=("model", "max_tokens"),
+                    allowed_request_headers=("content-type",),
+                    credential_file=real_key_file,
+                )
+            )
+            self.assertIs(p_nl.upstream_is_loopback, False)
 
 
 if __name__ == "__main__":
