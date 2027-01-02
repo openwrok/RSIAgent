@@ -7596,7 +7596,7 @@ fn post_commit_timeout_rxs()
 }
 
 /// Process-local table of armed one-shot delays that run inside
-/// `memory_ingest` right after `Session::commit` returns (`plan2:A1-05`,
+/// `memory_ingest` after `Session::commit` returns (`plan2:A1-05`,
 /// `plan2:D-38`, `plan2:D-104`). Compiled only under `feature = "test-seams"`.
 #[cfg(feature = "test-seams")]
 fn after_commit_return_delays()
@@ -7605,19 +7605,6 @@ fn after_commit_return_delays()
         std::sync::Mutex<std::collections::BTreeMap<usize, Duration>>,
     > = std::sync::OnceLock::new();
     DELAYS.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeMap::new()))
-}
-
-/// Process-local table of write-phase timer disarms fired the instant
-/// `Session::commit` returns and enters `after_ingest_commit_return`
-/// (`plan2:A1-05`, `plan2:D-38`, `plan2:D-104`). Compiled only under
-/// `feature = "test-seams"`.
-#[cfg(feature = "test-seams")]
-fn post_commit_timer_disarms()
--> &'static std::sync::Mutex<std::collections::BTreeMap<usize, tokio::sync::oneshot::Sender<()>>> {
-    static DISARMS: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::BTreeMap<usize, tokio::sync::oneshot::Sender<()>>>,
-    > = std::sync::OnceLock::new();
-    DISARMS.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeMap::new()))
 }
 
 impl Store {
@@ -7631,66 +7618,30 @@ impl Store {
     {
         #[cfg(feature = "test-seams")]
         {
-            let key = Arc::as_ptr(&self.audit_chain) as usize;
-            let mut fire_rx = post_commit_timeout_rxs()
+            let fire_rx = post_commit_timeout_rxs()
                 .lock()
                 .ok()
-                .and_then(|mut map| map.remove(&key));
-            let (disarm_tx, mut disarm_rx) = tokio::sync::oneshot::channel();
-            if let Ok(mut map) = post_commit_timer_disarms().lock() {
-                map.insert(key, disarm_tx);
+                .and_then(|mut map| map.remove(&(Arc::as_ptr(&self.audit_chain) as usize)));
+            if let Some(fire_rx) = fire_rx {
+                return tokio::select! {
+                    res = tokio::time::timeout(budget, fut) => res.ok(),
+                    _ = fire_rx => None,
+                };
             }
-            tokio::pin!(fut);
-            let timer = tokio::time::sleep(budget);
-            tokio::pin!(timer);
-            let mut timer_active = true;
-            let res = loop {
-                tokio::select! {
-                    biased;
-                    _ = &mut disarm_rx, if timer_active => {
-                        timer_active = false;
-                        fire_rx = None;
-                    }
-                    out = &mut fut => break Some(out),
-                    _ = &mut timer, if timer_active => break None,
-                    _ = async {
-                        if let Some(rx) = fire_rx.as_mut() {
-                            let _ = rx.await;
-                        } else {
-                            std::future::pending::<()>().await;
-                        }
-                    }, if fire_rx.is_some() => break None,
-                }
-            };
-            if let Ok(mut map) = post_commit_timer_disarms().lock() {
-                map.remove(&key);
-            }
-            res
         }
-        #[cfg(not(feature = "test-seams"))]
-        {
-            tokio::time::timeout(budget, fut).await.ok()
-        }
+        tokio::time::timeout(budget, fut).await.ok()
     }
 
-    /// Hook invoked on the first line after `Session::commit` returns.
-    /// Compiles to a no-op outside `feature = "test-seams"`.
+    /// Hook invoked after `Session::commit` and its write-timeout guard have
+    /// returned. Compiles to a no-op outside `feature = "test-seams"`.
     #[doc(hidden)]
     pub async fn after_ingest_commit_return(&self) {
         #[cfg(feature = "test-seams")]
         {
-            let key = Arc::as_ptr(&self.audit_chain) as usize;
-            if let Some(disarm_tx) = post_commit_timer_disarms()
-                .lock()
-                .ok()
-                .and_then(|mut map| map.remove(&key))
-            {
-                let _ = disarm_tx.send(());
-            }
             let delay = after_commit_return_delays()
                 .lock()
                 .ok()
-                .and_then(|mut map| map.remove(&key));
+                .and_then(|mut map| map.remove(&(Arc::as_ptr(&self.audit_chain) as usize)));
             if let Some(delay) = delay {
                 tokio::time::sleep(delay).await;
             }

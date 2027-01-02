@@ -718,14 +718,15 @@ where
                 .ingest_memory_trace(permit, caller, &ingest_input)
                 .await?;
             session.commit().await?;
-            // 4. COMMIT has returned: never return 503 after this point (plan2:D-38).
-            store.after_ingest_commit_return().await;
+            // Do not check any deadline after `commit` returns (plan2:D-38).
             Ok::<IngestResponse, MemoryError>(resp)
         })
         .await
         .ok_or(IngestError::BudgetExceeded)?
         .map_err(IngestError::from)?;
 
+    // 4. COMMIT has returned: do not check any deadline or return 503 after `commit` (plan2:D-38).
+    store.after_ingest_commit_return().await;
     Ok(response)
 }
 
