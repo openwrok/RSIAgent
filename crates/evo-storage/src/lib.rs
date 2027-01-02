@@ -6716,6 +6716,79 @@ impl Session {
             .collect()
     }
 
+    /// Priority-ordered `(priority, rowid)` page query for unconfigured-namespace
+    /// recovery diagnostics (`plan2:AM-22`, `plan2:MT-12`).
+    ///
+    /// Rows that are not valid JSON objects with a strictly terminal `state`
+    /// (`succeeded`, `failed`, `cancelled`, `blocked`) receive `priority = 0`
+    /// and are returned first, ordered newest-first (`rowid DESC`), so bounded
+    /// scans surface newest non-terminal and malformed management jobs before
+    /// older terminal history.
+    pub async fn unconfigured_job_rows_page_by_namespace(
+        &mut self,
+        namespace: &str,
+        after_cursor: Option<(i64, i64)>,
+    ) -> Result<Vec<(i64, ObjectRowSnapshot)>> {
+        let after_priority = after_cursor.map(|(priority, _)| priority);
+        let after_rowid = after_cursor.map(|(_, rowid)| rowid);
+        let rows = sqlx::query(
+            "WITH ranked AS (
+                 SELECT
+                     rowid,
+                     id,
+                     owner,
+                     body,
+                     CASE
+                         WHEN json_valid(body)
+                          AND json_type(body) = 'object'
+                          AND EXISTS (
+                              SELECT 1 FROM json_each(ranked_src.body) m
+                              WHERE m.key = 'state'
+                                AND m.type = 'text'
+                                AND m.value IN ('succeeded', 'failed', 'cancelled', 'blocked')
+                          )
+                          AND NOT EXISTS (
+                              SELECT 1 FROM json_each(ranked_src.body) m
+                              WHERE m.key = 'state'
+                                AND (
+                                    m.type != 'text'
+                                    OR m.value NOT IN ('succeeded', 'failed', 'cancelled', 'blocked')
+                                )
+                          )
+                         THEN 1
+                         ELSE 0
+                     END AS priority
+                 FROM objects AS ranked_src
+                 WHERE namespace = ? AND kind = 'job'
+             )
+             SELECT priority, rowid, id, owner, body
+             FROM ranked
+             WHERE (? IS NULL OR priority > ? OR (priority = ? AND rowid < ?))
+             ORDER BY priority ASC, rowid DESC
+             LIMIT 64",
+        )
+        .bind(namespace)
+        .bind(after_priority)
+        .bind(after_priority)
+        .bind(after_priority)
+        .bind(after_rowid)
+        .fetch_all(&mut *self.tx)
+        .await
+        .map_err(internal)?;
+        rows.into_iter()
+            .map(|row| {
+                let priority: i64 = row.try_get("priority").map_err(internal)?;
+                let snapshot = ObjectRowSnapshot {
+                    rowid: row.try_get("rowid").map_err(internal)?,
+                    id: row.try_get("id").map_err(internal)?,
+                    owner: row.try_get("owner").map_err(internal)?,
+                    body: row.try_get("body").map_err(internal)?,
+                };
+                Ok((priority, snapshot))
+            })
+            .collect()
+    }
+
     /// Read a bounded page without truncating the collection. Keep this Session
     /// open and use the last rowid as the next cursor until an empty page.
     /// Namespace and kind are always SQL predicates, including the first page.
