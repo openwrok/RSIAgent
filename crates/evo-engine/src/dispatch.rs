@@ -1249,6 +1249,8 @@ impl ManagementDispatcher {
 
     async fn recover_pending_once(&self) -> Result<usize> {
         let mut pending = Vec::new();
+        let mut skipped_terminal_mismatches = 0_usize;
+        let mut skipped_terminal_by_namespace: BTreeMap<String, usize> = BTreeMap::new();
         for namespace in self.recovery_namespaces.iter() {
             let probe = recovery_probe_context(namespace)?;
             let mut session = self.store.session().await?;
@@ -1270,11 +1272,19 @@ impl ManagementDispatcher {
                         continue;
                     };
                     let identity = record.identity();
-                    let job_ctx =
-                        reconstruct_persisted_job_context(namespace, row, &identity, &row.id)?;
                     if is_terminal(identity.state) {
+                        if reconstruct_persisted_job_context(namespace, row, &identity, &row.id)
+                            .is_err()
+                        {
+                            skipped_terminal_mismatches += 1;
+                            *skipped_terminal_by_namespace
+                                .entry(namespace.clone())
+                                .or_insert(0) += 1;
+                        }
                         continue;
                     }
+                    let job_ctx =
+                        reconstruct_persisted_job_context(namespace, row, &identity, &row.id)?;
                     if self
                         .active_workers
                         .lock()
@@ -1289,9 +1299,33 @@ impl ManagementDispatcher {
             }
             session.commit().await?;
         }
+        if skipped_terminal_mismatches > 0 {
+            eprintln!(
+                "{}",
+                serde_json::json!({
+                    "event": "management_recovery_skipped_terminal_binding_mismatches",
+                    "skipped_count": skipped_terminal_mismatches,
+                    "by_namespace": skipped_terminal_by_namespace,
+                })
+            );
+        }
         let count = pending.len();
         for (ctx, record) in pending {
             let identity = record.identity();
+            if self.require_trusted(&ctx).is_err() {
+                eprintln!(
+                    "{}",
+                    serde_json::json!({
+                        "event": "management_recovery_unconfigured_actor_job",
+                        "namespace": ctx.namespace(),
+                        "job_id": identity.id,
+                        "owner_actor": identity.owner_actor,
+                        "owner_role": identity.owner_role,
+                        "operation": identity.operation,
+                        "state": identity.state,
+                    })
+                );
+            }
             if identity.state == ManagementJobState::Queued
                 && record.generation() == 0
                 && identity.lease_token.is_none()
@@ -1305,7 +1339,76 @@ impl ManagementDispatcher {
                 self.spawn_reconciliation(ctx, old, ObservedWorkerExit::Restarted)?;
             }
         }
+        self.report_unconfigured_namespace_non_terminal_jobs().await;
         Ok(count)
+    }
+
+    async fn report_unconfigured_namespace_non_terminal_jobs(&self) {
+        let Ok(mut session) = self.store.session().await else {
+            return;
+        };
+        let Ok(namespaces) = session.object_namespaces_by_kind("job").await else {
+            return;
+        };
+        let mut by_namespace: BTreeMap<String, BTreeMap<&'static str, usize>> = BTreeMap::new();
+        let mut total_non_terminal = 0_usize;
+        for namespace in namespaces {
+            if self.recovery_namespaces.contains(&namespace) {
+                continue;
+            }
+            let mut cursor = None;
+            let mut seen = 0_usize;
+            let mut counts: BTreeMap<&'static str, usize> = BTreeMap::new();
+            loop {
+                let Ok(rows) = session
+                    .object_rows_page_by_namespace(&namespace, "job", cursor)
+                    .await
+                else {
+                    break;
+                };
+                if rows.is_empty() {
+                    break;
+                }
+                seen += rows.len();
+                for row in &rows {
+                    let Ok(Some(record)) =
+                        evo_storage::decode_management_job_for_recovery(&row.id, &row.body)
+                    else {
+                        continue;
+                    };
+                    let state = record.identity().state;
+                    if is_terminal(state) {
+                        continue;
+                    }
+                    let state_label = match state {
+                        ManagementJobState::Queued => "queued",
+                        ManagementJobState::Running => "running",
+                        ManagementJobState::Draining => "draining",
+                        _ => continue,
+                    };
+                    *counts.entry(state_label).or_insert(0) += 1;
+                    total_non_terminal += 1;
+                }
+                if seen >= 10000 {
+                    break;
+                }
+                cursor = rows.last().map(|row| row.rowid);
+            }
+            if !counts.is_empty() {
+                by_namespace.insert(namespace, counts);
+            }
+        }
+        let _ = session.commit().await;
+        if total_non_terminal > 0 {
+            eprintln!(
+                "{}",
+                serde_json::json!({
+                    "event": "management_recovery_unconfigured_namespace_jobs",
+                    "total_non_terminal": total_non_terminal,
+                    "namespaces": by_namespace,
+                })
+            );
+        }
     }
 
     pub async fn submit(
@@ -2247,13 +2350,15 @@ fn reconstruct_persisted_job_context(
     identity: &evo_storage::ManagementJobIdentity<'_>,
     expected_id: &str,
 ) -> Result<Context> {
+    let mismatch = || {
+        Error::Conflict(format!(
+            "management job physical binding differs (namespace={namespace}, job_id={expected_id})"
+        ))
+    };
     if row.owner != identity.owner_actor || identity.id != expected_id || row.id != expected_id {
-        return Err(Error::Conflict(
-            "management job physical binding differs".into(),
-        ));
+        return Err(mismatch());
     }
-    Context::new(namespace, identity.owner_actor, identity.owner_role)
-        .map_err(|_| Error::Conflict("management job physical binding differs".into()))
+    Context::new(namespace, identity.owner_actor, identity.owner_role).map_err(|_| mismatch())
 }
 
 impl ParsedRequest {
