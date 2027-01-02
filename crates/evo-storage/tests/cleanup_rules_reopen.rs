@@ -1822,9 +1822,19 @@ async fn restore_scrub_resets_and_stamps_half_finished_v0_running_job() {
     )
     .await
     .unwrap();
-    let _ = LifecycleStore::cleanup_step(&admin, &store, &job.job_id, 1, 11)
-        .await
-        .unwrap();
+    // Advance until both `dep-running-1` and `dep-running-2` have been entered
+    // into `revoke_cleanup_frontier` with `expanded = 1`, then re-plant
+    // unredacted `SECRET_TEXT` into `dep-running-1` and restore `state='running'`
+    // to simulate an older v0 build whose running job expanded `dep-running-1`
+    // without redacting its body under newer cleanup rules.
+    for tick in 11..16 {
+        let st = LifecycleStore::cleanup_step(&admin, &store, &job.job_id, 10, tick)
+            .await
+            .unwrap();
+        if st.state == CleanupState::Complete {
+            break;
+        }
+    }
     put_object(
         &store,
         "n",
@@ -1850,10 +1860,10 @@ async fn restore_scrub_resets_and_stamps_half_finished_v0_running_job() {
         .execute(&mut conn)
         .await
         .unwrap();
-        // Mark every existing frontier row (`src-half-running`, `dep-running-1`,
-        // `dep-running-2`) already expanded so `restore_scrub` can only clear
-        // `dep-running-1` and `dep-running-2` if reopen genuinely resets the
-        // frontier (`expanded = 0`) before resweeping.
+        // Assert `dep-running-1` is already present in `revoke_cleanup_frontier`
+        // with `expanded = 1` and zero unexpanded rows remain; `closure_is_open`
+        // will not re-queue a node already in the frontier, so `restore_scrub`
+        // can only clear `dep-running-1` if reopen genuinely resets `expanded = 0`.
         sqlx::query(
             "UPDATE revoke_cleanup_frontier SET expanded=1 \
              WHERE namespace='n' AND job_id=?",
@@ -1862,15 +1872,15 @@ async fn restore_scrub_resets_and_stamps_half_finished_v0_running_job() {
         .execute(&mut conn)
         .await
         .unwrap();
-        let expanded_total: i64 = sqlx::query_scalar(
+        let dep1_expanded: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM revoke_cleanup_frontier \
-             WHERE namespace='n' AND job_id=? AND expanded=1",
+             WHERE namespace='n' AND job_id=? AND node_kind='artifact' AND node_id='dep-running-1' AND expanded=1",
         )
         .bind(&job.job_id)
         .fetch_one(&mut conn)
         .await
         .unwrap();
-        assert!(expanded_total > 0);
+        assert_eq!(dep1_expanded, 1);
         let unexpanded_count: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM revoke_cleanup_frontier \
              WHERE namespace='n' AND job_id=? AND expanded=0",
