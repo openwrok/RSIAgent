@@ -1424,8 +1424,9 @@ impl LifecycleStore {
     }
 
     /// Startup scan before binding the serving port: reopens every cleanup job
-    /// across all namespaces whose latest `cleanup_rules_applied` event version
-    /// is below [`CLEANUP_RULES_VERSION`], resetting it to `pending` with
+    /// across all namespaces and all states (`pending`, `running`, `failed`,
+    /// `complete`) whose latest `cleanup_rules_applied` event version is below
+    /// [`CLEANUP_RULES_VERSION`], resetting it to `pending` with
     /// `processed_nodes = 0`, `last_error = NULL`, and every frontier row
     /// unexpanded with cleared cursors (plan2:D-124, plan2:LC-07).
     ///
@@ -1437,7 +1438,7 @@ impl LifecycleStore {
         store: &Store,
         now: i64,
     ) -> Result<CleanupReopenReport> {
-        Self::reopen_outdated_cleanup_jobs_to_version(store, CLEANUP_RULES_VERSION, now).await
+        Self::reopen_outdated_cleanup_jobs_filtered(store, CLEANUP_RULES_VERSION, now, true).await
     }
 
     /// Version-parameterized companion to [`Self::reopen_outdated_cleanup_jobs`]
@@ -1447,6 +1448,27 @@ impl LifecycleStore {
         target_version: u64,
         now: i64,
     ) -> Result<CleanupReopenReport> {
+        Self::reopen_outdated_cleanup_jobs_filtered(store, target_version, now, true).await
+    }
+
+    /// Offline restore-scrub pre-pass: resets and stamps [`CLEANUP_RULES_VERSION`]
+    /// on every non-`complete` cleanup job (`pending`, `running`, `failed`) whose
+    /// latest `cleanup_rules_applied` event version lags behind the current build,
+    /// while leaving older-version `complete` jobs untouched for first startup
+    /// (`plan2:D-124`, `plan2:AM-58`, `plan2:LC-07`).
+    pub async fn reopen_outdated_incomplete_cleanup_jobs(
+        store: &Store,
+        now: i64,
+    ) -> Result<CleanupReopenReport> {
+        Self::reopen_outdated_cleanup_jobs_filtered(store, CLEANUP_RULES_VERSION, now, false).await
+    }
+
+    async fn reopen_outdated_cleanup_jobs_filtered(
+        store: &Store,
+        target_version: u64,
+        now: i64,
+        include_complete: bool,
+    ) -> Result<CleanupReopenReport> {
         valid_time(now)?;
         if target_version == 0 {
             return Err(Error::Invalid("cleanup rules version must be >= 1".into()));
@@ -1454,7 +1476,7 @@ impl LifecycleStore {
         // Read-only pre-check: guarantee zero SQLite writes when nothing is outdated.
         let mut read_conn = store.pool.acquire().await.map_err(internal)?;
         let (jobs_scanned, outdated) =
-            find_outdated_cleanup_jobs(&mut read_conn, target_version).await?;
+            find_outdated_cleanup_jobs(&mut read_conn, target_version, include_complete).await?;
         drop(read_conn);
         if outdated.is_empty() {
             return Ok(CleanupReopenReport {
@@ -1469,7 +1491,8 @@ impl LifecycleStore {
             .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(internal)?;
-        let (jobs_scanned, outdated) = find_outdated_cleanup_jobs(&mut tx, target_version).await?;
+        let (jobs_scanned, outdated) =
+            find_outdated_cleanup_jobs(&mut tx, target_version, include_complete).await?;
         let mut reopened = Vec::with_capacity(outdated.len());
         for job in outdated {
             sqlx::query(
@@ -1565,6 +1588,7 @@ fn parse_cleanup_rules_applied_version(raw: Option<&str>) -> u64 {
 async fn find_outdated_cleanup_jobs(
     conn: &mut sqlx::SqliteConnection,
     target_version: u64,
+    include_complete: bool,
 ) -> Result<(u64, Vec<OutdatedCleanupJob>)> {
     let rows = sqlx::query(
         "SELECT namespace, job_id, source_kind, source_id, state
@@ -1583,6 +1607,9 @@ async fn find_outdated_cleanup_jobs(
         let source_id: String = row.try_get("source_id").map_err(internal)?;
         let state_raw: String = row.try_get("state").map_err(internal)?;
         let previous_state = CleanupState::parse(&state_raw)?;
+        if !include_complete && previous_state == CleanupState::Complete {
+            continue;
+        }
         let latest_details: Option<String> = sqlx::query_scalar(
             "SELECT details FROM revoke_cleanup_events
              WHERE namespace=? AND job_id=? AND event_kind='cleanup_rules_applied'

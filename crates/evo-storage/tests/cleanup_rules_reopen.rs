@@ -2,15 +2,26 @@
 //! (plan2:D-124, plan2:AM-58, plan2:LC-07).
 
 use evo_core::capacity::CapacityItem;
+use evo_core::extraction_permit::ExtractionPermit;
 use evo_core::{Context, Error, Role, hash};
 use evo_storage::Store;
 use evo_storage::lifecycle::{
     CLEANUP_RULES_VERSION, CleanupReopenReport, CleanupState, LifecycleStore, ReopenedCleanupJob,
     TypedObjectRef, read_control_plane_facts,
 };
+use evo_storage::memory::banks::{ConfigureBankRequest, CreateBankRequest, DataUse, InstanceKind};
+use evo_storage::memory::ingest::{IngestCandidate, IngestInput};
+use evo_storage::memory::scrub::restore_scrub;
 use serde_json::{Value, json};
 use sqlx::{Connection, Row, SqliteConnection, sqlite::SqliteConnectOptions};
+use std::collections::BTreeMap;
 use std::path::Path;
+use std::process::Command;
+
+const RESTORE_SCRIPT: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../scripts/restore_backup.py"
+);
 
 const SECRET_TEXT: &str = "cleanup-reopen-secret-body-marker";
 
@@ -889,4 +900,717 @@ async fn admin_retry_of_failed_job_records_cleanup_rules_applied() {
         applied[0].2,
         json!({"rules_version": CLEANUP_RULES_VERSION})
     );
+}
+
+fn sqlite_header_change_counter(path: &Path) -> [u8; 4] {
+    let bytes = std::fs::read(path).unwrap();
+    assert!(bytes.len() >= 28);
+    [bytes[24], bytes[25], bytes[26], bytes[27]]
+}
+
+#[tokio::test]
+async fn reopen_and_resweep_memory_record_source_clears_missed_content_at_current_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mem-reopen.sqlite3");
+    let store = Store::open(&path).await.unwrap();
+    let admin = ctx("n", "admin", Role::Admin);
+    let host = ctx("n", "host-1", Role::Host);
+
+    let (bank_id, bank_epoch_id) = {
+        let mut s = store.session().await.unwrap();
+        let created = s
+            .create_memory_bank(
+                &admin,
+                InstanceKind::PersistentDev,
+                &CreateBankRequest {
+                    request_key: "create-mem-reopen".into(),
+                    repo_id: "repo".into(),
+                    bank_label: "main".into(),
+                    data_use: DataUse::Development,
+                },
+            )
+            .await
+            .unwrap();
+        s.configure_memory_bank(
+            &admin,
+            &ConfigureBankRequest {
+                request_key: "enable-mem-reopen".into(),
+                bank_id: created.bank_id.clone(),
+                allow_host_scope_promotion: None,
+                extraction_enabled: Some(true),
+            },
+        )
+        .await
+        .unwrap();
+        s.put(
+            &admin,
+            "artifact",
+            "svc-run-mem-1",
+            "admin",
+            &json!({
+                "id": "svc-run-mem-1",
+                "owner": "agent",
+                "goal": "g",
+                "snapshot_id": "snap-mem-1",
+                "improver_version": "unavailable",
+                "capabilities": [],
+                "status": "prepared",
+                "source": "trusted_host_snapshot",
+                "created_at": 1,
+                "host_class": "claude",
+                "ingress": "http"
+            }),
+        )
+        .await
+        .unwrap();
+        s.put_edge(
+            &admin,
+            "artifact",
+            "svc-run-mem-1",
+            "artifact",
+            "snap-mem-1",
+        )
+        .await
+        .unwrap();
+        let ingested = s
+            .ingest_memory_trace(
+                ExtractionPermit::test_only_bypass_kill_switch(),
+                &host,
+                &IngestInput {
+                    bank_id: created.bank_id.clone(),
+                    bank_epoch_id: created.bank_epoch_id.clone(),
+                    ingest_id: "ing-mem-reopen-1".into(),
+                    run_id: "svc-run-mem-1".into(),
+                    scope_id: "project".into(),
+                    role_tag: "coder".into(),
+                    payload_sha256: "a".repeat(64),
+                    actor_host: "host-1".into(),
+                    actor_host_class: "claude".into(),
+                    echo_spans_json: "[]".into(),
+                    echo_spans_truncated: false,
+                    redactions: BTreeMap::new(),
+                    gap_reasons: Vec::new(),
+                    candidates: vec![IngestCandidate {
+                        signal_sha256: hash(b"sig-mem-reopen-1"),
+                        narrative_summary: format!("secret narrative {SECRET_TEXT}"),
+                        own_details: Some(format!("secret details {SECRET_TEXT}")),
+                    }],
+                    code_round: None,
+                },
+            )
+            .await
+            .unwrap();
+        let record_id = ingested.records[0].record_id.clone();
+        s.put(
+            &admin,
+            "artifact",
+            "derived-from-mem",
+            "admin",
+            &json!({
+                "id": "derived-from-mem",
+                "schema_version": "rsia.repair_template.v1",
+                "payload": SECRET_TEXT
+            }),
+        )
+        .await
+        .unwrap();
+        s.put_edge(
+            &admin,
+            "artifact",
+            "derived-from-mem",
+            "memory_record",
+            &record_id,
+        )
+        .await
+        .unwrap();
+        s.commit().await.unwrap();
+        (created.bank_id, record_id)
+    };
+    let record_id = bank_epoch_id;
+
+    let mem_source = TypedObjectRef {
+        kind: "memory_record".into(),
+        id: record_id.clone(),
+    };
+    let job = LifecycleStore::begin_revoke(&admin, &store, mem_source, "revoke mem record", 10)
+        .await
+        .unwrap();
+    assert_eq!(
+        drive_to_terminal(&store, "n", &job.job_id, 11).await,
+        CleanupState::Complete
+    );
+
+    // Simulate an older version-0 completed sweep that missed record text, token postings,
+    // and downstream artifact content, and lacked a cleanup_rules_applied event.
+    delete_rules_applied_events(&path, "n", &job.job_id).await;
+    {
+        let mut conn = open_raw(&path).await;
+        sqlx::query(
+            "UPDATE memory_records
+             SET state='active', ended_seq=NULL, narrative_summary=?, own_details=?
+             WHERE bank_id=? AND record_id=?",
+        )
+        .bind(format!("legacy missed {SECRET_TEXT}"))
+        .bind(format!("legacy details {SECRET_TEXT}"))
+        .bind(&bank_id)
+        .bind(&record_id)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE memory_banks SET active_count = active_count + 1 WHERE bank_id=?")
+            .bind(&bank_id)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO memory_token_postings(bank_id,token,record_id,term_freq,doc_len,tokenizer_version)
+             VALUES(?,'legacysecret',?,1,2,'tok-v1')",
+        )
+        .bind(&bank_id)
+        .bind(&record_id)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        conn.close().await.unwrap();
+    }
+    put_object(
+        &store,
+        "n",
+        "artifact",
+        "derived-from-mem",
+        &json!({
+            "id": "derived-from-mem",
+            "schema_version": "rsia.repair_template.v1",
+            "payload": SECRET_TEXT
+        }),
+        None,
+    )
+    .await;
+
+    // Startup reopen resets the memory_record-sourced job to pending without auto-cleaning.
+    let report = LifecycleStore::reopen_outdated_cleanup_jobs(&store, 100)
+        .await
+        .unwrap();
+    assert_eq!(
+        report.reopened,
+        vec![ReopenedCleanupJob {
+            namespace: "n".into(),
+            job_id: job.job_id.clone(),
+            source_kind: "memory_record".into(),
+            source_id: record_id.clone(),
+            from_version: 0,
+            to_version: CLEANUP_RULES_VERSION,
+            previous_state: CleanupState::Complete,
+        }]
+    );
+    // Reopen must not auto-execute cleanup before explicit continuation.
+    let pre_state: String = {
+        let mut conn = open_raw(&path).await;
+        let v: String =
+            sqlx::query_scalar("SELECT state FROM memory_records WHERE bank_id=? AND record_id=?")
+                .bind(&bank_id)
+                .bind(&record_id)
+                .fetch_one(&mut conn)
+                .await
+                .unwrap();
+        conn.close().await.unwrap();
+        v
+    };
+    assert_eq!(pre_state, "active");
+
+    // Continuing the reopened job rescans from the memory_record source and clears all missed content.
+    assert_eq!(
+        drive_to_terminal(&store, "n", &job.job_id, 101).await,
+        CleanupState::Complete
+    );
+    {
+        let mut conn = open_raw(&path).await;
+        let row = sqlx::query(
+            "SELECT state, narrative_summary, own_details, inherited_details_block
+             FROM memory_records WHERE bank_id=? AND record_id=?",
+        )
+        .bind(&bank_id)
+        .bind(&record_id)
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        assert_eq!(row.get::<String, _>("state"), "revoked");
+        assert!(row.get::<Option<String>, _>("narrative_summary").is_none());
+        assert!(row.get::<Option<String>, _>("own_details").is_none());
+        assert!(
+            row.get::<Option<String>, _>("inherited_details_block")
+                .is_none()
+        );
+        let postings: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM memory_token_postings WHERE bank_id=? AND record_id=?",
+        )
+        .bind(&bank_id)
+        .bind(&record_id)
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        assert_eq!(postings, 0);
+        conn.close().await.unwrap();
+    }
+    {
+        let mut s = store.session().await.unwrap();
+        let derived: Value = s
+            .need(&admin, "artifact", "derived-from-mem")
+            .await
+            .unwrap();
+        assert_eq!(derived["schema_version"], "rsia.redacted.v1");
+        assert!(!derived.to_string().contains(SECRET_TEXT));
+        s.commit().await.unwrap();
+    }
+
+    // Subsequent startup reopen sees current rules version and writes nothing.
+    store.close().await;
+    let counter_before = sqlite_header_change_counter(&path);
+    let sha_before = hash(&std::fs::read(&path).unwrap());
+    let store = Store::open(&path).await.unwrap();
+    let again = LifecycleStore::reopen_outdated_cleanup_jobs(&store, 200)
+        .await
+        .unwrap();
+    assert!(again.reopened.is_empty());
+    store.close().await;
+    assert_eq!(sqlite_header_change_counter(&path), counter_before);
+    assert_eq!(hash(&std::fs::read(&path).unwrap()), sha_before);
+}
+
+#[tokio::test]
+async fn restore_scrub_stamps_rules_version_on_replayed_job_so_startup_reopen_writes_zero() {
+    let dir = tempfile::tempdir().unwrap();
+    let live_path = dir.path().join("live.sqlite3");
+    let backup_path = dir.path().join("restored.sqlite3");
+    let store = Store::open(&live_path).await.unwrap();
+    let admin = ctx("n", "admin", Role::Admin);
+    let host = ctx("n", "host-1", Role::Host);
+
+    let (bank_id, record_id) = {
+        let mut s = store.session().await.unwrap();
+        let created = s
+            .create_memory_bank(
+                &admin,
+                InstanceKind::PersistentDev,
+                &CreateBankRequest {
+                    request_key: "create-scrub-reopen".into(),
+                    repo_id: "repo".into(),
+                    bank_label: "main".into(),
+                    data_use: DataUse::Development,
+                },
+            )
+            .await
+            .unwrap();
+        s.configure_memory_bank(
+            &admin,
+            &ConfigureBankRequest {
+                request_key: "enable-scrub-reopen".into(),
+                bank_id: created.bank_id.clone(),
+                allow_host_scope_promotion: None,
+                extraction_enabled: Some(true),
+            },
+        )
+        .await
+        .unwrap();
+        s.bump_watermark(&admin, &"0".repeat(64)).await.unwrap();
+        s.put(
+            &admin,
+            "artifact",
+            "svc-run-scrub-1",
+            "admin",
+            &json!({
+                "id": "svc-run-scrub-1",
+                "owner": "agent",
+                "goal": "g",
+                "snapshot_id": "snap-scrub-1",
+                "improver_version": "unavailable",
+                "capabilities": [],
+                "status": "prepared",
+                "source": "trusted_host_snapshot",
+                "created_at": 1,
+                "host_class": "claude",
+                "ingress": "http"
+            }),
+        )
+        .await
+        .unwrap();
+        s.put_edge(
+            &admin,
+            "artifact",
+            "svc-run-scrub-1",
+            "artifact",
+            "snap-scrub-1",
+        )
+        .await
+        .unwrap();
+        let ingested = s
+            .ingest_memory_trace(
+                ExtractionPermit::test_only_bypass_kill_switch(),
+                &host,
+                &IngestInput {
+                    bank_id: created.bank_id.clone(),
+                    bank_epoch_id: created.bank_epoch_id.clone(),
+                    ingest_id: "ing-scrub-1".into(),
+                    run_id: "svc-run-scrub-1".into(),
+                    scope_id: "project".into(),
+                    role_tag: "coder".into(),
+                    payload_sha256: "b".repeat(64),
+                    actor_host: "host-1".into(),
+                    actor_host_class: "claude".into(),
+                    echo_spans_json: "[]".into(),
+                    echo_spans_truncated: false,
+                    redactions: BTreeMap::new(),
+                    gap_reasons: Vec::new(),
+                    candidates: vec![IngestCandidate {
+                        signal_sha256: hash(b"sig-scrub-1"),
+                        narrative_summary: format!("scrubbed {SECRET_TEXT}"),
+                        own_details: Some(format!("scrubbed detail {SECRET_TEXT}")),
+                    }],
+                    code_round: None,
+                },
+            )
+            .await
+            .unwrap();
+        s.commit().await.unwrap();
+        (created.bank_id, ingested.records[0].record_id.clone())
+    };
+
+    // Snapshot backup DB before revoking on live.
+    {
+        let mut conn = open_raw(&live_path).await;
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "VACUUM INTO '{}'",
+            backup_path.display()
+        )))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        conn.close().await.unwrap();
+    }
+
+    // Revoke on live DB and replay via scripts/restore_backup.py::replay_delta (which writes
+    // a pending cleanup job without any cleanup_rules_applied event).
+    let revoked = LifecycleStore::begin_revoke(
+        &admin,
+        &store,
+        TypedObjectRef {
+            kind: "artifact".into(),
+            id: "svc-run-scrub-1".into(),
+        },
+        "revoked after backup",
+        10,
+    )
+    .await
+    .unwrap();
+    store.close().await;
+
+    let event = json!([{
+        "namespace": "n",
+        "source_kind": "artifact",
+        "source_id": "svc-run-scrub-1",
+        "reason": "revoked after backup",
+        "seq": revoked.watermark_seq,
+        "digest": revoked.watermark_digest,
+        "created_at": 10
+    }]);
+    let py = "import importlib.util,json,sys
+spec=importlib.util.spec_from_file_location('restore_backup',sys.argv[1])
+module=importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+module.replay_delta(sys.argv[2],json.loads(sys.argv[3]))";
+    let out = Command::new("python3")
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .args(["-c", py, RESTORE_SCRIPT])
+        .arg(&backup_path)
+        .arg(event.to_string())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+
+    // Confirm restore_backup.py created the pending cleanup job with zero rules_applied events.
+    let replayed_job_id: String = {
+        let mut conn = open_raw(&backup_path).await;
+        let jid: String = sqlx::query_scalar(
+            "SELECT job_id FROM revoke_cleanup_jobs WHERE namespace='n' AND state='pending'",
+        )
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        conn.close().await.unwrap();
+        jid
+    };
+    let events_before = cleanup_events(&backup_path, "n", &replayed_job_id).await;
+    assert!(
+        events_before
+            .iter()
+            .all(|(k, _, _)| k != "cleanup_rules_applied"),
+        "restore script must not write cleanup_rules_applied: {events_before:?}"
+    );
+
+    // Offline restore_scrub stamps CLEANUP_RULES_VERSION before running the job to complete.
+    {
+        let scrub_store = Store::open_for_restore_scrub(&backup_path).await.unwrap();
+        let report = restore_scrub(&scrub_store).await.unwrap();
+        assert_eq!(report.cleanup_jobs_run, 1);
+        scrub_store.close().await;
+    }
+
+    let events_after = cleanup_events(&backup_path, "n", &replayed_job_id).await;
+    let last_applied = events_after
+        .iter()
+        .rev()
+        .find(|(k, _, _)| k == "cleanup_rules_applied")
+        .expect("restore_scrub must stamp cleanup_rules_applied");
+    assert_eq!(
+        last_applied.2,
+        json!({"rules_version": CLEANUP_RULES_VERSION})
+    );
+    assert!(
+        events_after
+            .iter()
+            .any(|(k, _, d)| k == "cleanup_resweep_reopened"
+                && d["from_version"] == 0
+                && d["to_version"] == CLEANUP_RULES_VERSION
+                && d["previous_state"] == "pending"),
+        "expected cleanup_resweep_reopened audit trail: {events_after:?}"
+    );
+
+    // Verify revoked record was cleared by scrub.
+    {
+        let mut conn = open_raw(&backup_path).await;
+        let state: String =
+            sqlx::query_scalar("SELECT state FROM memory_records WHERE bank_id=? AND record_id=?")
+                .bind(&bank_id)
+                .bind(&record_id)
+                .fetch_one(&mut conn)
+                .await
+                .unwrap();
+        assert_eq!(state, "revoked");
+        conn.close().await.unwrap();
+    }
+
+    // Immediate startup reopen after restore_scrub must perform zero SQLite writes.
+    let counter_before = sqlite_header_change_counter(&backup_path);
+    let sha_before = hash(&std::fs::read(&backup_path).unwrap());
+    let store = Store::open(&backup_path).await.unwrap();
+    let reopen = LifecycleStore::reopen_outdated_cleanup_jobs(&store, 500)
+        .await
+        .unwrap();
+    assert_eq!(reopen.jobs_scanned, 1);
+    assert!(
+        reopen.reopened.is_empty(),
+        "startup reopen after restore_scrub must not reopen replayed job: {reopen:?}"
+    );
+    store.close().await;
+    assert_eq!(sqlite_header_change_counter(&backup_path), counter_before);
+    assert_eq!(hash(&std::fs::read(&backup_path).unwrap()), sha_before);
+}
+
+#[tokio::test]
+async fn restore_scrub_resets_and_stamps_half_finished_v0_pending_job_and_skips_v0_complete() {
+    // Part 1: backup containing a half-finished version-0 pending cleanup job (frontier partially
+    // expanded and earlier version missed content) is reset, stamped, re-swept to complete, and
+    // leaves immediate startup reopen with zero writes.
+    let dir1 = tempfile::tempdir().unwrap();
+    let db1 = dir1.path().join("half-pending.sqlite3");
+    let store1 = Store::open(&db1).await.unwrap();
+    let admin = ctx("n", "admin", Role::Admin);
+    put_source(&store1, "n", "src-half").await;
+    put_object(
+        &store1,
+        "n",
+        "artifact",
+        "dep-half-1",
+        &json!({
+            "id": "dep-half-1",
+            "schema_version": "rsia.repair_template.v1",
+            "payload": SECRET_TEXT
+        }),
+        Some("src-half"),
+    )
+    .await;
+    put_object(
+        &store1,
+        "n",
+        "artifact",
+        "dep-half-2",
+        &json!({
+            "id": "dep-half-2",
+            "schema_version": "rsia.repair_template.v1",
+            "payload": SECRET_TEXT
+        }),
+        Some("src-half"),
+    )
+    .await;
+    let half_job =
+        LifecycleStore::begin_revoke(&admin, &store1, source_ref("src-half"), "half", 10)
+            .await
+            .unwrap();
+    // Advance one small step so frontier rows are partially expanded, then strip version-0
+    // event and restore dep-half-1 plaintext to simulate a half-done version-0 pending job.
+    let _ = LifecycleStore::cleanup_step(&admin, &store1, &half_job.job_id, 1, 11)
+        .await
+        .unwrap();
+    put_object(
+        &store1,
+        "n",
+        "artifact",
+        "dep-half-1",
+        &json!({
+            "id": "dep-half-1",
+            "schema_version": "rsia.repair_template.v1",
+            "payload": SECRET_TEXT
+        }),
+        None,
+    )
+    .await;
+    store1.close().await;
+    delete_rules_applied_events(&db1, "n", &half_job.job_id).await;
+    {
+        let mut conn = open_raw(&db1).await;
+        sqlx::query(
+            "UPDATE revoke_cleanup_jobs SET state='pending', processed_nodes=1
+             WHERE namespace='n' AND job_id=?",
+        )
+        .bind(&half_job.job_id)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE revoke_cleanup_frontier SET expanded=1
+             WHERE namespace='n' AND job_id=? AND node_kind='run' AND node_id='src-half'",
+        )
+        .bind(&half_job.job_id)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        conn.close().await.unwrap();
+    }
+
+    {
+        let scrub_store = Store::open_for_restore_scrub(&db1).await.unwrap();
+        let report = restore_scrub(&scrub_store).await.unwrap();
+        assert_eq!(report.cleanup_jobs_run, 1);
+        scrub_store.close().await;
+    }
+
+    let events1 = cleanup_events(&db1, "n", &half_job.job_id).await;
+    let last_applied1 = events1
+        .iter()
+        .rev()
+        .find(|(k, _, _)| k == "cleanup_rules_applied")
+        .expect("half-finished v0 pending job must receive cleanup_rules_applied");
+    assert_eq!(
+        last_applied1.2,
+        json!({"rules_version": CLEANUP_RULES_VERSION})
+    );
+    assert!(
+        events1
+            .iter()
+            .any(|(k, _, d)| k == "cleanup_resweep_reopened"
+                && d["from_version"] == 0
+                && d["to_version"] == CLEANUP_RULES_VERSION
+                && d["previous_state"] == "pending")
+    );
+
+    // Verify both dependent artifacts were cleared (proving frontier was reset before resweep)
+    // and immediate startup reopen writes zero bytes.
+    let counter_before = sqlite_header_change_counter(&db1);
+    let sha_before = hash(&std::fs::read(&db1).unwrap());
+    {
+        let store = Store::open(&db1).await.unwrap();
+        let reopen = LifecycleStore::reopen_outdated_cleanup_jobs(&store, 500)
+            .await
+            .unwrap();
+        assert_eq!(reopen.jobs_scanned, 1);
+        assert!(reopen.reopened.is_empty());
+        store.close().await;
+    }
+    assert_eq!(sqlite_header_change_counter(&db1), counter_before);
+    assert_eq!(hash(&std::fs::read(&db1).unwrap()), sha_before);
+    {
+        let store = Store::open(&db1).await.unwrap();
+        let mut s = store.session().await.unwrap();
+        for dep in ["dep-half-1", "dep-half-2"] {
+            let v: Value = s.need(&admin, "artifact", dep).await.unwrap();
+            assert_eq!(v["schema_version"], "rsia.redacted.v1", "{dep}");
+            assert!(!v.to_string().contains(SECRET_TEXT), "{dep}");
+        }
+        s.commit().await.unwrap();
+        store.close().await;
+    }
+
+    // Part 2: backup containing BOTH an older-version `complete` job AND a version-0 `pending` job.
+    // Offline restore_scrub must stamp and finish only the non-complete job while leaving the
+    // older-version `complete` job untouched for first startup.
+    let dir2 = tempfile::tempdir().unwrap();
+    let db2 = dir2.path().join("mixed-complete-and-pending.sqlite3");
+    let store2 = Store::open(&db2).await.unwrap();
+    put_source(&store2, "n", "src-old-complete").await;
+    put_source(&store2, "n", "src-old-pending").await;
+    let j_complete = LifecycleStore::begin_revoke(
+        &admin,
+        &store2,
+        source_ref("src-old-complete"),
+        "old complete",
+        10,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        drive_to_terminal(&store2, "n", &j_complete.job_id, 11).await,
+        CleanupState::Complete
+    );
+    let j_pending = LifecycleStore::begin_revoke(
+        &admin,
+        &store2,
+        source_ref("src-old-pending"),
+        "old pending",
+        20,
+    )
+    .await
+    .unwrap();
+    store2.close().await;
+    delete_rules_applied_events(&db2, "n", &j_complete.job_id).await;
+    delete_rules_applied_events(&db2, "n", &j_pending.job_id).await;
+
+    {
+        let scrub_store = Store::open_for_restore_scrub(&db2).await.unwrap();
+        let report = restore_scrub(&scrub_store).await.unwrap();
+        assert_eq!(report.cleanup_jobs_run, 1);
+        scrub_store.close().await;
+    }
+
+    // Old-version complete job must NOT have been reopened or stamped by restore_scrub.
+    let complete_events = cleanup_events(&db2, "n", &j_complete.job_id).await;
+    assert!(
+        complete_events
+            .iter()
+            .all(|(k, _, _)| k != "cleanup_resweep_reopened" && k != "cleanup_rules_applied"),
+        "restore_scrub must not touch older-version complete jobs: {complete_events:?}"
+    );
+    // Pending job must be complete and stamped at current version.
+    let pending_events = cleanup_events(&db2, "n", &j_pending.job_id).await;
+    assert_eq!(
+        pending_events
+            .iter()
+            .rev()
+            .find(|(k, _, _)| k == "cleanup_rules_applied")
+            .map(|(_, _, d)| d),
+        Some(&json!({"rules_version": CLEANUP_RULES_VERSION}))
+    );
+
+    // First startup afterwards reopens ONLY the older-version complete job.
+    let store2 = Store::open(&db2).await.unwrap();
+    let startup_report = LifecycleStore::reopen_outdated_cleanup_jobs(&store2, 500)
+        .await
+        .unwrap();
+    assert_eq!(startup_report.jobs_scanned, 2);
+    assert_eq!(startup_report.reopened.len(), 1);
+    assert_eq!(startup_report.reopened[0].job_id, j_complete.job_id);
+    assert_eq!(
+        startup_report.reopened[0].previous_state,
+        CleanupState::Complete
+    );
+    store2.close().await;
 }

@@ -692,6 +692,8 @@ async fn async_main(command: Command) -> Result<()> {
     Ok(())
 }
 
+const MAX_LOGGED_REOPENED_CLEANUP_JOB_IDS: usize = 20;
+
 async fn reopen_outdated_cleanup_jobs_on_startup(
     store: &Store,
 ) -> Result<evo_storage::lifecycle::CleanupReopenReport> {
@@ -701,17 +703,26 @@ async fn reopen_outdated_cleanup_jobs_on_startup(
     )
     .await
     .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-    // stderr only: stdout is the MCP JSON-RPC channel.
-    eprintln!(
-        "{}",
-        serde_json::json!({
-            "event": "cleanup_rules_reopen",
-            "current_rules_version": report.current_rules_version,
-            "jobs_scanned": report.jobs_scanned,
-            "reopened_count": report.reopened.len(),
-            "reopened": &report.reopened,
-        })
-    );
+    if !report.reopened.is_empty() {
+        let reopened_job_ids: Vec<&str> = report
+            .reopened
+            .iter()
+            .take(MAX_LOGGED_REOPENED_CLEANUP_JOB_IDS)
+            .map(|job| job.job_id.as_str())
+            .collect();
+        // stderr only: stdout is the MCP JSON-RPC channel.
+        eprintln!(
+            "{}",
+            serde_json::json!({
+                "event": "cleanup_rules_reopen",
+                "current_rules_version": report.current_rules_version,
+                "jobs_scanned": report.jobs_scanned,
+                "reopened_count": report.reopened.len(),
+                "reopened_job_ids": reopened_job_ids,
+                "reopened_job_ids_truncated": report.reopened.len() > MAX_LOGGED_REOPENED_CLEANUP_JOB_IDS,
+            })
+        );
+    }
     Ok(report)
 }
 

@@ -496,11 +496,19 @@ async fn serve_first_startup_reopens_outdated_jobs_and_second_startup_does_zero_
     );
     assert_eq!(reopen_event_1["jobs_scanned"].as_u64(), Some(5));
     assert_eq!(reopen_event_1["reopened_count"].as_u64(), Some(4));
-    let reopened_ids: Vec<&str> = reopen_event_1["reopened"]
+    assert_eq!(
+        reopen_event_1["reopened_job_ids_truncated"].as_bool(),
+        Some(false)
+    );
+    assert!(
+        reopen_event_1.get("reopened").is_none(),
+        "stderr log must emit bounded reopened_job_ids instead of full reopened entries: {reopen_event_1}"
+    );
+    let reopened_ids: Vec<&str> = reopen_event_1["reopened_job_ids"]
         .as_array()
         .unwrap()
         .iter()
-        .map(|entry| entry["job_id"].as_str().unwrap())
+        .map(|entry| entry.as_str().unwrap())
         .collect();
     for expected_id in [&j_pending, &j_running, &j_complete, &j_failed] {
         assert!(
@@ -604,18 +612,10 @@ async fn serve_first_startup_reopens_outdated_jobs_and_second_startup_does_zero_
 
     install_cleanup_write_guard_triggers(&db_path).await;
     let stderr_2 = run_serve_until_ready_and_collect_stderr(&db_path).await;
-    let events_2 = parse_json_events(&stderr_2);
-    let reopen_event_2 = events_2
-        .iter()
-        .find(|e| e["event"] == "cleanup_rules_reopen")
-        .expect("second startup cleanup_rules_reopen json line");
-    assert_eq!(
-        reopen_event_2["current_rules_version"].as_u64(),
-        Some(CLEANUP_RULES_VERSION)
+    assert!(
+        !stderr_2.contains("cleanup_rules_reopen"),
+        "zero-reopen rsia serve startup must not emit cleanup_rules_reopen on stderr:\n{stderr_2}"
     );
-    assert_eq!(reopen_event_2["jobs_scanned"].as_u64(), Some(5));
-    assert_eq!(reopen_event_2["reopened_count"].as_u64(), Some(0));
-    assert_eq!(reopen_event_2["reopened"], json!([]));
     assert_eq!(
         query_lines(
             &db_path,
@@ -723,8 +723,9 @@ async fn mcp_startup_reopens_outdated_job_on_stderr_only_and_second_run_writes_z
         .unwrap_or_else(|| panic!("missing cleanup_rules_reopen on mcp stderr:\n{stderr1}"));
     assert_eq!(reopen1["jobs_scanned"].as_u64(), Some(1));
     assert_eq!(reopen1["reopened_count"].as_u64(), Some(1));
+    assert_eq!(reopen1["reopened_job_ids_truncated"].as_bool(), Some(false));
     assert_eq!(
-        reopen1["reopened"][0]["job_id"].as_str(),
+        reopen1["reopened_job_ids"][0].as_str(),
         Some(job_id.as_str())
     );
 
@@ -737,7 +738,8 @@ async fn mcp_startup_reopens_outdated_job_on_stderr_only_and_second_run_writes_z
     .await;
     assert_eq!(state, vec!["pending"]);
 
-    // Second rsia mcp run with write-guard triggers on all 3 cleanup tables performs zero writes.
+    // Second rsia mcp run with write-guard triggers on all 3 cleanup tables performs zero writes
+    // and emits nothing on stderr (matching strict stderr checks such as test_mcp_stdio.py).
     install_cleanup_write_guard_triggers(&db_path).await;
     let out2 = run_mcp_eof(&db_path, None);
     let stdout2 = String::from_utf8_lossy(&out2.stdout);
@@ -746,13 +748,10 @@ async fn mcp_startup_reopens_outdated_job_on_stderr_only_and_second_run_writes_z
         stdout2.is_empty(),
         "mcp stdout must remain empty: {stdout2:?}"
     );
-    let events2 = parse_json_events(&stderr2);
-    let reopen2 = events2
-        .iter()
-        .find(|e| e["event"] == "cleanup_rules_reopen")
-        .unwrap_or_else(|| panic!("missing cleanup_rules_reopen on second mcp stderr:\n{stderr2}"));
-    assert_eq!(reopen2["jobs_scanned"].as_u64(), Some(1));
-    assert_eq!(reopen2["reopened_count"].as_u64(), Some(0));
+    assert!(
+        !stderr2.contains("cleanup_rules_reopen"),
+        "zero-reopen rsia mcp startup must not emit cleanup_rules_reopen on stderr:\n{stderr2}"
+    );
     assert!(
         !stderr2.contains("unexpected_cleanup_write_on_second_startup"),
         "second mcp startup must not write to cleanup tables:\n{stderr2}"
@@ -929,4 +928,72 @@ async fn quarantine_posture_refuses_serve_and_mcp_with_zero_writes_and_never_reo
     )
     .await;
     assert_eq!(reopen_events, vec!["0"]);
+}
+
+#[tokio::test]
+async fn serve_startup_reopen_caps_logged_job_ids_at_20_with_total_count() {
+    let dir = Scratch::new("cap-20");
+    let db_path = dir.0.join("rsia.sqlite3");
+
+    let mut job_ids = Vec::new();
+    {
+        let store = Store::open(&db_path).await.unwrap();
+        let ctx = admin("default");
+        for idx in 0..25 {
+            let src = format!("src-cap-{idx:02}");
+            put_source(&store, "default", &src).await;
+            let job = LifecycleStore::begin_revoke(
+                &ctx,
+                &store,
+                source_ref(&src),
+                "legacy bulk job",
+                100 + idx as i64,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                drive_to_terminal(&store, "default", &job.job_id, 200 + idx as i64 * 4).await,
+                CleanupState::Complete
+            );
+            job_ids.push(job.job_id);
+        }
+        store.close().await;
+    }
+    for job_id in &job_ids {
+        delete_rules_applied_events(&db_path, "default", job_id).await;
+    }
+
+    let stderr_1 = run_serve_until_ready_and_collect_stderr(&db_path).await;
+    let events_1 = parse_json_events(&stderr_1);
+    let reopen_events: Vec<&Value> = events_1
+        .iter()
+        .filter(|e| e["event"] == "cleanup_rules_reopen")
+        .collect();
+    assert_eq!(
+        reopen_events.len(),
+        1,
+        "expected 1 reopen event:\n{stderr_1}"
+    );
+    let ev = reopen_events[0];
+    assert_eq!(ev["jobs_scanned"].as_u64(), Some(25));
+    assert_eq!(ev["reopened_count"].as_u64(), Some(25));
+    assert_eq!(ev["reopened_job_ids_truncated"].as_bool(), Some(true));
+    let logged_ids = ev["reopened_job_ids"].as_array().unwrap();
+    assert_eq!(logged_ids.len(), 20, "must cap logged job IDs at 20: {ev}");
+    assert!(ev.get("reopened").is_none());
+
+    let pending_count = query_lines(
+        &db_path,
+        "SELECT CAST(COUNT(*) AS TEXT) FROM revoke_cleanup_jobs WHERE state='pending'",
+    )
+    .await;
+    assert_eq!(pending_count, vec!["25"]);
+
+    // Second startup emits no cleanup_rules_reopen line and writes nothing.
+    install_cleanup_write_guard_triggers(&db_path).await;
+    let stderr_2 = run_serve_until_ready_and_collect_stderr(&db_path).await;
+    assert!(
+        !stderr_2.contains("cleanup_rules_reopen"),
+        "second startup with 0 reopened jobs must stay silent:\n{stderr_2}"
+    );
 }
