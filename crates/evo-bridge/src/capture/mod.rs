@@ -51,7 +51,7 @@ pub use trusted_trace::{
     TRACE_QUOTA_LOCK_TIMEOUT, TRUSTED_TRACE_BODY_MAX_BYTES, TRUSTED_TRACE_DAILY_LIMIT,
     TRUSTED_TRACE_REQUEST_MAX_BYTES, TRUSTED_TRACE_SCHEMA, TraceOutcome, TraceQuotaOutcome,
     TraceQuotaState, TrustedTraceBuild, TrustedTraceBuildError, assemble_trusted_trace_from_lines,
-    build_trusted_trace_submission, classify_trace_outcome, format_source_header,
-    select_tail_event_lines, strip_and_redact_trace_event, try_consume_trace_quota,
-    utc_today_string,
+    build_trusted_trace_submission, build_trusted_trace_submission_with_stats,
+    classify_trace_outcome, format_source_header, select_tail_event_lines,
+    strip_and_redact_trace_event, try_consume_trace_quota, utc_today_string,
 };

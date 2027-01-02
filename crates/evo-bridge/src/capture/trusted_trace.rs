@@ -207,6 +207,98 @@ fn is_valid_single_json_event_line(line: &str) -> bool {
     serde_json::from_str::<TraceEvent>(body).is_ok_and(|ev| ev.to_event_line_utf8() == line)
 }
 
+/// Scans a flat JSON object (`TraceEvent` serialized by `serde_json::to_string`)
+/// and returns the inner byte ranges (`open_quote + 1 .. close_quote`) of all
+/// JSON string field values, excluding object keys and outer delimiter quotes.
+fn json_object_string_value_inner_ranges(body: &str) -> Option<Vec<std::ops::Range<usize>>> {
+    let bytes = body.as_bytes();
+    let len = bytes.len();
+    if len < 2 || bytes[0] != b'{' || bytes[len - 1] != b'}' {
+        return None;
+    }
+    let mut i = 1usize;
+    let mut ranges = Vec::new();
+    while i < len - 1 {
+        // Expect a JSON string key.
+        if bytes[i] != b'"' {
+            return None;
+        }
+        i += 1;
+        while i < len - 1 {
+            if bytes[i] == b'\\' {
+                i = i.checked_add(2)?;
+            } else if bytes[i] == b'"' {
+                i += 1;
+                break;
+            } else {
+                i += 1;
+            }
+        }
+        if i >= len - 1 || bytes[i] != b':' {
+            return None;
+        }
+        i += 1;
+        if i >= len - 1 {
+            return None;
+        }
+        if bytes[i] == b'"' {
+            let inner_start = i + 1;
+            i = inner_start;
+            let mut closed = false;
+            while i < len - 1 {
+                if bytes[i] == b'\\' {
+                    i = i.checked_add(2)?;
+                } else if bytes[i] == b'"' {
+                    ranges.push(inner_start..i);
+                    i += 1;
+                    closed = true;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            if !closed {
+                return None;
+            }
+        } else {
+            // Non-string flat scalar value (`null` or integer).
+            while i < len - 1 && bytes[i] != b',' {
+                if matches!(bytes[i], b'"' | b'{' | b'}' | b'[' | b']') {
+                    return None;
+                }
+                i += 1;
+            }
+        }
+        if i < len - 1 {
+            if bytes[i] != b',' {
+                return None;
+            }
+            i += 1;
+        }
+    }
+    Some(ranges)
+}
+
+/// Applies the post-JSON-escaping tripwire safety pass strictly inside each
+/// serialized JSON string field value so rules can never match across JSON
+/// field boundaries (plan2:AM-11, plan2:D-97, plan2:D-120).
+fn redact_serialized_event_field_values(line: &str, tripwire: &TripwireSet) -> Option<String> {
+    let body = line.strip_suffix('\n')?;
+    let ranges = json_object_string_value_inner_ranges(body)?;
+    let mut out = String::with_capacity(line.len());
+    let mut cursor = 0usize;
+    for range in ranges {
+        out.push_str(&body[cursor..range.start]);
+        let inner = &body[range.clone()];
+        let redacted = tripwire.redact(inner);
+        out.push_str(&redacted);
+        cursor = range.end;
+    }
+    out.push_str(&body[cursor..]);
+    out.push('\n');
+    Some(out)
+}
+
 /// Selects whole event lines from the tail without re-adding shorter earlier
 /// lines once adding a line would exceed `body_max_bytes` (plan2:D-115,
 /// plan2:D-120).
@@ -281,8 +373,39 @@ pub fn build_trusted_trace_submission(
     events: &[TraceEvent],
     tripwire: &TripwireSet,
 ) -> Result<Option<TrustedTraceBuild>, TrustedTraceBuildError> {
+    build_trusted_trace_submission_with_stats(
+        session_id,
+        batch,
+        project_scope,
+        run_id,
+        tool,
+        events,
+        tripwire,
+    )
+    .map(|(built, _)| built)
+}
+
+/// Same as [`build_trusted_trace_submission`], additionally returning the total
+/// `dropped_event_lines` count (including when all event lines in a submittable
+/// batch are dropped and `None` is returned) so callers can emit a count-only
+/// diagnostic on stderr (plan2:D-97, plan2:D-120).
+///
+/// # Errors
+///
+/// Returns [`TrustedTraceBuildError::HeaderTripwireHit`] if the header line
+/// matches any tripwire rule, or [`TrustedTraceBuildError::InvalidMetadata`] if
+/// header fields are malformed.
+pub fn build_trusted_trace_submission_with_stats(
+    session_id: &str,
+    batch: u64,
+    project_scope: &str,
+    run_id: &str,
+    tool: Tool,
+    events: &[TraceEvent],
+    tripwire: &TripwireSet,
+) -> Result<(Option<TrustedTraceBuild>, usize), TrustedTraceBuildError> {
     if !classify_trace_outcome(events).is_submittable() {
-        return Ok(None);
+        return Ok((None, 0));
     }
 
     let header_line = format_source_header(session_id, batch, project_scope, run_id, tool)
@@ -296,10 +419,15 @@ pub fn build_trusted_trace_submission(
     for ev in events {
         let cleaned = strip_and_redact_trace_event(ev, tripwire);
         let line = cleaned.to_event_line_utf8();
-        // Safety pass on serialized event line in case JSON escaping or field
-        // boundaries introduce a tripwire match. If the safety pass destroys
-        // single-line JSONL framing, drop the line fail-closed and count it.
-        let redacted_line = tripwire.redact(&line);
+        // Safety pass scoped strictly to each JSON string field value so JSON
+        // escaping cannot expose a secret while cross-field punctuation cannot
+        // swallow neighboring JSON fields. If redaction corrupts single-line
+        // JSONL framing (e.g., splitting a backslash escape), drop the line
+        // fail-closed and count it.
+        let Some(redacted_line) = redact_serialized_event_field_values(&line, tripwire) else {
+            pre_dropped_lines += 1;
+            continue;
+        };
         if is_valid_single_json_event_line(&redacted_line) {
             processed_lines.push(redacted_line);
         } else {
@@ -308,7 +436,7 @@ pub fn build_trusted_trace_submission(
     }
 
     if processed_lines.is_empty() {
-        return Ok(None);
+        return Ok((None, pre_dropped_lines));
     }
 
     let mut built = assemble_trusted_trace_from_lines(
@@ -321,8 +449,11 @@ pub fn build_trusted_trace_submission(
     )?;
     if let Some(build) = &mut built {
         build.dropped_event_lines += pre_dropped_lines;
+        let dropped = build.dropped_event_lines;
+        Ok((built, dropped))
+    } else {
+        Ok((None, events.len()))
     }
-    Ok(built)
 }
 
 /// Lower-level assembler taking a preformatted header line and pre-cleaned
