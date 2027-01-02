@@ -6878,22 +6878,31 @@ impl Session {
             .collect()
     }
 
-    /// Priority-ordered `(priority, rowid)` page query for unconfigured-namespace
-    /// recovery diagnostics (`plan2:AM-22`, `plan2:MT-12`).
+    /// Streams up to `limit` job rows in `namespace` in a single priority-ordered
+    /// SQL query (`priority ASC, rowid DESC`, `LIMIT limit + 1`) for unconfigured-
+    /// namespace recovery diagnostics (`plan2:AM-22`, `plan2:MT-12`).
     ///
     /// Rows that are not valid JSON objects with a strictly terminal `state`
     /// (`succeeded`, `failed`, `cancelled`, `blocked`) receive `priority = 0`
-    /// and are returned first, ordered newest-first (`rowid DESC`), so bounded
-    /// scans surface newest non-terminal and malformed management jobs before
-    /// older terminal history.
-    pub async fn unconfigured_job_rows_page_by_namespace(
+    /// ahead of clean terminal rows (`priority = 1`), ordered newest-first
+    /// (`rowid DESC`). Each row up to `limit` is passed directly to `on_row`
+    /// without buffering all bodies in memory; returns `Ok(true)` when more
+    /// than `limit` rows exist (`truncated`).
+    pub async fn scan_unconfigured_job_rows_by_namespace<F>(
         &mut self,
         namespace: &str,
-        after_cursor: Option<(i64, i64)>,
-    ) -> Result<Vec<(i64, ObjectRowSnapshot)>> {
-        let after_priority = after_cursor.map(|(priority, _)| priority);
-        let after_rowid = after_cursor.map(|(_, rowid)| rowid);
-        let rows = sqlx::query(
+        limit: usize,
+        mut on_row: F,
+    ) -> Result<bool>
+    where
+        F: FnMut(i64, ObjectRowSnapshot) -> Result<()> + Send,
+    {
+        let query_limit = i64::try_from(limit.checked_add(1).ok_or(Error::Internal)?)
+            .map_err(|_| Error::Internal)?;
+        let mut seen = 0_usize;
+        let mut truncated = false;
+        let mut callback_error: Option<Error> = None;
+        let result = sqlx::query(
             "WITH ranked AS (
                  SELECT
                      rowid,
@@ -6903,11 +6912,8 @@ impl Session {
                      CASE
                          WHEN json_valid(body)
                           AND json_type(body) = 'object'
-                          AND EXISTS (
-                              SELECT 1 FROM json_each(ranked_src.body) m
-                              WHERE m.key = 'state'
-                                AND m.type = 'text'
-                                AND m.value IN ('succeeded', 'failed', 'cancelled', 'blocked')
+                          AND json_extract(body, '$.state') IN (
+                              'succeeded', 'failed', 'cancelled', 'blocked'
                           )
                           AND NOT EXISTS (
                               SELECT 1 FROM json_each(ranked_src.body) m
@@ -6925,30 +6931,39 @@ impl Session {
              )
              SELECT priority, rowid, id, owner, body
              FROM ranked
-             WHERE (? IS NULL OR priority > ? OR (priority = ? AND rowid < ?))
              ORDER BY priority ASC, rowid DESC
-             LIMIT 64",
+             LIMIT ?",
         )
         .bind(namespace)
-        .bind(after_priority)
-        .bind(after_priority)
-        .bind(after_priority)
-        .bind(after_rowid)
+        .bind(query_limit)
+        .try_map(|row: sqlx::sqlite::SqliteRow| {
+            if seen >= limit {
+                truncated = true;
+                return Ok(());
+            }
+            seen += 1;
+            let priority: i64 = row.try_get("priority")?;
+            let snapshot = ObjectRowSnapshot {
+                rowid: row.try_get("rowid")?,
+                id: row.try_get("id")?,
+                owner: row.try_get("owner")?,
+                body: row.try_get("body")?,
+            };
+            if let Err(error) = on_row(priority, snapshot) {
+                callback_error = Some(error);
+                return Err(sqlx::Error::Protocol(
+                    "unconfigured namespace row callback aborted".into(),
+                ));
+            }
+            Ok(())
+        })
         .fetch_all(&mut *self.tx)
-        .await
-        .map_err(internal)?;
-        rows.into_iter()
-            .map(|row| {
-                let priority: i64 = row.try_get("priority").map_err(internal)?;
-                let snapshot = ObjectRowSnapshot {
-                    rowid: row.try_get("rowid").map_err(internal)?,
-                    id: row.try_get("id").map_err(internal)?,
-                    owner: row.try_get("owner").map_err(internal)?,
-                    body: row.try_get("body").map_err(internal)?,
-                };
-                Ok((priority, snapshot))
-            })
-            .collect()
+        .await;
+        if let Some(error) = callback_error {
+            return Err(error);
+        }
+        result.map_err(internal)?;
+        Ok(truncated)
     }
 
     /// Read a bounded page without truncating the collection. Keep this Session
