@@ -24,7 +24,7 @@ These can lose data, or block an instance, a namespace or a rollback for good.
 
 The **shipped programs** are the `rsia` command (`serve`, `mcp`, `manage`, `review`), `formal_local_host` and `scripts/restore_backup.py`. A **custom host** is a program you build on the library.
 
-The shipped programs cannot complete a formal evaluation from start to finish. They can register, stage an already compiled package, and issue a ticket. They stop at `formal_local_host execute`, which is refused with `data_directory_insecure`. The later commands (`grade`, `finalize`, `approve`, `canary`, `activate`) exist but have nothing to work on without an execution. Compiling a package and running the evaluation need a custom host. So does delivering a release that was registered in the current record formats: see [Delivering a release](#delivering-a-release). Changing file ownership by hand is not tested.
+The shipped `formal_local_host` binary runs all formal-plane operations as pure Unix-socket clients (`operator`, `execute_task`, `grade_target`, `capture_and_record_cost`) against `formal_local_host` `authority` (`PrincipalAuthorityService::serve_owned`); the legacy direct-database modes (`execute`, `grade`, `cost`, `capture_cost`, `finalize`) are removed (`plan2:AM-43`, `plan2:LC-05`). Compiling a package and driving an end-to-end multi-UID formal evaluation still require external orchestration and distinct OS accounts. Delivering a release registered in the current record formats has the constraints noted in [Delivering a release](#delivering-a-release). Changing file ownership by hand is not tested.
 
 | Section | Affects |
 |---|---|

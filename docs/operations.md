@@ -398,3 +398,25 @@ WantedBy=timers.target
 - Retrying with a new `request_key` starts a fresh `optimization.step` job that executes and pays for the entire step again.
 - Drain all queued and in-flight management jobs to terminal states before stopping and upgrading `rsia`: legacy `v1` `optimization.step` jobs left queued across an upgrade are blocked without running (`"optimization_backend_unconfigured"`), and jobs bound to development controls or provider registrations from an earlier build are refused by build-digest checks (plan2:D-123, plan2:D-124).
 
+## Formal local host pure-socket client (`formal_local_host`)
+
+`formal_local_host` never opens SQLite or mounts a data directory directly outside `authority` (`PrincipalAuthorityService::serve_owned`, `plan2:AM-43`, `plan2:LC-05`). The legacy direct-database operations (`execute`, `grade`, `cost`, `capture_cost`, `finalize`) have been removed and are refused with exit code `2` before touching the filesystem.
+
+Supported operations on stdin JSON:
+
+- **`authority`**: runs as the registered serving OS user (`serving_principal.uid`), validates the serving socket directory and its ancestor chain before acquiring `.rsia.lock` and again around `bind`, serves a finite count (`1..=64`) of Unix-socket connections, unlinks the socket, closes the store, and releases `.rsia.lock`.
+- **`operator`**: submits a single `FormalOperatorCommand` (including `bootstrap`, registrations, `stage`, `seal_budget`, `finalize`, `approve`, `canary`, `activate`, `rollback`, `status`) over the Unix socket after verifying the authority's kernel peer UID (`SO_PEERCRED`). Pass `credential_environment_key`; `credential_keychain_entry` currently fails closed with `forbidden` until OS keychain integration (`plan2:D-49`) is wired.
+- **`execute_task`**: runs `prepare_execution`, sends the bounded external model request locally from the `Host` process (up to 5 pre-write reconnects, zero post-write retries, no redirects, 2 MiB streaming cap, raw and escaped secret leak guard), and submits `commit_execution` with lease-bounded cross-window retry (`plan2:D-113`). **Never run two `execute_task` processes concurrently for the same `(ticket_id, target_id, side)` target**: the second invocation receives `new_dispatch = false` and submits `failed`, which marks the call `uncertain` and invalidates the entire ticket.
+- **`grade_target`**: runs score-free `prepare_grade` and `commit_grade` over the Unix socket using live self-observed process identity; scores are computed inside the authority data directory (`plan2:D-113`).
+- **`capture_and_record_cost`**: runs `capture_cost`, fetches the registered HTTPS resource meter locally from the `Host` process (120 s timeout, 512 KiB streaming cap, no redirects, unconditional secret scanning of the socket credential, meter credential, and mandatory `provider_credential_environment_key`, plus any `forbidden_secret_environment_keys` which fail closed if unset or empty), and submits `record_cost` with bounded cross-window retry using the exact captured response (`plan2:D-121`). On any meter or `record_cost` failure, `formal_local_host` writes exactly one sanitized `formal_meter_failure` line to stderr and exits `2`.
+- **`fixture`**: deterministic local program fixture (`evidence_scope: "program_fixture"`).
+
+Operational and security boundaries:
+
+- **Resource-meter HTTPS proxy visibility (`plan2:D-121`)**: meter HTTPS requests use the HTTP client's default system proxy resolution and do not bypass environment proxy configuration. If an HTTPS proxy terminates or intercepts TLS on the host, the meter bearer credential is visible to that proxy.
+- **Rejected V3 serving-socket directory layouts (`plan2:LC-05`, `plan2:D-113`)**: for V3 serving hosts, the socket's immediate parent directory must be a non-symlink directory owned by `serving_principal.uid` with exact mode `0750`, and every ancestor up to `/` must be owned by `root` (`0`) or `serving_principal.uid` without group/other write access (except `root`-owned directories with the sticky bit `01000`). Startup refuses and prints a `formal_socket_directory_refused` diagnostic line on stderr for:
+  1. Any `root`-owned ancestor directory that is group-writable or world-writable without the sticky bit (`01000`), such as Debian `/usr/local` (`02775`) or default Kubernetes `emptyDir` mounts.
+  2. Any ancestor directory owned by a third OS account other than `root` (`0`) or `serving_principal.uid`.
+  3. Any directory mapped to unmapped/overflow UID `65534` (`nobody`) inside a Linux user namespace.
+
+
