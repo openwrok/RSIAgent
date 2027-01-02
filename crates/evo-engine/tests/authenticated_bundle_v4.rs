@@ -1002,6 +1002,26 @@ async fn session_compile_and_replay_v4_credentials_with_live_store_and_legacy_pr
     .await
     .unwrap();
 
+    // ZeroSkill scope must reject non-empty skill even from an EmptyRoot parent.
+    assert!(matches!(
+        build_authenticated_bundle_v4_in_session(
+            &mut session,
+            &worker,
+            &request,
+            &SkillPatch {
+                content: PatchOp::Set {
+                    value: "Forbidden skill on zero-skill scope.".into(),
+                },
+                ..SkillPatch::default()
+            },
+            &ImproverPatch::default(),
+            &MemoryPolicyPatch::new(PatchOp::Inherit),
+            CredentialIdScope::ZeroSkill,
+        )
+        .await,
+        Err(Error::Conflict(_))
+    ));
+
     // Candidate-scoped V4 bundle with non-null memory_policy + compile_search_edit_v4.
     let cand_id = "cand_fedcba9876543210fedcba9876543210";
     let policy = sample_policy(4, 3072);
@@ -1183,5 +1203,463 @@ async fn session_compile_and_replay_v4_credentials_with_live_store_and_legacy_pr
         Err(Error::Conflict(_))
     ));
     drop(legacy_session);
+    store.close().await;
+}
+
+fn clear_all_skill_fields_patch() -> SkillPatch {
+    SkillPatch {
+        content: PatchOp::Set {
+            value: String::new(),
+        },
+        applicability: PatchOp::Set {
+            value: String::new(),
+        },
+        counterexample: PatchOp::Set {
+            value: String::new(),
+        },
+        required_capabilities: PatchOp::Set { value: vec![] },
+        dependencies: PatchOp::Set { value: vec![] },
+    }
+}
+
+#[test]
+fn zero_skill_scope_enforces_empty_root_and_empty_skill_positive_and_negative() {
+    let baseline = fixture_baseline();
+    let root = fixture_empty_root(&baseline);
+
+    // Positive: EmptyRoot with empty root.skill and empty resolved skill passes ZeroSkill.
+    let empty_parent = ParentMaterialV4::EmptyRoot { root: root.clone() };
+    let empty_binding = fixture_binding(&baseline, &empty_parent, 5);
+    let zero_ok = compile_authenticated_bundle_v4_from_material(
+        &baseline,
+        empty_parent.clone(),
+        &empty_binding,
+        &SkillPatch::default(),
+        &ImproverPatch::default(),
+        &MemoryPolicyPatch::new(PatchOp::Inherit),
+        CredentialIdScope::ZeroSkill,
+    )
+    .unwrap();
+    assert_eq!(
+        fingerprint(&zero_ok.bundle.skill).unwrap(),
+        fingerprint(&SkillSnapshot::empty()).unwrap()
+    );
+    zero_ok
+        .validate_and_replay(CredentialIdScope::ZeroSkill)
+        .unwrap();
+    let zero_json = serde_json::to_value(&zero_ok).unwrap();
+    let zero_roundtrip: AuthenticatedBundleRecordV4 = serde_json::from_value(zero_json).unwrap();
+    assert_eq!(zero_roundtrip.id, zero_ok.id);
+
+    // Negative A (ApprovedRelease parent must be rejected under ZeroSkill even when
+    // the resolved skill is cleared to SkillSnapshot::empty()).
+    let v3_parent_bundle = fixture_v3_parent_bundle(&baseline, &root);
+    let v3_parent = ParentMaterialV4::ApprovedRelease {
+        release_id: "release-v3-zero-reject".into(),
+        bundle: ApprovedReleaseParentBundle::V3(v3_parent_bundle),
+    };
+    let v3_binding = fixture_binding(&baseline, &v3_parent, 6);
+    let clear_patch = clear_all_skill_fields_patch();
+    assert!(matches!(
+        compile_authenticated_bundle_v4_from_material(
+            &baseline,
+            v3_parent.clone(),
+            &v3_binding,
+            &clear_patch,
+            &ImproverPatch::default(),
+            &MemoryPolicyPatch::new(PatchOp::Inherit),
+            CredentialIdScope::ZeroSkill,
+        ),
+        Err(Error::Conflict(_))
+    ));
+    assert!(matches!(
+        compile_authenticated_bundle_v4_from_material(
+            &baseline,
+            v3_parent.clone(),
+            &v3_binding,
+            &SkillPatch::default(),
+            &ImproverPatch::default(),
+            &MemoryPolicyPatch::new(PatchOp::Inherit),
+            CredentialIdScope::ZeroSkill,
+        ),
+        Err(Error::Conflict(_))
+    ));
+
+    // Compile the empty-skill ApprovedRelease record under Candidate scope, then forge
+    // an unsuffixed ZeroSkill credential ID and verify self-contained/replay/Deserialize refuse.
+    let cand_id = "cand_11112222333344445555666677778888";
+    let v3_empty_cand = compile_authenticated_bundle_v4_from_material(
+        &baseline,
+        v3_parent,
+        &v3_binding,
+        &clear_patch,
+        &ImproverPatch::default(),
+        &MemoryPolicyPatch::new(PatchOp::Inherit),
+        CredentialIdScope::Candidate(cand_id),
+    )
+    .unwrap();
+    assert_eq!(
+        fingerprint(&v3_empty_cand.bundle.skill).unwrap(),
+        fingerprint(&SkillSnapshot::empty()).unwrap()
+    );
+    let mut forged_v3_zero = v3_empty_cand.clone();
+    forged_v3_zero.id =
+        credential_id_for_scope(&forged_v3_zero.bundle.digest, CredentialIdScope::ZeroSkill)
+            .unwrap();
+    assert!(matches!(
+        forged_v3_zero.validate_self_contained(),
+        Err(Error::Conflict(_))
+    ));
+    assert!(matches!(
+        forged_v3_zero.validate_and_replay(CredentialIdScope::ZeroSkill),
+        Err(Error::Conflict(_))
+    ));
+    let forged_v3_json = serde_json::to_value(&forged_v3_zero).unwrap();
+    assert!(serde_json::from_value::<AuthenticatedBundleRecordV4>(forged_v3_json).is_err());
+
+    // Same check for an ApprovedRelease carrying a V4 parent bundle.
+    let v4_parent = ParentMaterialV4::ApprovedRelease {
+        release_id: "release-v4-zero-reject".into(),
+        bundle: ApprovedReleaseParentBundle::V4(v3_empty_cand.bundle.clone()),
+    };
+    let v4_binding = fixture_binding(&baseline, &v4_parent, 7);
+    assert!(matches!(
+        compile_authenticated_bundle_v4_from_material(
+            &baseline,
+            v4_parent,
+            &v4_binding,
+            &SkillPatch::default(),
+            &ImproverPatch::default(),
+            &MemoryPolicyPatch::new(PatchOp::Inherit),
+            CredentialIdScope::ZeroSkill,
+        ),
+        Err(Error::Conflict(_))
+    ));
+
+    // Negative B: EmptyRoot + any non-empty resolved skill field is rejected under ZeroSkill.
+    let non_empty_patches = [
+        SkillPatch {
+            content: PatchOp::Set {
+                value: "non-empty content".into(),
+            },
+            ..SkillPatch::default()
+        },
+        SkillPatch {
+            applicability: PatchOp::Set {
+                value: "non-empty applicability".into(),
+            },
+            ..SkillPatch::default()
+        },
+        SkillPatch {
+            counterexample: PatchOp::Set {
+                value: "non-empty counterexample".into(),
+            },
+            ..SkillPatch::default()
+        },
+        SkillPatch {
+            required_capabilities: PatchOp::Set {
+                value: vec!["cap.read".into()],
+            },
+            ..SkillPatch::default()
+        },
+        SkillPatch {
+            dependencies: PatchOp::Set {
+                value: vec!["dep-skill-1".into()],
+            },
+            ..SkillPatch::default()
+        },
+    ];
+    for patch in &non_empty_patches {
+        assert!(matches!(
+            compile_authenticated_bundle_v4_from_material(
+                &baseline,
+                empty_parent.clone(),
+                &empty_binding,
+                patch,
+                &ImproverPatch::default(),
+                &MemoryPolicyPatch::new(PatchOp::Inherit),
+                CredentialIdScope::ZeroSkill,
+            ),
+            Err(Error::Conflict(_))
+        ));
+    }
+    let nonempty_root_cand = compile_authenticated_bundle_v4_from_material(
+        &baseline,
+        empty_parent,
+        &empty_binding,
+        &non_empty_patches[0],
+        &ImproverPatch::default(),
+        &MemoryPolicyPatch::new(PatchOp::Inherit),
+        CredentialIdScope::Candidate(cand_id),
+    )
+    .unwrap();
+    let mut forged_nonempty_zero = nonempty_root_cand;
+    forged_nonempty_zero.id = credential_id_for_scope(
+        &forged_nonempty_zero.bundle.digest,
+        CredentialIdScope::ZeroSkill,
+    )
+    .unwrap();
+    assert!(matches!(
+        forged_nonempty_zero.validate_self_contained(),
+        Err(Error::Conflict(_))
+    ));
+    assert!(matches!(
+        forged_nonempty_zero.validate_and_replay(CredentialIdScope::ZeroSkill),
+        Err(Error::Conflict(_))
+    ));
+    let forged_nonempty_json = serde_json::to_value(&forged_nonempty_zero).unwrap();
+    assert!(serde_json::from_value::<AuthenticatedBundleRecordV4>(forged_nonempty_json).is_err());
+
+    // Negative C: EmptyRoot with non-empty root.skill is rejected under ZeroSkill even if
+    // the patch clears the resolved bundle skill back to empty.
+    let mut non_empty_root = root;
+    non_empty_root.skill.content = "non-empty root skill".into();
+    let non_empty_root_parent = ParentMaterialV4::EmptyRoot {
+        root: non_empty_root,
+    };
+    let non_empty_root_binding = fixture_binding(&baseline, &non_empty_root_parent, 8);
+    assert!(matches!(
+        compile_authenticated_bundle_v4_from_material(
+            &baseline,
+            non_empty_root_parent,
+            &non_empty_root_binding,
+            &clear_patch,
+            &ImproverPatch::default(),
+            &MemoryPolicyPatch::new(PatchOp::Inherit),
+            CredentialIdScope::ZeroSkill,
+        ),
+        Err(Error::Conflict(_))
+    ));
+}
+
+#[test]
+fn resealed_parent_skill_digest_mismatch_is_rejected() {
+    let baseline = fixture_baseline();
+    let root = fixture_empty_root(&baseline);
+    let v3_parent_bundle = fixture_v3_parent_bundle(&baseline, &root);
+    let v3_parent = ParentMaterialV4::ApprovedRelease {
+        release_id: "release-v3-seal-check".into(),
+        bundle: ApprovedReleaseParentBundle::V3(v3_parent_bundle),
+    };
+    let binding = fixture_binding(&baseline, &v3_parent, 14);
+    let cand_id = "cand_99998888777766665555444433332222";
+    let record = compile_authenticated_bundle_v4_from_material(
+        &baseline,
+        v3_parent,
+        &binding,
+        &SkillPatch {
+            content: PatchOp::Set {
+                value: "Seal parent_skill_digest test.".into(),
+            },
+            ..SkillPatch::default()
+        },
+        &ImproverPatch::default(),
+        &MemoryPolicyPatch::new(PatchOp::Inherit),
+        CredentialIdScope::Candidate(cand_id),
+    )
+    .unwrap();
+
+    // Mutate only binding.parent_skill_digest and recompute binding.binding_digest so
+    // every other seal/input check passes and only parent_skill_digest catches the tamper.
+    let mut bad_binding = record.binding.clone();
+    bad_binding.parent_skill_digest = "0".repeat(64);
+    bad_binding.binding_digest.clear();
+    bad_binding.binding_digest = fingerprint(&bad_binding).unwrap();
+
+    let mut tampered_record = record;
+    tampered_record.binding = bad_binding;
+    assert!(matches!(
+        tampered_record.validate_self_contained(),
+        Err(Error::Conflict(_))
+    ));
+    let tampered_json = serde_json::to_value(&tampered_record).unwrap();
+    assert!(serde_json::from_value::<AuthenticatedBundleRecordV4>(tampered_json).is_err());
+}
+
+#[tokio::test]
+async fn session_compile_and_replay_v4_child_from_approved_v3_release_parent() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("activated-v4-parent.sqlite3");
+    std::fs::copy(
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/provider_other_build/activated.sqlite3"),
+        &db_path,
+    )
+    .unwrap();
+    let store = Store::open(&db_path).await.unwrap();
+    let worker = Context::new("n", "worker", Role::Worker).unwrap();
+    let admin = Context::new("n", "fixture-admin", Role::Admin).unwrap();
+
+    let profile_id_obj =
+        "formal-profile-v2-70c57bb022d4d352c802027fb98c0b911ca82876f3daa94a15bcbf36d424df0b";
+    let release_id = "release-78a283d02c8c0ee92257f2d562f01b36";
+    let parent_candidate_id = "ee0d9386066e152b94902b121e73a7ec5e324927197c6e0bde384a701cbead37";
+
+    let mut session = store.session().await.unwrap();
+    let frozen: FrozenCompilerProfileV2 = session
+        .need(&worker, "artifact", profile_id_obj)
+        .await
+        .unwrap();
+    let parent_candidate_value: Value = session
+        .need(&worker, "artifact", parent_candidate_id)
+        .await
+        .unwrap();
+    let parent_v3_bundle: ResolvedBundleV3 =
+        serde_json::from_value(parent_candidate_value["bundle"].clone()).unwrap();
+    assert_eq!(
+        parent_v3_bundle.digest,
+        "7edb8a5aee693538508ef82ab12327ab13074c32d5bb5b01bcae2d7678d5ee1e"
+    );
+    let (wm_seq, _) = session.watermark(&worker).await.unwrap().unwrap();
+    let request = CompilerInputRequest {
+        profile: Profile {
+            id: frozen.profile_id.clone(),
+            evolution_enabled: true,
+            parent_digest: parent_v3_bundle.digest.clone(),
+            baseline_digest: fingerprint(&frozen).unwrap(),
+        },
+        search_parent: parent_v3_bundle.skill.clone(),
+        baseline: frozen.baseline_skill.clone(),
+        search_parent_strategy: parent_v3_bundle.improver.clone(),
+        expected_parent_strategy_digest: Some(fingerprint(&parent_v3_bundle.improver).unwrap()),
+        baseline_strategy: frozen.baseline_strategy.clone(),
+        capabilities: frozen.capabilities.clone(),
+        environment_digest: frozen.environment_digest.clone(),
+        purpose: frozen.purpose,
+        revoke_watermark: u64::try_from(wm_seq).unwrap(),
+    };
+
+    // Direct CurrentVerifiedCompilerInputs::compile_v4 must reject a custom non-builtin strategy.
+    let verified = resolve_current_compiler_inputs(&mut session, &worker, &request)
+        .await
+        .unwrap();
+    let bad_improver_patch = ImproverPatch {
+        instruction: PatchOp::Set {
+            value: "Arbitrary custom non-builtin strategy for compile_v4.".into(),
+        },
+        ..Default::default()
+    };
+    assert!(matches!(
+        verified.compile_v4(
+            &SkillPatch::default(),
+            &bad_improver_patch,
+            &MemoryPolicyPatch::new(PatchOp::Inherit),
+        ),
+        Err(Error::Forbidden)
+    ));
+
+    // ZeroSkill scope must be refused against an ApprovedRelease parent in live session,
+    // both when inheriting parent skill and when clearing all skill fields to empty.
+    for skill_patch in [SkillPatch::default(), clear_all_skill_fields_patch()] {
+        assert!(matches!(
+            build_authenticated_bundle_v4_in_session(
+                &mut session,
+                &worker,
+                &request,
+                &skill_patch,
+                &ImproverPatch::default(),
+                &MemoryPolicyPatch::new(PatchOp::Inherit),
+                CredentialIdScope::ZeroSkill,
+            )
+            .await,
+            Err(Error::Conflict(_))
+        ));
+    }
+
+    // Candidate-scoped V4 compilation from the approved V3 release parent exercises
+    // content_v4, original_material_v4, and replay_v4_record_material_in_session ApprovedRelease arms.
+    let child_cand_id = derive_candidate_id(
+        &frozen.namespace,
+        "episode-live-v3-parent-to-v4",
+        0,
+        &parent_v3_bundle.digest,
+    )
+    .unwrap();
+    let child_policy = sample_policy(4, 2048);
+    let (child_bundle, child_record, output_inputs) = build_authenticated_bundle_v4_in_session(
+        &mut session,
+        &worker,
+        &request,
+        &SkillPatch {
+            content: PatchOp::Set {
+                value: "Live V4 child derived from approved V3 release parent.".into(),
+            },
+            ..SkillPatch::default()
+        },
+        &ImproverPatch::default(),
+        &MemoryPolicyPatch::new(PatchOp::Set {
+            value: Some(child_policy.clone()),
+        }),
+        CredentialIdScope::Candidate(&child_cand_id),
+    )
+    .await
+    .unwrap();
+    assert_eq!(child_bundle.schema_version, BUNDLE_SCHEMA_V4);
+    assert_eq!(child_bundle.parent_digest, parent_v3_bundle.digest);
+    assert_eq!(child_bundle.memory_policy.as_ref(), Some(&child_policy));
+    assert_eq!(
+        child_record.id,
+        bundle_credential_id(&child_bundle.digest, Some(&child_cand_id)).unwrap()
+    );
+    match &child_record.original_parent {
+        ParentMaterialV4::ApprovedRelease {
+            release_id: got_release_id,
+            bundle: ApprovedReleaseParentBundle::V3(got_v3),
+        } => {
+            assert_eq!(got_release_id, release_id);
+            assert_eq!(got_v3.digest, parent_v3_bundle.digest);
+        }
+        other => panic!("expected ApprovedRelease V3 parent, got {other:?}"),
+    }
+    output_inputs.replay_v4(&child_bundle).unwrap();
+
+    let mut visiting = BTreeSet::new();
+    replay_v4_record_material_in_session(
+        &mut session,
+        &worker,
+        &child_record,
+        CredentialIdScope::Candidate(&child_cand_id),
+        &mut visiting,
+    )
+    .await
+    .unwrap();
+
+    // Negative replay checks on the live approved V3 parent: wrong candidate ID and
+    // uncommitted tamper of the stored V3 parent candidate bundle must fail closed.
+    assert!(matches!(
+        replay_v4_record_material_in_session(
+            &mut session,
+            &worker,
+            &child_record,
+            CredentialIdScope::Candidate("cand_00000000000000000000000000000000"),
+            &mut visiting,
+        )
+        .await,
+        Err(Error::Conflict(_))
+    ));
+    let mut tampered_candidate = parent_candidate_value.clone();
+    tampered_candidate["bundle"]["skill"]["content"] = json!("Tampered stored V3 parent skill.");
+    session
+        .put(
+            &admin,
+            "artifact",
+            parent_candidate_id,
+            admin.actor(),
+            &tampered_candidate,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        replay_v4_record_material_in_session(
+            &mut session,
+            &worker,
+            &child_record,
+            CredentialIdScope::Candidate(&child_cand_id),
+            &mut visiting,
+        )
+        .await,
+        Err(Error::Conflict(_))
+    ));
+    drop(session);
     store.close().await;
 }

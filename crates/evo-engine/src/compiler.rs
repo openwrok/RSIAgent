@@ -1188,20 +1188,42 @@ pub fn validate_credential_id_shape(bundle_digest: &str, actual_id: &str) -> Res
     Ok(())
 }
 
-fn validate_resolved_strategy_v4(
-    strategy: &evo_core::Strategy,
-    parent: &evo_core::Strategy,
+fn is_zero_skill_credential_id(bundle_digest: &str, actual_id: &str) -> bool {
+    actual_id.len() == CREDENTIAL_ID_PREFIX.len() + bundle_digest.len()
+        && actual_id.starts_with(CREDENTIAL_ID_PREFIX)
+        && &actual_id[CREDENTIAL_ID_PREFIX.len()..] == bundle_digest
+}
+
+fn skill_snapshot_is_empty(skill: &evo_core::contract::SkillSnapshot) -> bool {
+    let evo_core::contract::SkillSnapshot {
+        content,
+        applicability,
+        counterexample,
+        required_capabilities,
+        dependencies,
+    } = skill;
+    content.is_empty()
+        && applicability.is_empty()
+        && counterexample.is_empty()
+        && required_capabilities.is_empty()
+        && dependencies.is_empty()
+}
+
+fn validate_zero_skill_material(
+    original_parent: &ParentMaterialV4,
+    resolved_skill: &evo_core::contract::SkillSnapshot,
 ) -> Result<()> {
-    evo_core::Validate::validate(strategy)?;
-    if crate::formal_authority::require_builtin_default_strategy(strategy).is_ok() {
-        return Ok(());
+    let ParentMaterialV4::EmptyRoot { root } = original_parent else {
+        return Err(Error::Conflict(
+            "zero-skill v4 credential requires empty-root parent authority".into(),
+        ));
+    };
+    if !skill_snapshot_is_empty(&root.skill) || !skill_snapshot_is_empty(resolved_skill) {
+        return Err(Error::Conflict(
+            "zero-skill v4 credential requires an empty skill snapshot".into(),
+        ));
     }
-    if fingerprint(parent)? == fingerprint(&crate::formal_authority::empty_root_strategy())?
-        && fingerprint(strategy)? == fingerprint(parent)?
-    {
-        return Ok(());
-    }
-    Err(Error::Forbidden)
+    Ok(())
 }
 
 fn validate_binding_closure_v4(
@@ -1298,6 +1320,9 @@ impl AuthenticatedBundleRecordV4 {
         }
         evo_core::contract::validate_resolved_bundle_v4(&self.bundle)?;
         validate_credential_id_shape(&self.bundle.digest, &self.id)?;
+        if is_zero_skill_credential_id(&self.bundle.digest, &self.id) {
+            validate_zero_skill_material(&self.original_parent, &self.bundle.skill)?;
+        }
         evo_core::identifier(&self.original_baseline.namespace)?;
         if self.original_baseline.schema_version != crate::formal_authority::PROFILE_SCHEMA_V2 {
             return Err(Error::Conflict(
@@ -1335,7 +1360,7 @@ impl AuthenticatedBundleRecordV4 {
         let parent_skill = self.original_parent.skill();
         let parent_strategy = self.original_parent.strategy();
         crate::formal_authority::require_builtin_parent_strategy(parent_strategy)?;
-        validate_resolved_strategy_v4(&self.bundle.improver, parent_strategy)?;
+        crate::formal_authority::require_resolved_strategy(&self.bundle.improver, parent_strategy)?;
         let expected_parent_strategy = fingerprint(parent_strategy)?;
 
         if self.binding.schema_version != crate::formal_authority::CURRENT_BINDING_SCHEMA {
@@ -1401,6 +1426,9 @@ impl AuthenticatedBundleRecordV4 {
     /// scope and replays the V4 bundle against its embedded baseline and parent.
     pub fn validate_and_replay(&self, scope: CredentialIdScope<'_>) -> Result<()> {
         validate_credential_id_for_scope(&self.bundle.digest, scope, &self.id)?;
+        if matches!(scope, CredentialIdScope::ZeroSkill) {
+            validate_zero_skill_material(&self.original_parent, &self.bundle.skill)?;
+        }
         self.validate_self_contained()
     }
 }
@@ -1454,9 +1482,12 @@ pub fn compile_authenticated_bundle_v4_from_material(
             revoked: &std::collections::BTreeSet::new(),
         },
     )?;
+    if matches!(scope, CredentialIdScope::ZeroSkill) {
+        validate_zero_skill_material(&original_parent, &bundle.skill)?;
+    }
     let parent_strategy = original_parent.strategy();
     crate::formal_authority::require_builtin_parent_strategy(parent_strategy)?;
-    validate_resolved_strategy_v4(&bundle.improver, parent_strategy)?;
+    crate::formal_authority::require_resolved_strategy(&bundle.improver, parent_strategy)?;
     let parent_strategy_digest = fingerprint(parent_strategy)?;
     let sequence = base_binding
         .watermark
