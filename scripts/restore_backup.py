@@ -684,6 +684,7 @@ UNCOMPARED_STORED_SCHEMAS = (
     "rsia.formal_principal_set_observation.v2",
     "rsia.formal_registration_version.v1",
     "rsia.host_certification.v1",
+    "rsia.environment_signature.v1",
 )
 
 # Immutable identity and digest columns of the 0009 read-only projection tables
