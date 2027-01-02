@@ -4013,6 +4013,204 @@ class Lc02aLoopbackSmokeTests(unittest.TestCase):
             self.assertFalse(res_wired["passed"])
             self.assertEqual(res_wired["kernel_handle_lifecycle_smoke"], forced_skip)
 
+    def test_verify_real_rsia_kernel_handle_smoke_includes_mid_run_sigkill_and_restart_recovery(
+        self,
+    ) -> None:
+        """verify_real_rsia_kernel_handle_smoke exercises mid-run SIGKILL of runner, backend exit, stale stage_dir cleanup on restart, and resume digest verification without mutating parent REGISTERED_KERNEL_BINARY_SHA256 (plan2:LC-02a, plan2:P0-5)."""
+        from eval.memmin import rsia_backend
+
+        self.assertEqual(rsia_backend.REGISTERED_KERNEL_BINARY_SHA256, "")
+        # Inspect helper schema and run the mid-run SIGKILL smoke driver on a native C stub
+        # (using the macOS seam when not on Linux, and pure native Linux execution on Linux).
+        self.assertTrue(
+            hasattr(self.smoke, "_run_kernel_handle_sigkill_recovery_smoke"),
+            "lc02a_smoke must expose _run_kernel_handle_sigkill_recovery_smoke wired into verify_real_rsia_kernel_handle_smoke",
+        )
+        with tempfile.TemporaryDirectory(prefix="rsia-handle-sigkill-smoke-") as td:
+            base = Path(td).resolve()
+            # Compile a minimal native stub implementing `rsia serve` + `rsia mcp` for portable testing.
+            compiler = shutil.which("cc") or shutil.which("clang") or shutil.which("gcc")
+            if compiler is None:
+                self.skipTest("no native C compiler available for portable stub")
+            mig_dir = self.smoke.REPO_ROOT / "crates" / "evo-storage" / "migrations"
+            real_kernel_digests = {
+                m: hashlib.sha256((mig_dir / m).read_bytes()).hexdigest()
+                for m in sorted(rsia_backend.REQUIRED_KERNEL_SCHEMA_MIGRATIONS)
+            }
+            self.assertEqual(
+                rsia_backend.compute_schema_digests_bundle_sha256(real_kernel_digests),
+                rsia_backend.REQUIRED_KERNEL_SCHEMA_BUNDLE_SHA256,
+            )
+            health_json = json.dumps(
+                {
+                    "version": "0.2.0",
+                    "git_sha": rsia_backend.REQUIRED_KERNEL_COMMIT_SHA,
+                    "schema_digests": real_kernel_digests,
+                    "guarantee_tier": "default_local_single_tenant",
+                    "bank_epoch_id": None,
+                },
+                separators=(",", ":"),
+            )
+            c_esc = lambda s: s.replace("\\", "\\\\").replace('"', '\\"')
+
+            def _compile_c_stub(dst: Path, salt: str) -> None:
+                c_src = (
+                    "#define _POSIX_C_SOURCE 200809L\n"
+                    "#include <arpa/inet.h>\n"
+                    "#include <fcntl.h>\n"
+                    "#include <netinet/in.h>\n"
+                    "#include <signal.h>\n"
+                    "#include <stdio.h>\n"
+                    "#include <stdlib.h>\n"
+                    "#include <string.h>\n"
+                    "#include <sys/select.h>\n"
+                    "#include <sys/socket.h>\n"
+                    "#include <unistd.h>\n"
+                    f"static const char *STUB_SALT = \"{c_esc(salt)}\";\n"
+                    f"static const char *HEALTH_JSON = \"{c_esc(health_json)}\";\n"
+                    "static volatile sig_atomic_t g_stop = 0;\n"
+                    "static void on_sig(int s) { (void)s; g_stop = 1; }\n"
+                    "static void write_all(int fd, const char *p, size_t n) {\n"
+                    "  size_t off = 0; while (off < n) { ssize_t w = write(fd, p + off, n - off); if (w <= 0) break; off += (size_t)w; }\n"
+                    "}\n"
+                    "int main(int argc, char **argv) {\n"
+                    "  (void)STUB_SALT;\n"
+                    "  if (argc >= 2 && strcmp(argv[1], \"--version\") == 0) { puts(\"rsia 0.2.0\"); return 0; }\n"
+                    "  if (argc >= 2 && strcmp(argv[1], \"mcp\") == 0) {\n"
+                    "    char line[4096];\n"
+                    "    while (fgets(line, sizeof(line), stdin)) {\n"
+                    "      if (strstr(line, \"\\\"initialize\\\"\")) puts(\"{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":1,\\\"result\\\":{\\\"protocolVersion\\\":\\\"2025-06-18\\\"}}\");\n"
+                    "      else if (strstr(line, \"\\\"tools/list\\\"\")) puts(\"{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":2,\\\"result\\\":{\\\"tools\\\":[{\\\"name\\\":\\\"evo_prepare\\\"}]}}\");\n"
+                    "      fflush(stdout);\n"
+                    "    }\n"
+                    "    return 0;\n"
+                    "  }\n"
+                    "  if (argc >= 2 && strcmp(argv[1], \"serve\") == 0) {\n"
+                    "    const char *bind_arg = NULL; const char *data_arg = NULL;\n"
+                    "    for (int i = 2; i + 1 < argc; i++) {\n"
+                    "      if (strcmp(argv[i], \"--bind\") == 0) bind_arg = argv[i + 1];\n"
+                    "      if (strcmp(argv[i], \"--data\") == 0) data_arg = argv[i + 1];\n"
+                    "    }\n"
+                    "    if (!bind_arg || !data_arg) return 2;\n"
+                    "    int dfd = open(data_arg, O_CREAT | O_WRONLY, 0600); if (dfd >= 0) close(dfd);\n"
+                    "    const char *colon = strrchr(bind_arg, ':'); if (!colon) return 2;\n"
+                    "    int port = atoi(colon + 1);\n"
+                    "    const char *tok = getenv(\"RSIA_HTTP_TOKEN\"); if (!tok) tok = \"\";\n"
+                    "    char expect_hdr[512]; snprintf(expect_hdr, sizeof(expect_hdr), \"Authorization: Bearer %s\", tok);\n"
+                    "    struct sigaction sa; memset(&sa, 0, sizeof(sa)); sa.sa_handler = on_sig;\n"
+                    "    sigaction(SIGTERM, &sa, NULL); sigaction(SIGINT, &sa, NULL);\n"
+                    "    int srv = socket(AF_INET, SOCK_STREAM, 0); if (srv < 0) return 3;\n"
+                    "    int one = 1; setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));\n"
+                    "    struct sockaddr_in addr; memset(&addr, 0, sizeof(addr));\n"
+                    "    addr.sin_family = AF_INET; addr.sin_port = htons((unsigned short)port);\n"
+                    "    addr.sin_addr.s_addr = inet_addr(\"127.0.0.1\");\n"
+                    "    if (bind(srv, (struct sockaddr *)&addr, sizeof(addr)) != 0) return 4;\n"
+                    "    if (listen(srv, 16) != 0) return 5;\n"
+                    "    pid_t init_ppid = getppid();\n"
+                    "    while (!g_stop) {\n"
+                    "      if (getppid() != init_ppid) break;\n"
+                    "      fd_set rfds; FD_ZERO(&rfds); FD_SET(srv, &rfds);\n"
+                    "      struct timeval tv; tv.tv_sec = 0; tv.tv_usec = 50000;\n"
+                    "      int ready = select(srv + 1, &rfds, NULL, NULL, &tv);\n"
+                    "      if (ready <= 0) continue;\n"
+                    "      int cfd = accept(srv, NULL, NULL); if (cfd < 0) continue;\n"
+                    "      char req[8192]; ssize_t rn = read(cfd, req, sizeof(req) - 1);\n"
+                    "      if (rn > 0) {\n"
+                    "        req[rn] = '\\0';\n"
+                    "        char resp[16384];\n"
+                    "        if (strncmp(req, \"GET /healthz \", 13) == 0) {\n"
+                    "          int l = snprintf(resp, sizeof(resp), \"HTTP/1.1 200 OK\\r\\nContent-Length: 2\\r\\nConnection: close\\r\\n\\r\\nok\");\n"
+                    "          write_all(cfd, resp, (size_t)l);\n"
+                    "        } else if (strncmp(req, \"GET /v1/health \", 15) == 0) {\n"
+                    "          if (strstr(req, expect_hdr) != NULL) {\n"
+                    "            int l = snprintf(resp, sizeof(resp), \"HTTP/1.1 200 OK\\r\\nContent-Type: application/json\\r\\nContent-Length: %zu\\r\\nConnection: close\\r\\n\\r\\n%s\", strlen(HEALTH_JSON), HEALTH_JSON);\n"
+                    "            write_all(cfd, resp, (size_t)l);\n"
+                    "          } else {\n"
+                    "            int l = snprintf(resp, sizeof(resp), \"HTTP/1.1 401 Unauthorized\\r\\nContent-Length: 0\\r\\nConnection: close\\r\\n\\r\\n\");\n"
+                    "            write_all(cfd, resp, (size_t)l);\n"
+                    "          }\n"
+                    "        } else {\n"
+                    "          int l = snprintf(resp, sizeof(resp), \"HTTP/1.1 404 Not Found\\r\\nContent-Length: 0\\r\\nConnection: close\\r\\n\\r\\n\");\n"
+                    "          write_all(cfd, resp, (size_t)l);\n"
+                    "        }\n"
+                    "      }\n"
+                    "      close(cfd);\n"
+                    "    }\n"
+                    "    close(srv); return 0;\n"
+                    "  }\n"
+                    "  return 2;\n"
+                    "}\n"
+                )
+                c_path = dst.with_suffix(".c")
+                c_path.write_text(c_src, encoding="utf-8")
+                subprocess.run([compiler, "-O2", "-o", str(dst), str(c_path)], check=True)
+
+            stub_bin = base / "rsia-stub"
+            _compile_c_stub(stub_bin, "v1")
+            stub_sha = hashlib.sha256(stub_bin.read_bytes()).hexdigest()
+            stub_alt = base / "rsia-stub-alt"
+            _compile_c_stub(stub_alt, "v2-alt")
+
+            res = self.smoke._run_kernel_handle_sigkill_recovery_smoke(
+                stub_bin,
+                expected_sha256=stub_sha,
+                work_root=base,
+                allow_non_linux_test_seam=(not sys.platform.startswith("linux")),
+                alt_rsia_binary=stub_alt,
+            )
+            self.assertTrue(res.get("passed"), f"sigkill smoke failed: {res}")
+            self.assertTrue(res.get("sigkill_backend_exited"))
+            self.assertTrue(res.get("sigkill_stage_dir_existed_before_restart"))
+            self.assertTrue(res.get("sigkill_stale_stage_dir_cleaned_on_restart"))
+            self.assertTrue(res.get("sigkill_resume_mismatched_digest_refused"))
+            self.assertTrue(res.get("sigkill_resume_same_digest_passed"))
+            self.assertTrue(res.get("sigkill_attempt0_ledger_bound"))
+            self.assertTrue(res.get("sigkill_attempt1_ledger_bound"))
+            self.assertEqual(rsia_backend.REGISTERED_KERNEL_BINARY_SHA256, "")
+
+            # Also verify verify_real_rsia_kernel_handle_smoke wires _run_kernel_handle_sigkill_recovery_smoke
+            # and fails closed whenever the SIGKILL recovery smoke fails!
+            ok_proc = subprocess.CompletedProcess(
+                args=["python3"],
+                returncode=0,
+                stdout=json.dumps({"passed": True, "phase": "base_ok"}) + "\n",
+                stderr="",
+            )
+            with (
+                mock.patch.object(sys, "platform", "linux"),
+                mock.patch.object(self.smoke.subprocess, "run", return_value=ok_proc),
+                mock.patch.object(
+                    self.smoke,
+                    "_run_kernel_handle_sigkill_recovery_smoke",
+                    return_value={"passed": False, "phase": "sigkill_backend_exit"},
+                ) as spy_fail,
+            ):
+                wired_fail = self.smoke.verify_real_rsia_kernel_handle_smoke(
+                    stub_bin, expected_sha256=stub_sha, work_root=base / "wired-fail"
+                )
+            self.assertEqual(spy_fail.call_count, 1)
+            self.assertFalse(wired_fail.get("passed"))
+            self.assertEqual(
+                wired_fail.get("sigkill_recovery_smoke", {}).get("phase"),
+                "sigkill_backend_exit",
+            )
+            with (
+                mock.patch.object(sys, "platform", "linux"),
+                mock.patch.object(self.smoke.subprocess, "run", return_value=ok_proc),
+                mock.patch.object(
+                    self.smoke,
+                    "_run_kernel_handle_sigkill_recovery_smoke",
+                    return_value=res,
+                ) as spy_ok,
+            ):
+                wired_ok = self.smoke.verify_real_rsia_kernel_handle_smoke(
+                    stub_bin, expected_sha256=stub_sha, work_root=base / "wired-ok"
+                )
+            self.assertEqual(spy_ok.call_count, 1)
+            self.assertTrue(wired_ok.get("passed"))
+            self.assertTrue(wired_ok.get("sigkill_recovery_smoke", {}).get("passed"))
+            self.assertEqual(rsia_backend.REGISTERED_KERNEL_BINARY_SHA256, "")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -930,6 +930,32 @@ def _validate_wal_entry(obj: Any) -> None:
         ):
             raise ValueError("invalid totals in WAL prior_sum_taken")
         return
+    if op == "kernel_attempt":
+        if (
+            type(obj.get("budget_line")) is not str
+            or obj["budget_line"] not in mp.X_PLANE_BUDGET_LINES
+        ):
+            raise ValueError("invalid budget_line in WAL kernel_attempt")
+        if not _is_pos_int(obj.get("authorization_seq")):
+            raise ValueError("invalid authorization_seq in WAL kernel_attempt")
+        if not is_valid_ledger_instance_id(obj.get("ledger_instance_id")):
+            raise ValueError("invalid ledger_instance_id in WAL kernel_attempt")
+        if (
+            type(obj.get("arm_run_id")) is not str
+            or ARM_RUN_ID_RE.fullmatch(obj["arm_run_id"]) is None
+        ):
+            raise ValueError("invalid arm_run_id in WAL kernel_attempt")
+        if (
+            type(obj.get("kernel_binary_sha256")) is not str
+            or _HEX64_RE.fullmatch(obj["kernel_binary_sha256"]) is None
+        ):
+            raise ValueError("invalid kernel_binary_sha256 in WAL kernel_attempt")
+        if (
+            type(obj.get("attempt_nonce")) is not str
+            or _HEX64_RE.fullmatch(obj["attempt_nonce"]) is None
+        ):
+            raise ValueError("invalid attempt_nonce in WAL kernel_attempt")
+        return
     req_id = obj.get("request_id")
     if type(req_id) is not str or not req_id:
         raise ValueError("missing request_id")
@@ -1940,6 +1966,10 @@ class HardStopDispatchLedger:
         self._ledger_instance_id: str | None = None
         self._wal_header_authorization_seq: int | None = None
         self._wal_header_limit_sha256: str | None = None
+        self._kernel_attempts: dict[str, dict[str, str]] = {}
+        self._prior_external_kernel_attempts: dict[str, dict[str, str]] = {}
+        self._begun_arm_ids: set[str] = set()
+        self._prior_external_begun_arm_ids: set[str] = set()
 
         self._dir_lock_fd: int = -1
         self._dir_lock_key: tuple[int, int] | None = None
@@ -2865,6 +2895,7 @@ class HardStopDispatchLedger:
         set[int],
         dict[int, dict[str, int]],
         dict[int, str],
+        dict[str, dict[str, str]],
     ]:
         if not wal_entries or wal_entries[0].get("op") != "header":
             self._fail_damaged_locked(f"{label}: missing mandatory WAL header line")
@@ -2874,9 +2905,11 @@ class HardStopDispatchLedger:
             or hdr.get("budget_line") != self.config.budget_line
         ):
             self._fail_damaged_locked(f"{label}: WAL header budget_line/schema mismatch")
+        hdr_instance_id = str(hdr["ledger_instance_id"])
 
         begins: dict[str, dict[str, Any]] = {}
         begins_by_key: dict[tuple[str, int], dict[str, Any]] = {}
+        begun_arm_ids: set[str] = set()
         settled_ids: set[str] = set()
         corrections_by_key: dict[tuple[str, int], dict[str, Any]] = {}
         stopped_by_seq: dict[int, str] = {}
@@ -2885,6 +2918,7 @@ class HardStopDispatchLedger:
         limit_digests_by_seq: dict[int, str] = {
             int(hdr["authorization_seq"]): str(hdr["limit_sha256"])
         }
+        kernel_attempts: dict[str, dict[str, str]] = {}
 
         for idx, entry in enumerate(wal_entries, 1):
             op = entry["op"]
@@ -2922,6 +2956,31 @@ class HardStopDispatchLedger:
                         "prior_open_reserve_usd_micros": int(entry["prior_open_reserve_usd_micros"]),
                     }
                 seen_seqs.add(seq_val)
+            elif op == "kernel_attempt":
+                if entry["budget_line"] != self.config.budget_line:
+                    self._fail_damaged_locked(
+                        f"{label}:{idx}: WAL kernel_attempt budget_line mismatch"
+                    )
+                if not hmac.compare_digest(str(entry["ledger_instance_id"]), hdr_instance_id):
+                    self._fail_damaged_locked(
+                        f"{label}:{idx}: WAL kernel_attempt ledger_instance_id does not match WAL header"
+                    )
+                aid = str(entry["arm_run_id"])
+                if aid in kernel_attempts:
+                    self._fail_damaged_locked(
+                        f"{label}:{idx}: duplicate WAL kernel_attempt for arm_run_id {aid!r}"
+                    )
+                if aid in begun_arm_ids:
+                    self._fail_damaged_locked(
+                        f"{label}:{idx}: WAL kernel_attempt for arm_run_id {aid!r} appears after WAL begin (post-dispatch backfill refused)"
+                    )
+                kernel_attempts[aid] = {
+                    "ledger_instance_id": str(entry["ledger_instance_id"]),
+                    "arm_run_id": aid,
+                    "kernel_binary_sha256": str(entry["kernel_binary_sha256"]),
+                    "attempt_nonce": str(entry["attempt_nonce"]),
+                }
+                seen_seqs.add(int(entry["authorization_seq"]))
             elif op == "correction":
                 ck = (entry["arm_run_id"], entry["request_seq"])
                 if ck in corrections_by_key:
@@ -2943,6 +3002,7 @@ class HardStopDispatchLedger:
                     )
                 begins[req_id] = dict(entry)
                 begins_by_key[key] = dict(entry)
+                begun_arm_ids.add(str(entry["arm_run_id"]))
                 seen_seqs.add(int(entry["authorization_seq"]))
             elif op == "settled":
                 settled_ids.add(entry["request_id"])
@@ -2958,6 +3018,7 @@ class HardStopDispatchLedger:
             seen_seqs,
             prior_sum_taken_map,
             limit_digests_by_seq,
+            kernel_attempts,
         )
 
     def _load_external_prior_files_locked(self) -> tuple[list[dict[str, Any]], set[int]]:
@@ -2996,6 +3057,8 @@ class HardStopDispatchLedger:
             specs_by_resolved.setdefault(resolved, []).append(spec)
 
         external_rows: list[dict[str, Any]] = []
+        external_kernel_attempts: dict[str, dict[str, str]] = {}
+        external_begun_arm_ids: set[str] = set()
         for resolved, seqs in sorted(seqs_by_resolved.items()):
             if resolved == current_resolved:
                 continue
@@ -3018,7 +3081,18 @@ class HardStopDispatchLedger:
                 _seen_seqs,
                 _prior_sum_seqs,
                 _prior_limit_digests,
+                prior_kernel_attempts,
             ) = self._parse_wal_records_locked(wal_entries, label=str(i_file))
+            for be in begins.values():
+                baid = be.get("arm_run_id")
+                if isinstance(baid, str) and baid:
+                    external_begun_arm_ids.add(baid)
+            for ka_aid, ka_rec in prior_kernel_attempts.items():
+                if ka_aid in external_kernel_attempts:
+                    self._fail_damaged_locked(
+                        f"duplicate kernel_attempt for arm_run_id {ka_aid!r} across prior ledger files"
+                    )
+                external_kernel_attempts[ka_aid] = dict(ka_rec)
             existing_keys = {(r["arm_run_id"], r["request_seq"]) for r in rows}
             unsettled_prior = [
                 e for e in begins.values() if (e["arm_run_id"], e["request_seq"]) not in existing_keys
@@ -3042,6 +3116,8 @@ class HardStopDispatchLedger:
             self._validate_file_rows_locked(rows, seqs)
             external_rows.extend(rows)
 
+        self._prior_external_kernel_attempts = external_kernel_attempts
+        self._prior_external_begun_arm_ids = external_begun_arm_ids
         return external_rows, seqs_by_resolved[current_resolved]
 
     def _check_no_newer_seq_traces_locked(
@@ -3182,6 +3258,7 @@ class HardStopDispatchLedger:
                 wal_seen_seqs,
                 prior_sum_taken_map,
                 wal_limit_digests,
+                wal_kernel_attempts,
             ) = self._parse_wal_records_locked(wal_entries, label="inflight.jsonl")
             wal_hdr = wal_entries[0]
             wal_hdr_instance_id = str(wal_hdr["ledger_instance_id"])
@@ -3513,10 +3590,99 @@ class HardStopDispatchLedger:
 
             self._validate_file_rows_locked([*external_rows, *rows], all_known_seqs)
             self._rebuild_counters_locked(rows, external_rows)
+            self._kernel_attempts = {k: dict(v) for k, v in wal_kernel_attempts.items()}
+            self._begun_arm_ids = {
+                str(be["arm_run_id"])
+                for be in begins.values()
+                if isinstance(be.get("arm_run_id"), str) and be.get("arm_run_id")
+            }
             self._inflight.clear()
             self._stopped_settled_entries.clear()
             self.backfill_done = True
             return backfilled
+
+    def record_kernel_attempt(
+        self, *, arm_run_id: str, kernel_binary_sha256: str
+    ) -> dict[str, str]:
+        """Durably bind `(ledger_instance_id, arm_run_id, kernel_binary_sha256, attempt_nonce)` in WAL before backend launch."""
+        with self._lock:
+            self._check_owner_pid_locked()
+            if self.damaged:
+                raise LedgerDamagedError("ledger is damaged; cannot record kernel attempt")
+            if not self.backfill_done or self._pinned_inflight is None:
+                raise LedgerStateError("recover() must complete before recording kernel attempt")
+            inst_id = self._ledger_instance_id
+            if not is_valid_ledger_instance_id(inst_id):
+                raise LedgerDamagedError("ledger_instance_id is missing or invalid")
+            assert inst_id is not None
+            if type(arm_run_id) is not str or ARM_RUN_ID_RE.fullmatch(arm_run_id) is None:
+                raise ValueError(f"invalid arm_run_id for kernel_attempt: {arm_run_id!r}")
+            if (
+                type(kernel_binary_sha256) is not str
+                or _HEX64_RE.fullmatch(kernel_binary_sha256) is None
+            ):
+                raise ValueError(
+                    f"invalid kernel_binary_sha256 for kernel_attempt: {kernel_binary_sha256!r}"
+                )
+            if (
+                arm_run_id in self._kernel_attempts
+                or arm_run_id in self._prior_external_kernel_attempts
+            ):
+                raise LedgerStateError(
+                    f"kernel_attempt already recorded in dispatch ledger for arm_run_id {arm_run_id!r}"
+                )
+            if (
+                arm_run_id in self._next_seq_by_arm
+                or arm_run_id in self._begun_arm_ids
+                or arm_run_id in self._prior_external_begun_arm_ids
+                or any(r.get("arm_run_id") == arm_run_id for r in self._rows)
+                or any(r.get("arm_run_id") == arm_run_id for r in self._prior_external_rows)
+                or any(e.arm_run_id == arm_run_id for e in self._inflight.values())
+            ):
+                raise LedgerStateError(
+                    f"cannot backfill kernel_attempt after dispatches already exist for arm_run_id {arm_run_id!r}"
+                )
+            nonce = secrets.token_hex(32)
+            wal_rec = {
+                "op": "kernel_attempt",
+                "budget_line": self.config.budget_line,
+                "authorization_seq": self.config.authorization_seq,
+                "ledger_instance_id": inst_id,
+                "arm_run_id": arm_run_id,
+                "kernel_binary_sha256": kernel_binary_sha256,
+                "attempt_nonce": nonce,
+            }
+            self._append_pinned_jsonl_locked(
+                self._pinned_inflight,
+                wal_rec,
+                label="inflight.jsonl",
+                hook_stage="wal_kernel_attempt",
+            )
+            binding = {
+                "ledger_instance_id": inst_id,
+                "arm_run_id": arm_run_id,
+                "kernel_binary_sha256": kernel_binary_sha256,
+                "attempt_nonce": nonce,
+            }
+            self._kernel_attempts[arm_run_id] = dict(binding)
+            return binding
+
+    def kernel_attempt_binding(self, arm_run_id: str) -> dict[str, str] | None:
+        """Return durable `(ledger_instance_id, arm_run_id, kernel_binary_sha256, attempt_nonce)` binding if present."""
+        with self._lock:
+            self._check_owner_pid_locked()
+            rec = self._kernel_attempts.get(str(arm_run_id))
+            if rec is None:
+                rec = self._prior_external_kernel_attempts.get(str(arm_run_id))
+            return None if rec is None else dict(rec)
+
+    def recorded_kernel_attempt_ids(self) -> frozenset[str]:
+        """Return all arm_run_id values that have a durable kernel_attempt WAL record."""
+        with self._lock:
+            self._check_owner_pid_locked()
+            return frozenset(self._kernel_attempts) | frozenset(
+                self._prior_external_kernel_attempts
+            )
 
     def usage_reported_settled_for_arm(self, arm_run_id: str) -> int:
         with self._lock:
@@ -3687,6 +3853,7 @@ class HardStopDispatchLedger:
 
             self._next_seq_by_arm[unit_id] = seq + 1
             self._attempt_no_by_arm[unit_id] = attempt_no
+            self._begun_arm_ids.add(unit_id)
             self._inflight[req_id] = _InflightEntry(
                 request_id=req_id,
                 arm_run_id=unit_id,

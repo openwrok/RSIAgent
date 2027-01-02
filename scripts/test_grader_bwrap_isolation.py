@@ -914,6 +914,34 @@ class GraderBwrapIsolationOfflineTests(unittest.TestCase):
                 rsia_binary=stub_bin, expected_binary_sha256=stub_sha
             )
             try:
+                class _FakeBoundNonLoopbackProxyFactory:
+                    def __init__(self) -> None:
+                        self.ledger_instance_id = "f" * 64
+                        self._bindings: dict[str, dict[str, str]] = {}
+
+                    def __call__(self, _bound: Any) -> Any:
+                        return _FakeNonLoopbackProxy()
+
+                    def record_kernel_attempt(
+                        self, *, arm_run_id: str, kernel_binary_sha256: str
+                    ) -> dict[str, str]:
+                        rec = {
+                            "ledger_instance_id": self.ledger_instance_id,
+                            "arm_run_id": arm_run_id,
+                            "kernel_binary_sha256": kernel_binary_sha256,
+                            "attempt_nonce": hashlib.sha256(arm_run_id.encode("utf-8")).hexdigest(),
+                        }
+                        self._bindings[arm_run_id] = dict(rec)
+                        return rec
+
+                    def kernel_attempt_binding(self, arm_run_id: str) -> dict[str, str] | None:
+                        rec = self._bindings.get(arm_run_id)
+                        return None if rec is None else dict(rec)
+
+                    def recorded_kernel_attempt_ids(self) -> frozenset[str]:
+                        return frozenset(self._bindings)
+
+                fake_pf = _FakeBoundNonLoopbackProxyFactory()
                 common_kw: dict[str, Any] = {
                     "level": "gate0",
                     "eval_root": eval_root,
@@ -923,7 +951,7 @@ class GraderBwrapIsolationOfflineTests(unittest.TestCase):
                     "registration_commit": reg_commit,
                     "shared_host_config_dir": host_cfg_dir,
                     "expected_hook_config_sha256": hook_sha,
-                    "proxy_factory": lambda _bound: _FakeNonLoopbackProxy(),
+                    "proxy_factory": fake_pf,
                     "kernel_handle": gbw_handle,
                     "agent_token_source": agent_tok,
                     "budget_line": "B-01",

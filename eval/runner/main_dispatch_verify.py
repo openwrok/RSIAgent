@@ -2098,6 +2098,24 @@ class GuardedDispatchGate:
         return self._inner_gate.budget_line
 
     @property
+    def ledger_instance_id(self) -> str | None:
+        return self._inner_gate.ledger_instance_id
+
+    def record_kernel_attempt(
+        self, *, arm_run_id: str, kernel_binary_sha256: str
+    ) -> dict[str, str]:
+        return self._inner_gate.record_kernel_attempt(
+            arm_run_id=arm_run_id,
+            kernel_binary_sha256=kernel_binary_sha256,
+        )
+
+    def kernel_attempt_binding(self, arm_run_id: str) -> dict[str, str] | None:
+        return self._inner_gate.kernel_attempt_binding(arm_run_id)
+
+    def recorded_kernel_attempt_ids(self) -> frozenset[str]:
+        return self._inner_gate.recorded_kernel_attempt_ids()
+
+    @property
     def verified(self) -> bool:
         with self._guard_lock:
             return self._verified
@@ -2125,7 +2143,7 @@ class GuardedDispatchGate:
             return bool(inner.stopped), inner.stop_reason
 
     def recorded_arm_run_ids(self) -> frozenset[str]:
-        """Return all arm_run_id values recorded in ledger rows or inflight entries."""
+        """Return all arm_run_id values recorded in ledger rows, WAL begins, or inflight entries."""
         inner = self._inner_gate
         with inner._lock:
             ids: set[str] = set()
@@ -2141,6 +2159,12 @@ class GuardedDispatchGate:
                 val = getattr(entry, "arm_run_id", None)
                 if isinstance(val, str) and val:
                     ids.add(val)
+            for aid in getattr(inner, "_begun_arm_ids", ()):
+                if isinstance(aid, str) and aid:
+                    ids.add(aid)
+            for aid in getattr(inner, "_prior_external_begun_arm_ids", ()):
+                if isinstance(aid, str) and aid:
+                    ids.add(aid)
             return frozenset(ids)
 
     def arm_spend_summary(self, arm_run_ids: Sequence[str]) -> dict[str, int]:
