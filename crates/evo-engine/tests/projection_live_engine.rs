@@ -1709,37 +1709,204 @@ async fn revoking_derived_formal_judgment_marks_report_row_revoked_without_candi
 }
 
 #[cfg(unix)]
-fn run_formal_local_host(command: &serde_json::Value) -> serde_json::Value {
+fn run_formal_local_host_authority_probe(database: &Path) -> std::process::Output {
+    use evo_core::contract::{
+        HostCapabilities, SYSTEM_SNAPSHOT_SCHEMA_V3, SystemSnapshotV3, TOOL_SOURCE_SCHEMA,
+        ToolSourceV1,
+    };
+    use evo_engine::formal_authority::{
+        HOST_SCHEMA_V3, LoadedRegisteredFormalHost, PRINCIPALS_SCHEMA, RegisteredFormalHostV3,
+        RegisteredPrincipal, RegisteredPrincipalSet, ServingPrincipal,
+    };
     use std::io::Write;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::os::unix::net::UnixStream;
     use std::process::{Command, Stdio};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    use std::time::{Duration, Instant};
+
+    const SERVING_KEY: &str = "RSIA_PROJ_LIVE_SERVING_KEY";
+    const SERVING_SECRET: &str = "proj-live-serving-secret-32-bytes!";
+
+    let ws_guard = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    std::fs::set_permissions(ws_guard.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let ws = std::fs::canonicalize(ws_guard.path()).unwrap();
+    let sock_guard = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o750))
+        .tempdir()
+        .unwrap();
+    std::fs::set_permissions(sock_guard.path(), std::fs::Permissions::from_mode(0o750)).unwrap();
+    let sock_dir = std::fs::canonicalize(sock_guard.path()).unwrap();
+    let socket = sock_dir.join("p.sock");
+
+    let uid = std::fs::metadata(&ws).unwrap().uid();
+    let bin_digest = hash(&std::fs::read(env!("CARGO_BIN_EXE_formal_local_host")).unwrap());
+    let mut other_uids = (26_201_u32..).filter(|u| *u != uid);
+    let (host_uid, grader_uid, admin_uid) = (
+        other_uids.next().unwrap(),
+        other_uids.next().unwrap(),
+        other_uids.next().unwrap(),
+    );
+    let mut principals = RegisteredPrincipalSet {
+        id: String::new(),
+        schema_version: PRINCIPALS_SCHEMA.into(),
+        namespace: "n".into(),
+        host_registration_id: String::new(),
+        version: 1,
+        host: RegisteredPrincipal {
+            uid: host_uid,
+            actor: "proj-host".into(),
+            principal: hash(b"proj-host-provider-secret"),
+            credential_digest: hash(b"proj-host-socket-secret-32-bytes!"),
+        },
+        grader: RegisteredPrincipal {
+            uid: grader_uid,
+            actor: "proj-grader".into(),
+            principal: hash(b"proj-grader-principal"),
+            credential_digest: hash(b"proj-grader-socket-secret-32byte!"),
+        },
+        administrator: RegisteredPrincipal {
+            uid: admin_uid,
+            actor: "proj-admin".into(),
+            principal: hash(b"proj-admin-principal"),
+            credential_digest: hash(b"proj-admin-socket-secret-32bytes!"),
+        },
+        worker: RegisteredPrincipal {
+            uid,
+            actor: "proj-worker".into(),
+            principal: hash(b"proj-worker-principal"),
+            credential_digest: hash(b"proj-worker-socket-secret-32byte!"),
+        },
+    };
+    let cred_binding = principals.credential_binding_digest_v2().unwrap();
+    let mut v3 = RegisteredFormalHostV3 {
+        id: String::new(),
+        schema_version: HOST_SCHEMA_V3.into(),
+        namespace: "n".into(),
+        host_id: "formal-local-host".into(),
+        host_version: "3.0.0".into(),
+        code_digest: hash(b"proj-host-bin"),
+        grader_code_digest: hash(b"proj-grader-bin"),
+        host_uid,
+        grader_uid,
+        administrator_uid: admin_uid,
+        host_workspace: "/tmp/proj-distinct-host-ws".into(),
+        grader_workspace: "/tmp/proj-distinct-grader-ws".into(),
+        grader_credential_environment_key: "RSIA_PROJ_UNUSED_GRADER_KEY".into(),
+        host_principal: principals.host.principal.clone(),
+        grader_principal: principals.grader.principal.clone(),
+        administrator_principal: principals.administrator.principal.clone(),
+        worker_principal: principals.worker.principal.clone(),
+        credential_binding_digest: cred_binding,
+        isolated_workspace_digest: hash(b"proj-host-ws"),
+        grader_workspace_digest: hash(b"proj-grader-ws"),
+        snapshot: SystemSnapshotV3 {
+            schema_version: SYSTEM_SNAPSHOT_SCHEMA_V3.into(),
+            profile_id: "proj-profile".into(),
+            host_id: "formal-local-host".into(),
+            host_version: "3.0.0".into(),
+            model_id: "proj-model".into(),
+            tools: vec![],
+            mandatory_context_digest: hash(b"proj-mandatory"),
+            tool_source: ToolSourceV1 {
+                schema_version: TOOL_SOURCE_SCHEMA.into(),
+                domain: "registered_chat_wire_v1_adapter".into(),
+                producer_id: "evo-engine.RegisteredExternalTransport".into(),
+                producer_version: "rsia.chat_wire_v1.native_tool_contract.v1".into(),
+                definitions: vec![],
+            },
+        },
+        capabilities: HostCapabilities {
+            available: Default::default(),
+            granted: Default::default(),
+        },
+        host_surface_digest: hash(b"proj-surface"),
+        adapter_digest: hash(b"proj-adapter"),
+        authorized_by: "proj-admin".into(),
+        serving_principal: ServingPrincipal {
+            uid,
+            actor: "proj-serving".into(),
+            code_digest: bin_digest,
+            workspace: ws.to_string_lossy().into_owned(),
+            principal: hash(SERVING_SECRET.as_bytes()),
+            credential_environment_key: SERVING_KEY.into(),
+        },
+    };
+    v3.id = v3.recompute_id().unwrap();
+    principals.host_registration_id = v3.id.clone();
+    principals.id = format!("formal-principals-{}", v3.id);
+    principals.validate_serving_host(&v3).unwrap();
+    let loaded = LoadedRegisteredFormalHost::from(v3);
+
+    let payload = serde_json::to_vec(&json!({
+        "operation": "authority",
+        "database": database.to_str().unwrap(),
+        "host": loaded,
+        "principals": principals,
+        "socket": socket.to_str().unwrap(),
+        "connections": 1,
+    }))
+    .unwrap();
+
+    let done = Arc::new(AtomicBool::new(false));
+    let done_c = done.clone();
+    let sock_c = socket.clone();
+    let connector = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done_c.load(Ordering::SeqCst) && Instant::now() < deadline {
+            if let Ok(stream) = UnixStream::connect(&sock_c) {
+                drop(stream);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    });
+
     let mut child = Command::new(env!("CARGO_BIN_EXE_formal_local_host"))
+        .current_dir(&ws)
         .env_clear()
+        .env(SERVING_KEY, SERVING_SECRET)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(&serde_json::to_vec(command).unwrap())
-        .unwrap();
+    child.stdin.take().unwrap().write_all(&payload).unwrap();
     let output = child.wait_with_output().unwrap();
+    done.store(true, Ordering::SeqCst);
+    connector.join().unwrap();
+    output
+}
+
+#[cfg(unix)]
+fn assert_formal_authority_probe_succeeds(database: &Path) {
+    let output = run_formal_local_host_authority_probe(database);
     assert!(
         output.status.success(),
-        "formal_local_host failed: stdout={} stderr={}",
+        "formal_local_host authority probe failed: stdout={} stderr={}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    serde_json::from_slice(&output.stdout).unwrap()
+    let summary: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        summary["schema_version"],
+        "rsia.finite_principal_authority_run.v1"
+    );
 }
 
 /// Staging a candidate (via the `stage_current_bundle` path used by
 /// `FormalOperatorCommand::StageCurrent`) and writing formal reports via the
-/// shipped `formal_local_host` binary (`grade` early-stop + `finalize`
-/// complete-batch) keep `projections_complete` true without ever running
-/// startup `backfill_projections`.
+/// exact report writers invoked behind `formal_local_host` authority
+/// (`record_grader_receipt` early-stop + `finalize_complete` complete-batch)
+/// keep `projections_complete` true so the shipped `formal_local_host`
+/// `authority` binary passes its startup projection gate without ever running
+/// `backfill_projections` (plan2:AM-40, plan2:AM-43, plan2:D-74).
 #[cfg(unix)]
 #[tokio::test]
 async fn formal_local_host_writes_keep_projections_complete_without_backfill() {
@@ -1791,65 +1958,75 @@ async fn formal_local_host_writes_keep_projections_complete_without_backfill() {
         .execute_side(&ticket_complete, "a0", ExecutionSide::Baseline, "ok")
         .await;
 
-    // Release the DB before invoking the `formal_local_host` subprocesses.
+    // Release the DB and confirm shipped `formal_local_host` `authority` accepts it without backfill.
     h.store.close().await;
-    let db_str = h.path.to_str().unwrap().to_owned();
+    assert_formal_authority_probe_succeeds(&h.path);
 
-    // 3. `formal_local_host grade` triggers `maybe_store_early_formal` in its own process.
-    run_formal_local_host(&json!({
-        "operation": "grade",
-        "database": db_str,
-        "namespace": "n",
-        "actor": "evaluator",
-        "receipt_id": "fh-grade-early-a0",
-        "ticket_id": ticket_early,
-        "target_id": "a0",
-        "candidate_execution_receipt_id": early_a0_cand,
-        "baseline_execution_receipt_id": early_a0_base,
-        "issued_at_unix_seconds": 600,
-    }));
-
+    // 3. Early-stop grading writer (`maybe_store_early_formal` behind `CommitGrade`) keeps projections complete.
     {
         let store = Store::open(&h.path).await.unwrap();
+        IndependentEvaluationControl::record_grader_receipt(
+            &h.evaluator,
+            &store,
+            GraderReceiptRequest {
+                receipt_id: "fh-grade-early-a0".into(),
+                ticket_id: ticket_early.clone(),
+                target_id: "a0".into(),
+                candidate_execution_receipt_id: early_a0_cand,
+                baseline_execution_receipt_id: early_a0_base,
+                issued_at_unix_seconds: 600,
+            },
+        )
+        .await
+        .unwrap();
         assert!(
             projections_complete(&store).await.unwrap(),
-            "projections_complete must remain true after formal_local_host early-stop grade without backfill"
+            "projections_complete must remain true after early-stop grade without backfill"
         );
         store.close().await;
     }
+    assert_formal_authority_probe_succeeds(&h.path);
 
-    // 4. `formal_local_host grade` x3 + `formal_local_host finalize` writes the complete-batch report.
-    for (rid, target, cand_rec, base_rec, ts) in [
-        ("fh-grade-r0", "r0", r0_cand, r0_base, 610),
-        ("fh-grade-r1", "r1", r1_cand, r1_base, 620),
-        ("fh-grade-a0", "a0", a0_cand, a0_base, 630),
-    ] {
-        run_formal_local_host(&json!({
-            "operation": "grade",
-            "database": db_str,
-            "namespace": "n",
-            "actor": "evaluator",
-            "receipt_id": rid,
-            "ticket_id": ticket_complete,
-            "target_id": target,
-            "candidate_execution_receipt_id": cand_rec,
-            "baseline_execution_receipt_id": base_rec,
-            "issued_at_unix_seconds": ts,
-        }));
+    // 4. Complete-batch grading x3 + `finalize_complete` (behind `FormalOperatorCommand::Finalize`).
+    {
+        let store = Store::open(&h.path).await.unwrap();
+        for (rid, target, cand_rec, base_rec, ts) in [
+            ("fh-grade-r0", "r0", r0_cand, r0_base, 610),
+            ("fh-grade-r1", "r1", r1_cand, r1_base, 620),
+            ("fh-grade-a0", "a0", a0_cand, a0_base, 630),
+        ] {
+            IndependentEvaluationControl::record_grader_receipt(
+                &h.evaluator,
+                &store,
+                GraderReceiptRequest {
+                    receipt_id: rid.into(),
+                    ticket_id: ticket_complete.clone(),
+                    target_id: target.into(),
+                    candidate_execution_receipt_id: cand_rec,
+                    baseline_execution_receipt_id: base_rec,
+                    issued_at_unix_seconds: ts,
+                },
+            )
+            .await
+            .unwrap();
+        }
+        IndependentEvaluationControl::finalize_complete(
+            &h.evaluator,
+            &store,
+            &ticket_complete,
+            640,
+        )
+        .await
+        .unwrap();
+        store.close().await;
     }
-    run_formal_local_host(&json!({
-        "operation": "finalize",
-        "database": db_str,
-        "namespace": "n",
-        "actor": "evaluator",
-        "ticket_id": ticket_complete,
-    }));
+    assert_formal_authority_probe_succeeds(&h.path);
 
     // 5. Reopen WITHOUT calling `backfill_projections` -> `projections_complete` is true and rows match.
     let store = Store::open(&h.path).await.unwrap();
     assert!(
         projections_complete(&store).await.unwrap(),
-        "projections_complete must remain true after formal_local_host finalize without backfill"
+        "projections_complete must remain true after formal finalize without backfill"
     );
     let complete_view =
         IndependentEvaluationControl::verified_report_view(&h.admin, &store, &ticket_complete)
@@ -1877,7 +2054,7 @@ async fn formal_local_host_writes_keep_projections_complete_without_backfill() {
         early_view.report_digest
     );
     assert_eq!(
-        reps[&("n".into(), ticket_complete)].report_digest,
+        reps[&("n".into(), ticket_complete.clone())].report_digest,
         complete_view.report_digest
     );
 
@@ -1888,6 +2065,24 @@ async fn formal_local_host_writes_keep_projections_complete_without_backfill() {
     assert_eq!(bf.reports.projected, 0);
     assert_eq!(bf.reports.source, 2);
     store.close().await;
+
+    // 6. Negative check: removing a projected report row makes `formal_local_host` `authority`
+    // refuse with `conflict` (`projection_backfill_required`).
+    {
+        let mut conn = raw(&h.path).await;
+        sqlx::query("DELETE FROM view_report_index WHERE report_id = ?")
+            .bind(&ticket_complete)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+    }
+    let refused = run_formal_local_host_authority_probe(&h.path);
+    assert_eq!(refused.status.code(), Some(2));
+    assert!(refused.stdout.is_empty());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&refused.stderr).unwrap(),
+        json!({"status": "refused", "reason": "conflict"})
+    );
 }
 
 impl ParityHarness {

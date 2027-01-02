@@ -4991,6 +4991,41 @@ pub fn format_host_meter_failure_stderr_line(
     )
 }
 
+fn sanitize_reconciliation_code(code: &str) -> &str {
+    if !code.is_empty()
+        && code.len() <= 128
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':'))
+    {
+        code
+    } else {
+        "invalid"
+    }
+}
+
+/// Formats a single-line sanitized stderr reconciliation diagnostic when
+/// `RecordCost` aborts after a usable resource-meter response has already been
+/// captured (`plan2:D-113`, `plan2:D-121`). Never includes the meter body,
+/// credentials, or source content.
+pub fn format_host_record_cost_reconciliation_stderr_line(
+    ticket_id: &str,
+    request_digest: &str,
+    now_unix_seconds: i64,
+    kind: HostMeterFailureKind,
+    meter_response_utf8: &str,
+    refusal_code: &str,
+) -> String {
+    let base =
+        format_host_meter_failure_stderr_line(ticket_id, request_digest, now_unix_seconds, kind);
+    let response_sha256 = hash(meter_response_utf8.as_bytes());
+    let response_bytes = meter_response_utf8.len();
+    let code = sanitize_reconciliation_code(refusal_code);
+    format!(
+        "{base} response_sha256={response_sha256} response_bytes={response_bytes} refusal_code={code}"
+    )
+}
+
 pub fn validate_host_meter_response_bytes(
     bytes: &[u8],
     forbidden_secrets: &[&str],
@@ -14837,6 +14872,42 @@ pub fn format_call_uncertain_reconciliation_line(
     .ok()
 }
 
+/// Formats a sanitized single-line local reconciliation record when a post-spend
+/// `CommitExecution` (or `RecordCost`) submission aborts while holding a paid
+/// provider or meter response (`plan2:D-113`, `plan2:D-121`). Contains only
+/// ticket identifier, call/dispatch identifier, response SHA-256, byte count,
+/// and refusal code; never includes response text, credentials, or source content.
+pub fn format_post_spend_abort_reconciliation_line(
+    operation: &str,
+    ticket_id: &str,
+    call_id: &str,
+    response_utf8: &str,
+    refusal_code: &str,
+) -> String {
+    let tid = if identifier(ticket_id).is_ok() {
+        ticket_id
+    } else {
+        "invalid"
+    };
+    let cid = if identifier(call_id).is_ok() {
+        call_id
+    } else {
+        "invalid"
+    };
+    let op = sanitize_reconciliation_code(operation);
+    let code = sanitize_reconciliation_code(refusal_code);
+    serde_json::json!({
+        "event": "formal_post_spend_reconciliation",
+        "operation": op,
+        "ticket_id": tid,
+        "call_id": cid,
+        "response_sha256": hash(response_utf8.as_bytes()),
+        "response_bytes": response_utf8.len(),
+        "refusal_code": code,
+    })
+    .to_string()
+}
+
 pub const AUTHORITY_CONNECT_MAX_ATTEMPTS: usize = 2;
 pub const AUTHORITY_CONNECT_BACKOFF: std::time::Duration = std::time::Duration::from_millis(50);
 pub const OPERATOR_EXCHANGE_IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
@@ -14854,6 +14925,8 @@ pub const PROVIDER_MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 pub enum FormalHostClientFailure {
     Engine(Error),
     CodedOperatorRefusal(FormalOperatorRefusal),
+    BareOperatorRefusal,
+    MalformedOperatorResponse,
     AuthorityUnavailable,
     TransportTimeout,
     TransportIo,
@@ -14868,6 +14941,61 @@ impl FormalHostClientFailure {
             self,
             Self::AuthorityUnavailable | Self::TransportTimeout | Self::TransportIo
         )
+    }
+
+    /// Failures that may be transient once a paid provider or meter response
+    /// is already held in memory: transport disconnects/timeouts, bare
+    /// `{"status":"refused"}` responses (which server internal/storage
+    /// conflicts also emit), and unreadable/malformed response frames
+    /// (`plan2:D-113`, `plan2:D-121`). Coded refusals never retry.
+    pub fn is_retryable_post_spend_failure(&self) -> bool {
+        self.is_retryable_transport_failure()
+            || matches!(
+                self,
+                Self::BareOperatorRefusal | Self::MalformedOperatorResponse
+            )
+    }
+
+    pub fn reconciliation_refusal_code(&self) -> String {
+        match self {
+            Self::CodedOperatorRefusal(refusal) => {
+                let wire = refusal.to_client_refusal();
+                let err_code = wire
+                    .get("details")
+                    .and_then(|d| d.get("error_code"))
+                    .and_then(Value::as_str);
+                let state = wire
+                    .get("details")
+                    .and_then(|d| d.get("state"))
+                    .and_then(Value::as_str);
+                match (err_code, state) {
+                    (Some(code), Some(st)) => format!("{code}:{st}"),
+                    (Some(code), None) => code.to_owned(),
+                    _ => wire
+                        .get("reason")
+                        .and_then(Value::as_str)
+                        .unwrap_or("coded_refusal")
+                        .to_owned(),
+                }
+            }
+            Self::BareOperatorRefusal => "bare_refused".into(),
+            Self::MalformedOperatorResponse => "malformed_response".into(),
+            Self::AuthorityUnavailable => "authority_unavailable".into(),
+            Self::TransportTimeout => "transport_timeout".into(),
+            Self::TransportIo => "transport_io".into(),
+            Self::Engine(Error::ClockRegressed) => "clock_regressed".into(),
+            Self::Engine(Error::Capacity(_)) => "capacity_exhausted".into(),
+            Self::Engine(Error::Forbidden) => "forbidden".into(),
+            Self::Engine(Error::Invalid(_)) => "invalid_input".into(),
+            Self::Engine(Error::NotFound) => "not_found".into(),
+            Self::Engine(Error::Budget) => "budget".into(),
+            Self::Engine(Error::Conflict(_)) => "conflict".into(),
+            Self::Engine(Error::Cancelled) => "cancelled".into(),
+            Self::Engine(Error::OccurrenceTimeColumnInvalid) => {
+                "occurrence_time_column_invalid".into()
+            }
+            Self::Engine(Error::Internal) | Self::MeterDiagnostic(_) => "internal".into(),
+        }
     }
 }
 
@@ -15105,7 +15233,7 @@ async fn operator_exchange_with_credential_timed(
             .await
             .map_err(|_| FormalHostClientFailure::TransportIo)? as usize;
         if size == 0 || size > MAX_RESPONSE_FRAME_BYTES {
-            return Err(FormalHostClientFailure::Engine(Error::Forbidden));
+            return Err(FormalHostClientFailure::MalformedOperatorResponse);
         }
         let mut buf = vec![0u8; size];
         stream
@@ -15140,18 +15268,21 @@ async fn operator_exchange_with_credential_timed(
         Err(DecodedOperatorError::Coded(refusal)) => {
             Err(FormalHostClientFailure::CodedOperatorRefusal(refusal))
         }
-        Err(DecodedOperatorError::BareRefused | DecodedOperatorError::Malformed) => {
-            Err(Error::Forbidden.into())
+        Err(DecodedOperatorError::BareRefused) => Err(FormalHostClientFailure::BareOperatorRefusal),
+        Err(DecodedOperatorError::Malformed) => {
+            Err(FormalHostClientFailure::MalformedOperatorResponse)
         }
     }
 }
 
 /// Shared bounded backoff retry loop for idempotent post-spend Unix-socket
 /// submissions (`CommitExecution` within lease window and `RecordCost` with the
-/// exact captured meter body, `plan2:D-113`, `plan2:D-121`). Retries only on
-/// retryable transport failures; explicit server refusals stop immediately.
+/// exact captured meter body, `plan2:D-113`, `plan2:D-121`). Validates the typed
+/// response payload inside each attempt; retries on transport failures, bare
+/// `{"status":"refused"}`, and unreadable/malformed response frames until
+/// `deadline`, while coded operator refusals stop immediately without retrying.
 #[allow(clippy::too_many_arguments)]
-async fn exchange_post_spend_with_bounded_retry<F>(
+async fn exchange_post_spend_with_bounded_retry_parsed<T, FParse, FFirstTransport>(
     socket: &str,
     expected_authority_uid: u32,
     credential: &str,
@@ -15161,15 +15292,17 @@ async fn exchange_post_spend_with_bounded_retry<F>(
     retry_initial_backoff: std::time::Duration,
     retry_max_backoff: std::time::Duration,
     deadline: std::time::Instant,
-    mut on_first_transport_failure: F,
-) -> std::result::Result<Value, FormalHostClientFailure>
+    mut parse_and_validate: FParse,
+    mut on_first_transport_failure: FFirstTransport,
+) -> std::result::Result<(Value, T), FormalHostClientFailure>
 where
-    F: FnMut(),
+    FParse: FnMut(&Value) -> std::result::Result<T, FormalHostClientFailure>,
+    FFirstTransport: FnMut(),
 {
-    let mut emitted_first_failure = false;
+    let mut emitted_first_transport_failure = false;
     let mut current_backoff = retry_initial_backoff;
     loop {
-        match operator_exchange_with_credential_timed(
+        let attempt_res = match operator_exchange_with_credential_timed(
             socket,
             expected_authority_uid,
             credential,
@@ -15180,11 +15313,15 @@ where
         )
         .await
         {
-            Ok(value) => return Ok(value),
-            Err(err) if !err.is_retryable_transport_failure() => return Err(err),
+            Ok(envelope) => parse_and_validate(&envelope).map(|parsed| (envelope, parsed)),
+            Err(err) => Err(err),
+        };
+        match attempt_res {
+            Ok(ok) => return Ok(ok),
+            Err(err) if !err.is_retryable_post_spend_failure() => return Err(err),
             Err(err) => {
-                if !emitted_first_failure {
-                    emitted_first_failure = true;
+                if err.is_retryable_transport_failure() && !emitted_first_transport_failure {
+                    emitted_first_transport_failure = true;
                     on_first_transport_failure();
                 }
                 let now = std::time::Instant::now();
@@ -15586,7 +15723,7 @@ async fn execute_task_client_inner(
     };
     let mut reconciliation_emitted = false;
     let commit_res = if validated_response_for_reconcile.is_some() {
-        exchange_post_spend_with_bounded_retry(
+        exchange_post_spend_with_bounded_retry_parsed(
             &input.socket,
             input.expected_authority_uid,
             &socket_credential,
@@ -15596,6 +15733,18 @@ async fn execute_task_client_inner(
             retry_cfg.retry_initial_backoff,
             retry_cfg.retry_max_backoff,
             commit_deadline,
+            |envelope| {
+                let commit_value = envelope
+                    .get("value")
+                    .cloned()
+                    .ok_or(FormalHostClientFailure::MalformedOperatorResponse)?;
+                let commit_resp: CommitExecutionResponse = serde_json::from_value(commit_value)
+                    .map_err(|_| FormalHostClientFailure::MalformedOperatorResponse)?;
+                commit_resp
+                    .validate_shape()
+                    .map_err(|_| FormalHostClientFailure::MalformedOperatorResponse)?;
+                Ok(commit_resp)
+            },
             || {
                 if let Some(ref response_utf8) = validated_response_for_reconcile
                     && let Some(line) = format_call_uncertain_reconciliation_line(
@@ -15612,7 +15761,7 @@ async fn execute_task_client_inner(
         )
         .await
     } else {
-        operator_exchange_with_credential_timed(
+        match operator_exchange_with_credential_timed(
             &input.socket,
             input.expected_authority_uid,
             &socket_credential,
@@ -15622,14 +15771,20 @@ async fn execute_task_client_inner(
             None,
         )
         .await
+        {
+            Ok(envelope) => {
+                let commit_value = envelope.get("value").cloned().ok_or(Error::Internal)?;
+                let commit_resp: CommitExecutionResponse =
+                    serde_json::from_value(commit_value).map_err(|_| Error::Internal)?;
+                commit_resp.validate_shape()?;
+                Ok((envelope, commit_resp))
+            }
+            Err(err) => Err(err),
+        }
     };
 
     match commit_res {
-        Ok(envelope) => {
-            let commit_value = envelope.get("value").cloned().ok_or(Error::Internal)?;
-            let commit_resp: CommitExecutionResponse =
-                serde_json::from_value(commit_value).map_err(|_| Error::Internal)?;
-            commit_resp.validate_shape()?;
+        Ok((envelope, commit_resp)) => {
             // Third combination (plan2:D-113): first submission transitioning call to `uncertain`
             // (e.g. charge_pricing_identity_mismatch or cost_accounting_overflow) returns Ok with
             // `call_state: "uncertain"` and must emit the sanitized reconciliation line.
@@ -15652,20 +15807,43 @@ async fn execute_task_client_inner(
         )) => {
             if !reconciliation_emitted
                 && let Some(ref response_utf8) = validated_response_for_reconcile
-                && let Some(line) = format_call_uncertain_reconciliation_line(
+            {
+                if let Some(line) = format_call_uncertain_reconciliation_line(
                     &input.ticket_id,
                     &prep.dispatch_id,
                     response_utf8,
                     &prep.provider_registration,
-                )
-            {
-                emit_diag(line);
+                ) {
+                    emit_diag(line);
+                } else {
+                    emit_diag(format_post_spend_abort_reconciliation_line(
+                        "commit_execution",
+                        &input.ticket_id,
+                        &prep.call_id,
+                        response_utf8,
+                        "formal_state_conflict:call_uncertain",
+                    ));
+                }
             }
             Err(FormalHostClientFailure::CodedOperatorRefusal(
                 FormalOperatorRefusal::StateConflict(FormalStateConflictState::CallUncertain),
             ))
         }
-        Err(err) => Err(err),
+        Err(err) => {
+            if let Some(ref response_utf8) = validated_response_for_reconcile
+                && !(err.is_retryable_transport_failure() && reconciliation_emitted)
+            {
+                let refusal_code = err.reconciliation_refusal_code();
+                emit_diag(format_post_spend_abort_reconciliation_line(
+                    "commit_execution",
+                    &input.ticket_id,
+                    &prep.call_id,
+                    response_utf8,
+                    &refusal_code,
+                ));
+            }
+            Err(err)
+        }
     }
 }
 
@@ -15867,13 +16045,14 @@ async fn capture_and_record_cost_client_inner(
 
     // Phase 3: RecordCost over Unix socket (up to 2 MiB frame bound).
     // Once a usable meter response is obtained, submit this exact body using the shared
-    // bounded retry helper across transient socket disconnects/timeouts without re-querying
-    // the meter. Emit exactly one diagnostic line on explicit refusal or retry exhaustion
+    // bounded retry helper across transient socket disconnects/timeouts, bare refusals,
+    // and malformed response frames without re-querying the meter. Emit exactly one
+    // sanitized reconciliation diagnostic line on coded refusal or retry exhaustion
     // (plan2:D-113, plan2:D-121).
     let record_cmd = FormalOperatorCommand::RecordCost {
         ticket_id: input.ticket_id.clone(),
         profile_registration_id: input.profile_registration_id,
-        meter_response_utf8,
+        meter_response_utf8: meter_response_utf8.clone(),
         client_code_digest: self_report.code_digest,
         client_workspace: self_report.workspace,
     };
@@ -15881,7 +16060,7 @@ async fn capture_and_record_cost_client_inner(
         .retry_window_override
         .unwrap_or(RECORD_COST_RETRY_WINDOW);
     let record_deadline = std::time::Instant::now() + retry_window;
-    let record_envelope = match exchange_post_spend_with_bounded_retry(
+    let (record_envelope, _record_resp) = match exchange_post_spend_with_bounded_retry_parsed(
         &input.socket,
         input.expected_authority_uid,
         &socket_credential,
@@ -15891,11 +16070,23 @@ async fn capture_and_record_cost_client_inner(
         retry_cfg.retry_initial_backoff,
         retry_cfg.retry_max_backoff,
         record_deadline,
+        |envelope| {
+            let record_value = envelope
+                .get("value")
+                .cloned()
+                .ok_or(FormalHostClientFailure::MalformedOperatorResponse)?;
+            let record_resp: RecordCostResponse = serde_json::from_value(record_value)
+                .map_err(|_| FormalHostClientFailure::MalformedOperatorResponse)?;
+            record_resp
+                .validate_shape()
+                .map_err(|_| FormalHostClientFailure::MalformedOperatorResponse)?;
+            Ok(record_resp)
+        },
         || {},
     )
     .await
     {
-        Ok(envelope) => envelope,
+        Ok(ok) => ok,
         Err(err) => {
             let kind = if err.is_retryable_transport_failure() {
                 HostMeterFailureKind::RecordCostTransportFailed
@@ -15903,23 +16094,19 @@ async fn capture_and_record_cost_client_inner(
                 HostMeterFailureKind::RecordCostRefused
             };
             let fail_ts = evo_core::now().unwrap_or(now_unix_seconds);
-            let line = format_host_meter_failure_stderr_line(
+            let refusal_code = err.reconciliation_refusal_code();
+            let line = format_host_record_cost_reconciliation_stderr_line(
                 &input.ticket_id,
                 &capture.request_digest,
                 fail_ts,
                 kind,
+                &meter_response_utf8,
+                &refusal_code,
             );
             stderr_sink.push(line.clone());
             return Err(FormalHostClientFailure::MeterDiagnostic(line));
         }
     };
-    let record_value = record_envelope
-        .get("value")
-        .cloned()
-        .ok_or(Error::Internal)?;
-    let record_resp: RecordCostResponse =
-        serde_json::from_value(record_value).map_err(|_| Error::Internal)?;
-    record_resp.validate_shape()?;
     Ok(record_envelope)
 }
 
@@ -26277,6 +26464,29 @@ impl PrincipalAuthorityService {
         .map_err(|_| Error::Internal)?
     }
 }
+#[cfg(test)]
+type PostBindServingSocketHook = Box<dyn FnOnce(&std::path::Path) + Send + 'static>;
+
+#[cfg(test)]
+static POST_BIND_SERVING_SOCKET_TEST_HOOK: std::sync::OnceLock<
+    std::sync::Mutex<Option<PostBindServingSocketHook>>,
+> = std::sync::OnceLock::new();
+
+#[cfg(test)]
+fn set_post_bind_serving_socket_test_hook(hook: PostBindServingSocketHook) {
+    let lock = POST_BIND_SERVING_SOCKET_TEST_HOOK.get_or_init(|| std::sync::Mutex::new(None));
+    *lock.lock().expect("post-bind hook lock poisoned") = Some(hook);
+}
+
+#[cfg(test)]
+fn run_post_bind_serving_socket_test_hook(path: &std::path::Path) {
+    if let Some(lock) = POST_BIND_SERVING_SOCKET_TEST_HOOK.get()
+        && let Some(hook) = lock.lock().expect("post-bind hook lock poisoned").take()
+    {
+        hook(path);
+    }
+}
+
 impl OwnedPrincipalAuthority {
     async fn serve(&self, path: &std::path::Path, connections: u16) -> Result<Value> {
         use std::os::unix::fs::PermissionsExt;
@@ -26285,6 +26495,8 @@ impl OwnedPrincipalAuthority {
         }
         let pre_bind_parent = validate_serving_socket_parent(&self.service.host, path)?;
         let listener = tokio::net::UnixListener::bind(path).map_err(|_| Error::Forbidden)?;
+        #[cfg(test)]
+        run_post_bind_serving_socket_test_hook(path);
         let serving = async {
             verify_bound_serving_socket_parent(path, pre_bind_parent)?;
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660))
@@ -82507,6 +82719,92 @@ mod socket_ancestor_validation_tests {
             let _ = std::fs::remove_file(&pb_sock);
         }
 
+        // 7c) Live OwnedPrincipalAuthority::serve post-bind parent re-verification:
+        // deleting `verify_bound_serving_socket_parent(path, pre_bind_parent)?;` in `serve`
+        // must turn RED on both post-bind chmod and post-bind directory swap.
+        {
+            use tokio::io::AsyncWriteExt;
+            let pb_dir = clean_mid.join("pb-live-0750");
+            std::fs::create_dir(&pb_dir).unwrap();
+            std::fs::set_permissions(&pb_dir, std::fs::Permissions::from_mode(0o750)).unwrap();
+            let pb_sock = pb_dir.join("live-pb.sock");
+
+            // Case A: post-bind parent chmod 0750 -> 0755 before accept.
+            let pb_dir_hook = pb_dir.clone();
+            set_post_bind_serving_socket_test_hook(Box::new(move |_path| {
+                std::fs::set_permissions(&pb_dir_hook, std::fs::Permissions::from_mode(0o755))
+                    .unwrap();
+            }));
+            let pb_sock_bg = pb_sock.clone();
+            let bg_probe = tokio::spawn(async move {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                while std::time::Instant::now() < deadline {
+                    if let Ok(mut s) = tokio::net::UnixStream::connect(&pb_sock_bg).await {
+                        let _ = s.write_u32(2).await;
+                        let _ = s.write_all(b"{}").await;
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            });
+            let chmod_res = PrincipalAuthorityService::serve_owned(
+                db_v3.clone(),
+                loaded_v3.clone(),
+                v3_set.clone(),
+                pb_sock.clone(),
+                1,
+            )
+            .await;
+            bg_probe.abort();
+            std::fs::set_permissions(&pb_dir, std::fs::Permissions::from_mode(0o750)).unwrap();
+            let _ = std::fs::remove_file(&pb_sock);
+            assert!(
+                matches!(chmod_res, Err(Error::Forbidden)),
+                "serve_owned must fail Forbidden when parent mode changes after bind, got {chmod_res:?}"
+            );
+
+            // Case B: post-bind parent directory swap (dev, ino mismatch) before accept.
+            let pb_dir_moved = clean_mid.join("pb-live-moved");
+            let pb_dir_orig = pb_dir.clone();
+            let pb_dir_moved_hook = pb_dir_moved.clone();
+            set_post_bind_serving_socket_test_hook(Box::new(move |sock_path| {
+                std::fs::rename(&pb_dir_orig, &pb_dir_moved_hook).unwrap();
+                std::fs::create_dir(&pb_dir_orig).unwrap();
+                std::fs::set_permissions(&pb_dir_orig, std::fs::Permissions::from_mode(0o750))
+                    .unwrap();
+                std::fs::write(sock_path, b"decoy").unwrap();
+            }));
+            let moved_sock_bg = pb_dir_moved.join("live-pb.sock");
+            let bg_probe_swap = tokio::spawn(async move {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                while std::time::Instant::now() < deadline {
+                    if let Ok(mut s) = tokio::net::UnixStream::connect(&moved_sock_bg).await {
+                        let _ = s.write_u32(2).await;
+                        let _ = s.write_all(b"{}").await;
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            });
+            let swap_res = PrincipalAuthorityService::serve_owned(
+                db_v3.clone(),
+                loaded_v3.clone(),
+                v3_set.clone(),
+                pb_sock.clone(),
+                1,
+            )
+            .await;
+            bg_probe_swap.abort();
+            let _ = std::fs::remove_file(pb_dir_moved.join("live-pb.sock"));
+            let _ = std::fs::remove_dir(&pb_dir_moved);
+            let _ = std::fs::remove_file(&pb_sock);
+            let _ = std::fs::remove_dir(&pb_dir);
+            assert!(
+                matches!(swap_res, Err(Error::Forbidden)),
+                "serve_owned must fail Forbidden when parent directory is swapped after bind, got {swap_res:?}"
+            );
+        }
+
         // 8) V2 control: remains byte-for-byte unchanged (0700 parent under 0777 grandparent still allowed).
         let (v2_host, _v2_set) = valid_v2_host_and_set(
             self_peer.uid(),
@@ -92023,6 +92321,7 @@ mod local_host_pure_client_tests {
                 ])
                 .current_dir(directory.path())
                 .env(CHILD, "1")
+                .env("RUST_MIN_STACK", super::LARGE_TEST_BODY_STACK)
                 .env(SOCKET_KEY, SOCKET_SECRET)
                 .env(PROVIDER_KEY, PROVIDER_SECRET)
                 .env(METER_KEY, METER_SECRET)
@@ -92949,45 +93248,70 @@ mod local_host_pure_client_tests {
             assert_eq!(rec["response_sha256"], hash(body_9b.as_bytes()));
             assert!(!stderr[0].contains("secret-answer-hidden"));
 
+            let body_9c = json!({
+                "id": "chatcmpl-9c",
+                "model": "model-client-v1",
+                "choices": [{"message": {"role": "assistant", "content": "ok-9c-body-hidden"}}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1}
+            })
+            .to_string();
+            let body_9c_srv = body_9c.clone();
             let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = tcp.local_addr().unwrap();
+            let hits_9c = Arc::new(AtomicUsize::new(0));
+            let hits_9c_c = hits_9c.clone();
             let srv = tokio::spawn(async move {
                 let (mut s, _) = tcp.accept().await.unwrap();
+                hits_9c_c.fetch_add(1, Ordering::SeqCst);
                 let mut buf = vec![0u8; 64 * 1024];
                 let _ = s.read(&mut buf).await.unwrap();
-                let body = json!({
-                    "id": "chatcmpl-9c",
-                    "model": "model-client-v1",
-                    "choices": [{"message": {"role": "assistant", "content": "ok"}}],
-                    "usage": {"prompt_tokens": 1, "completion_tokens": 1}
-                })
-                .to_string();
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
+                    body_9c_srv.len(),
+                    body_9c_srv
                 );
                 s.write_all(resp.as_bytes()).await.unwrap();
             });
+            let invalid_commit_resp = json!({
+                "status": "complete",
+                "value": {
+                    "receipt_id": null,
+                    "capture_id": null,
+                    "call_state": "finalized",
+                    "response_usable": true,
+                    "block_reason": null
+                }
+            });
             let sock = cwd.join("e9c.sock");
-            let auth = spawn_mock_authority(
-                sock.clone(),
-                make_prep_value("disp-9c", true, &prov),
-                json!({
-                    "status": "complete",
-                    "value": {
-                        "receipt_id": null,
-                        "capture_id": null,
-                        "call_state": "finalized",
-                        "response_usable": true,
-                        "block_reason": null
-                    }
-                }),
-            );
+            let listener_9c = tokio::net::UnixListener::bind(&sock).unwrap();
+            let prep_9c = make_prep_value("disp-9c", true, &prov);
+            let bad_resp_c = invalid_commit_resp.clone();
+            let commit_bodies_9c = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let commit_bodies_9c_c = commit_bodies_9c.clone();
+            let auth = tokio::spawn(async move {
+                let (mut s1, _) = listener_9c.accept().await.unwrap();
+                let _ = read_one_framed_json(&mut s1, MAX_DEFAULT_REQUEST_FRAME_BYTES).await;
+                write_one_framed_json(&mut s1, &json!({"status": "complete", "value": prep_9c}))
+                    .await;
+                while let Ok(Ok((mut sc, _))) =
+                    tokio::time::timeout(Duration::from_millis(220), listener_9c.accept()).await
+                {
+                    let req =
+                        read_one_framed_json(&mut sc, MAX_COMMIT_EXECUTION_REQUEST_FRAME_BYTES)
+                            .await;
+                    commit_bodies_9c_c.lock().unwrap().push(
+                        req["command"]["outcome"]["response_utf8"]
+                            .as_str()
+                            .unwrap()
+                            .to_owned(),
+                    );
+                    write_one_framed_json(&mut sc, &bad_resp_c).await;
+                }
+            });
             let mut stderr = Vec::new();
             let bad_commit = execute_task_client_inner(
                 make_input(&sock, "ticket-9c"),
-                fast_retry_cfg(Duration::from_millis(100)),
+                fast_retry_cfg(Duration::from_millis(90)),
                 Duration::ZERO,
                 Some(&format!("http://{addr}/v1/chat/completions")),
                 &mut stderr,
@@ -92998,8 +93322,62 @@ mod local_host_pure_client_tests {
             srv.await.unwrap();
             assert!(matches!(
                 bad_commit,
+                FormalHostClientFailure::MalformedOperatorResponse
+            ));
+            assert_eq!(hits_9c.load(Ordering::SeqCst), 1);
+            let sent_9c = commit_bodies_9c.lock().unwrap().clone();
+            assert!(sent_9c.len() >= 2 && sent_9c.iter().all(|b| b == &body_9c));
+            assert_eq!(stderr.len(), 1);
+            let rec_9c: Value = serde_json::from_str(&stderr[0]).unwrap();
+            assert_eq!(rec_9c["event"], "formal_post_spend_reconciliation");
+            assert_eq!(rec_9c["ticket_id"], "ticket-9c");
+            assert_eq!(
+                rec_9c["call_id"],
+                "formal-call-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            );
+            assert_eq!(rec_9c["response_sha256"], hash(body_9c.as_bytes()));
+            assert_eq!(rec_9c["response_bytes"], body_9c.len());
+            assert_eq!(rec_9c["refusal_code"], "malformed_response");
+            assert!(!stderr[0].contains("ok-9c-body-hidden"));
+
+            // Without a paid provider response (Failed outcome), invalid CommitExecutionResponse
+            // shape preserves Engine(Error::Invalid(_)) and emits zero post-spend reconciliation line.
+            let tcp_no_resp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr_no_resp = tcp_no_resp.local_addr().unwrap();
+            let srv_no_resp = tokio::spawn(async move {
+                let (mut s, _) = tcp_no_resp.accept().await.unwrap();
+                let mut buf = vec![0u8; 64 * 1024];
+                let _ = s.read(&mut buf).await.unwrap();
+                let resp = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                s.write_all(resp.as_bytes()).await.unwrap();
+            });
+            let sock_no_resp = cwd.join("e9c-no-resp.sock");
+            let auth_no_resp = spawn_mock_authority(
+                sock_no_resp.clone(),
+                make_prep_value("disp-9c-no-resp", true, &prov),
+                invalid_commit_resp,
+            );
+            let mut stderr_no_resp = Vec::new();
+            let bad_commit_no_resp = execute_task_client_inner(
+                make_input(&sock_no_resp, "ticket-9c-no-resp"),
+                fast_retry_cfg(Duration::from_millis(100)),
+                Duration::ZERO,
+                Some(&format!("http://{addr_no_resp}/v1/chat/completions")),
+                &mut stderr_no_resp,
+            )
+            .await
+            .unwrap_err();
+            auth_no_resp.await.unwrap();
+            srv_no_resp.await.unwrap();
+            assert!(matches!(
+                bad_commit_no_resp,
                 FormalHostClientFailure::Engine(Error::Invalid(_))
             ));
+            assert!(
+                stderr_no_resp
+                    .iter()
+                    .all(|l| !l.contains("formal_post_spend_reconciliation"))
+            );
         }
 
         // Case 10a, 10b, 10c: CommitExecution cross-window bounded retry.
@@ -93208,6 +93586,587 @@ mod local_host_pure_client_tests {
             );
         }
 
+        // Case 11: Mandatory post-spend reconciliation & retry semantics on CommitExecution
+        // (coded refusal non-retry, bare refusal retry->expire & transient->ok, malformed frame
+        // & invalid CommitExecutionResponse shape retry->expire & transient->ok, no-response unchanged).
+        {
+            let prov = sample_provider_v3(PROVIDER_KEY, PROVIDER_SECRET, 5);
+            let secret_marker = "never-appear-in-post-spend-reconcile-body";
+            let make_paid_body = |id_tag: &str| {
+                json!({
+                    "id": format!("chatcmpl-{id_tag}"),
+                    "model": "model-client-v1",
+                    "choices": [{"message": {"role": "assistant", "content": secret_marker}}],
+                    "usage": {"prompt_tokens": 30, "completion_tokens": 15}
+                })
+                .to_string()
+            };
+
+            // Sanitizer bounds on format_post_spend_abort_reconciliation_line.
+            let bad_line = format_post_spend_abort_reconciliation_line(
+                "commit_execution",
+                "bad\nticket",
+                "bad call id",
+                "raw-secret-body",
+                "bad code\n",
+            );
+            let bad_val: Value = serde_json::from_str(&bad_line).unwrap();
+            assert_eq!(bad_val["ticket_id"], "invalid");
+            assert_eq!(bad_val["call_id"], "invalid");
+            assert_eq!(bad_val["refusal_code"], "invalid");
+            assert!(!bad_line.contains("raw-secret-body"));
+
+            // 11a) Coded refusal (other than call_uncertain) -> NO retry (commit_attempts==1),
+            // provider_calls==1, sanitized reconciliation line emitted, non-Ok exit.
+            {
+                let body = make_paid_body("11a");
+                let body_srv = body.clone();
+                let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = tcp.local_addr().unwrap();
+                let prov_hits = Arc::new(AtomicUsize::new(0));
+                let prov_hits_c = prov_hits.clone();
+                let srv = tokio::spawn(async move {
+                    let (mut s, _) = tcp.accept().await.unwrap();
+                    prov_hits_c.fetch_add(1, Ordering::SeqCst);
+                    let mut buf = vec![0u8; 64 * 1024];
+                    let _ = s.read(&mut buf).await.unwrap();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body_srv.len(),
+                        body_srv
+                    );
+                    s.write_all(resp.as_bytes()).await.unwrap();
+                });
+                let sock = cwd.join("e11a.sock");
+                let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+                let prep_v = make_prep_value("disp-11a", true, &prov);
+                let commit_attempts = Arc::new(AtomicUsize::new(0));
+                let commit_attempts_c = commit_attempts.clone();
+                let auth = tokio::spawn(async move {
+                    let (mut s1, _) = listener.accept().await.unwrap();
+                    let _ = read_one_framed_json(&mut s1, MAX_DEFAULT_REQUEST_FRAME_BYTES).await;
+                    write_one_framed_json(&mut s1, &json!({"status": "complete", "value": prep_v}))
+                        .await;
+                    let (mut s2, _) = listener.accept().await.unwrap();
+                    commit_attempts_c.fetch_add(1, Ordering::SeqCst);
+                    let _ = read_one_framed_json(&mut s2, MAX_COMMIT_EXECUTION_REQUEST_FRAME_BYTES)
+                        .await;
+                    write_one_framed_json(
+                        &mut s2,
+                        &json!({
+                            "status": "refused",
+                            "error": {
+                                "schema_version": "rsia.formal_operator_refusal.v1",
+                                "code": "formal_state_conflict",
+                                "details": {"state": "registration_stale"}
+                            }
+                        }),
+                    )
+                    .await;
+                    if let Ok(Ok((_s3, _))) =
+                        tokio::time::timeout(Duration::from_millis(80), listener.accept()).await
+                    {
+                        commit_attempts_c.fetch_add(1, Ordering::SeqCst);
+                    }
+                });
+                let mut input_11a = make_input(&sock, "ticket-11a");
+                input_11a.mandatory_context = "secret-mandatory-ctx-11a".into();
+                input_11a.task_input_utf8 = "secret-task-prompt-11a".into();
+                let mut stderr = Vec::new();
+                let err = execute_task_client_inner(
+                    input_11a,
+                    fast_retry_cfg(Duration::from_millis(200)),
+                    Duration::ZERO,
+                    Some(&format!("http://{addr}/v1/chat/completions")),
+                    &mut stderr,
+                )
+                .await
+                .unwrap_err();
+                auth.await.unwrap();
+                srv.await.unwrap();
+                assert!(matches!(
+                    err,
+                    FormalHostClientFailure::CodedOperatorRefusal(
+                        FormalOperatorRefusal::StateConflict(
+                            FormalStateConflictState::RegistrationStale
+                        )
+                    )
+                ));
+                assert_eq!(prov_hits.load(Ordering::SeqCst), 1);
+                assert_eq!(
+                    commit_attempts.load(Ordering::SeqCst),
+                    1,
+                    "coded refusal must NOT retry"
+                );
+                assert_eq!(
+                    stderr.len(),
+                    1,
+                    "coded refusal abort must emit 1 reconciliation line"
+                );
+                let rec: Value = serde_json::from_str(&stderr[0]).unwrap();
+                assert_eq!(rec["event"], "formal_post_spend_reconciliation");
+                assert_eq!(rec["operation"], "commit_execution");
+                assert_eq!(rec["ticket_id"], "ticket-11a");
+                assert_eq!(
+                    rec["call_id"],
+                    "formal-call-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                );
+                assert_eq!(rec["response_sha256"], hash(body.as_bytes()));
+                assert_eq!(rec["response_bytes"], body.len());
+                assert_eq!(
+                    rec["refusal_code"],
+                    "formal_state_conflict:registration_stale"
+                );
+                assert!(!stderr[0].contains(secret_marker));
+                assert!(!stderr[0].contains("secret-mandatory-ctx-11a"));
+                assert!(!stderr[0].contains("secret-task-prompt-11a"));
+                assert!(!stderr[0].contains(PROVIDER_SECRET));
+                assert!(!stderr[0].contains(SOCKET_SECRET));
+            }
+
+            // 11b & 11c) Persistent bare refusal, raw unreadable frame, and invalid CommitExecutionResponse
+            // shape -> retry with identical body until lease expiry (provider_calls==1, attempts>=2),
+            // then emit sanitized reconciliation line and fail non-Ok!
+            for (tag, mode, expected_code) in [
+                ("bare", 0u8, "bare_refused"),
+                ("raw-bad-frame", 1u8, "malformed_response"),
+                ("bad-shape", 2u8, "malformed_response"),
+            ] {
+                let body = make_paid_body(&format!("11-{tag}"));
+                let body_srv = body.clone();
+                let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = tcp.local_addr().unwrap();
+                let prov_hits = Arc::new(AtomicUsize::new(0));
+                let prov_hits_c = prov_hits.clone();
+                let srv = tokio::spawn(async move {
+                    let (mut s, _) = tcp.accept().await.unwrap();
+                    prov_hits_c.fetch_add(1, Ordering::SeqCst);
+                    let mut buf = vec![0u8; 64 * 1024];
+                    let _ = s.read(&mut buf).await.unwrap();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body_srv.len(),
+                        body_srv
+                    );
+                    s.write_all(resp.as_bytes()).await.unwrap();
+                });
+                let sock = cwd.join(format!("e11-{tag}.sock"));
+                let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+                let prep_v = make_prep_value(&format!("disp-11-{tag}"), true, &prov);
+                let commit_bodies = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+                let commit_bodies_c = commit_bodies.clone();
+                let auth = tokio::spawn(async move {
+                    let (mut s1, _) = listener.accept().await.unwrap();
+                    let _ = read_one_framed_json(&mut s1, MAX_DEFAULT_REQUEST_FRAME_BYTES).await;
+                    write_one_framed_json(&mut s1, &json!({"status": "complete", "value": prep_v}))
+                        .await;
+                    while let Ok(Ok((mut sc, _))) =
+                        tokio::time::timeout(Duration::from_millis(250), listener.accept()).await
+                    {
+                        let req =
+                            read_one_framed_json(&mut sc, MAX_COMMIT_EXECUTION_REQUEST_FRAME_BYTES)
+                                .await;
+                        commit_bodies_c.lock().unwrap().push(
+                            req["command"]["outcome"]["response_utf8"]
+                                .as_str()
+                                .unwrap()
+                                .to_owned(),
+                        );
+                        match mode {
+                            0 => {
+                                write_one_framed_json(&mut sc, &json!({"status": "refused"})).await;
+                            }
+                            1 => {
+                                let garbage = b"not-valid-json-frame{{{";
+                                sc.write_u32(garbage.len() as u32).await.unwrap();
+                                sc.write_all(garbage).await.unwrap();
+                                sc.flush().await.unwrap();
+                            }
+                            _ => {
+                                write_one_framed_json(
+                                    &mut sc,
+                                    &json!({"status": "complete", "value": {"unexpected": true}}),
+                                )
+                                .await;
+                            }
+                        }
+                    }
+                });
+                let mut input_11 = make_input(&sock, &format!("ticket-11-{tag}"));
+                input_11.mandatory_context = format!("secret-mandatory-ctx-11-{tag}");
+                input_11.task_input_utf8 = format!("secret-task-prompt-11-{tag}");
+                let mut stderr = Vec::new();
+                let err = execute_task_client_inner(
+                    input_11,
+                    fast_retry_cfg(Duration::from_millis(90)),
+                    Duration::ZERO,
+                    Some(&format!("http://{addr}/v1/chat/completions")),
+                    &mut stderr,
+                )
+                .await
+                .unwrap_err();
+                auth.await.unwrap();
+                srv.await.unwrap();
+                if mode == 0 {
+                    assert!(
+                        matches!(err, FormalHostClientFailure::BareOperatorRefusal),
+                        "{tag}"
+                    );
+                } else {
+                    assert!(
+                        matches!(err, FormalHostClientFailure::MalformedOperatorResponse),
+                        "{tag}: got {err:?}"
+                    );
+                }
+                assert_eq!(
+                    prov_hits.load(Ordering::SeqCst),
+                    1,
+                    "{tag}: never re-call provider"
+                );
+                let sent = commit_bodies.lock().unwrap();
+                assert!(
+                    sent.len() >= 2,
+                    "{tag}: expected >= 2 CommitExecution retries before lease expiry, got {}",
+                    sent.len()
+                );
+                assert!(
+                    sent.iter().all(|b| b == &body),
+                    "{tag}: every retry must resend the exact same response body"
+                );
+                assert_eq!(
+                    stderr.len(),
+                    1,
+                    "{tag}: expected 1 reconciliation line, got {stderr:?}"
+                );
+                let rec: Value = serde_json::from_str(&stderr[0]).unwrap();
+                assert_eq!(rec["event"], "formal_post_spend_reconciliation");
+                assert_eq!(rec["operation"], "commit_execution");
+                assert_eq!(rec["ticket_id"], format!("ticket-11-{tag}"));
+                assert_eq!(
+                    rec["call_id"],
+                    "formal-call-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                );
+                assert_eq!(rec["response_sha256"], hash(body.as_bytes()));
+                assert_eq!(rec["response_bytes"], body.len());
+                assert_eq!(rec["refusal_code"], expected_code);
+                assert!(!stderr[0].contains(secret_marker));
+                assert!(!stderr[0].contains(&format!("secret-mandatory-ctx-11-{tag}")));
+                assert!(!stderr[0].contains(&format!("secret-task-prompt-11-{tag}")));
+                assert!(!stderr[0].contains(PROVIDER_SECRET));
+                assert!(!stderr[0].contains(SOCKET_SECRET));
+            }
+
+            // 11d) Transient bare refusal (and transient malformed frame) followed by valid
+            // CommitExecutionResponse -> succeeds with provider_calls == 1 and identical body!
+            for (tag, first_is_bare) in [("transient-bare", true), ("transient-malformed", false)] {
+                let body = make_paid_body(&format!("11d-{tag}"));
+                let body_srv = body.clone();
+                let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = tcp.local_addr().unwrap();
+                let prov_hits = Arc::new(AtomicUsize::new(0));
+                let prov_hits_c = prov_hits.clone();
+                let srv = tokio::spawn(async move {
+                    let (mut s, _) = tcp.accept().await.unwrap();
+                    prov_hits_c.fetch_add(1, Ordering::SeqCst);
+                    let mut buf = vec![0u8; 64 * 1024];
+                    let _ = s.read(&mut buf).await.unwrap();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body_srv.len(),
+                        body_srv
+                    );
+                    s.write_all(resp.as_bytes()).await.unwrap();
+                });
+                let sock = cwd.join(format!("e11d-{tag}.sock"));
+                let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+                let prep_v = make_prep_value(&format!("disp-11d-{tag}"), true, &prov);
+                let ok_env = ok_commit_envelope.clone();
+                let auth = tokio::spawn(async move {
+                    let (mut s1, _) = listener.accept().await.unwrap();
+                    let _ = read_one_framed_json(&mut s1, MAX_DEFAULT_REQUEST_FRAME_BYTES).await;
+                    write_one_framed_json(&mut s1, &json!({"status": "complete", "value": prep_v}))
+                        .await;
+                    let (mut s2, _) = listener.accept().await.unwrap();
+                    let c1 =
+                        read_one_framed_json(&mut s2, MAX_COMMIT_EXECUTION_REQUEST_FRAME_BYTES)
+                            .await;
+                    if first_is_bare {
+                        write_one_framed_json(&mut s2, &json!({"status": "refused"})).await;
+                    } else {
+                        write_one_framed_json(
+                            &mut s2,
+                            &json!({"status": "complete", "value": {"bad": 1}}),
+                        )
+                        .await;
+                    }
+                    let (mut s3, _) = listener.accept().await.unwrap();
+                    let c2 =
+                        read_one_framed_json(&mut s3, MAX_COMMIT_EXECUTION_REQUEST_FRAME_BYTES)
+                            .await;
+                    write_one_framed_json(&mut s3, &ok_env).await;
+                    (c1, c2)
+                });
+                let mut stderr = Vec::new();
+                let out = execute_task_client_inner(
+                    make_input(&sock, &format!("ticket-11d-{tag}")),
+                    fast_retry_cfg(Duration::from_secs(2)),
+                    Duration::ZERO,
+                    Some(&format!("http://{addr}/v1/chat/completions")),
+                    &mut stderr,
+                )
+                .await
+                .unwrap();
+                let (c1, c2) = auth.await.unwrap();
+                srv.await.unwrap();
+                assert_eq!(
+                    out["value"]["receipt_id"],
+                    "formal-execution-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                );
+                assert_eq!(c1["command"], c2["command"], "{tag}");
+                assert_eq!(prov_hits.load(Ordering::SeqCst), 1, "{tag}");
+                assert!(
+                    stderr.is_empty(),
+                    "{tag}: transient recovery emits no abort line"
+                );
+            }
+
+            // 11e) Without a paid response in hand (provider failed -> Failed outcome), bare refusal
+            // keeps existing behavior: no retry (attempts==1) and zero post-spend reconciliation line.
+            {
+                let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = tcp.local_addr().unwrap();
+                let srv = tokio::spawn(async move {
+                    let (mut s, _) = tcp.accept().await.unwrap();
+                    let mut buf = vec![0u8; 64 * 1024];
+                    let _ = s.read(&mut buf).await.unwrap();
+                    let resp = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    s.write_all(resp.as_bytes()).await.unwrap();
+                });
+                let sock = cwd.join("e11e.sock");
+                let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+                let prep_v = make_prep_value("disp-11e", true, &prov);
+                let commit_attempts = Arc::new(AtomicUsize::new(0));
+                let commit_attempts_c = commit_attempts.clone();
+                let auth = tokio::spawn(async move {
+                    let (mut s1, _) = listener.accept().await.unwrap();
+                    let _ = read_one_framed_json(&mut s1, MAX_DEFAULT_REQUEST_FRAME_BYTES).await;
+                    write_one_framed_json(&mut s1, &json!({"status": "complete", "value": prep_v}))
+                        .await;
+                    let (mut s2, _) = listener.accept().await.unwrap();
+                    commit_attempts_c.fetch_add(1, Ordering::SeqCst);
+                    let _ = read_one_framed_json(&mut s2, MAX_COMMIT_EXECUTION_REQUEST_FRAME_BYTES)
+                        .await;
+                    write_one_framed_json(&mut s2, &json!({"status": "refused"})).await;
+                    if let Ok(Ok((_s3, _))) =
+                        tokio::time::timeout(Duration::from_millis(80), listener.accept()).await
+                    {
+                        commit_attempts_c.fetch_add(1, Ordering::SeqCst);
+                    }
+                });
+                let mut stderr = Vec::new();
+                let err = execute_task_client_inner(
+                    make_input(&sock, "ticket-11e"),
+                    fast_retry_cfg(Duration::from_millis(200)),
+                    Duration::ZERO,
+                    Some(&format!("http://{addr}/v1/chat/completions")),
+                    &mut stderr,
+                )
+                .await
+                .unwrap_err();
+                auth.await.unwrap();
+                srv.await.unwrap();
+                assert!(matches!(err, FormalHostClientFailure::BareOperatorRefusal));
+                assert_eq!(
+                    commit_attempts.load(Ordering::SeqCst),
+                    1,
+                    "without paid response in hand, bare refusal must not retry"
+                );
+                assert!(
+                    stderr
+                        .iter()
+                        .all(|l| !l.contains("formal_post_spend_reconciliation")),
+                    "without paid response, must not emit post-spend reconciliation line: {stderr:?}"
+                );
+            }
+        }
+
+        // Case 12: Real `input.lease_seconds` anchor & duration test (`retry_window_override: None`).
+        // Kills re-anchoring `lease_started_at` to `Instant::now()` after provider spend,
+        // kills `1000x` scaling, and kills shrinking seconds to milliseconds/zero.
+        {
+            let prov = sample_provider_v3(PROVIDER_KEY, PROVIDER_SECRET, 5);
+            let real_lease_cfg = ClientRetryConfig {
+                connect_backoff: Duration::from_millis(5),
+                io_timeout: Duration::from_secs(2),
+                retry_initial_backoff: Duration::from_millis(120),
+                retry_max_backoff: Duration::from_millis(120),
+                retry_window_override: None,
+                emit_live_stderr: false,
+            };
+
+            // 12a) lease_seconds = 1, slow provider takes 700ms, persistent bare refusal:
+            // remaining lease window after provider finishes is ~300ms (< 600ms), NOT 1000ms
+            // and NOT 1000x!
+            {
+                let body = json!({
+                    "id": "chatcmpl-lease-12a",
+                    "model": "model-client-v1",
+                    "choices": [{"message": {"role": "assistant", "content": "lease-anchor-test"}}],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 5}
+                })
+                .to_string();
+                let body_srv = body.clone();
+                let provider_done_at = Arc::new(std::sync::Mutex::new(None::<std::time::Instant>));
+                let provider_done_c = provider_done_at.clone();
+                let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = tcp.local_addr().unwrap();
+                let srv = tokio::spawn(async move {
+                    let (mut s, _) = tcp.accept().await.unwrap();
+                    let mut buf = vec![0u8; 64 * 1024];
+                    let _ = s.read(&mut buf).await.unwrap();
+                    tokio::time::sleep(Duration::from_millis(700)).await;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body_srv.len(),
+                        body_srv
+                    );
+                    s.write_all(resp.as_bytes()).await.unwrap();
+                    *provider_done_c.lock().unwrap() = Some(std::time::Instant::now());
+                });
+                let sock = cwd.join("e12a.sock");
+                let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+                let prep_v = make_prep_value("disp-12a", true, &prov);
+                let auth = tokio::spawn(async move {
+                    let (mut s1, _) = listener.accept().await.unwrap();
+                    let _ = read_one_framed_json(&mut s1, MAX_DEFAULT_REQUEST_FRAME_BYTES).await;
+                    write_one_framed_json(&mut s1, &json!({"status": "complete", "value": prep_v}))
+                        .await;
+                    while let Ok(Ok((mut sc, _))) =
+                        tokio::time::timeout(Duration::from_millis(1600), listener.accept()).await
+                    {
+                        let _ =
+                            read_one_framed_json(&mut sc, MAX_COMMIT_EXECUTION_REQUEST_FRAME_BYTES)
+                                .await;
+                        write_one_framed_json(&mut sc, &json!({"status": "refused"})).await;
+                    }
+                });
+                let mut input = make_input(&sock, "ticket-12a");
+                input.lease_seconds = 1;
+                let mut stderr = Vec::new();
+                let started_all = std::time::Instant::now();
+                let res = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    execute_task_client_inner(
+                        input,
+                        real_lease_cfg,
+                        Duration::ZERO,
+                        Some(&format!("http://{addr}/v1/chat/completions")),
+                        &mut stderr,
+                    ),
+                )
+                .await
+                .expect("real lease_seconds=1 must not stall (catches 1000x duration mutation)");
+                let finished_at = std::time::Instant::now();
+                auth.abort();
+                srv.await.unwrap();
+                assert!(matches!(
+                    res,
+                    Err(FormalHostClientFailure::BareOperatorRefusal)
+                ));
+                let prov_done = provider_done_at.lock().unwrap().unwrap();
+                let post_provider = finished_at.saturating_duration_since(prov_done);
+                let total = finished_at.saturating_duration_since(started_all);
+                assert!(
+                    post_provider < Duration::from_millis(650),
+                    "lease deadline must anchor before PrepareExecution, not after provider spend (post_provider={post_provider:?}, total={total:?})"
+                );
+                assert!(
+                    total < Duration::from_millis(1600),
+                    "total duration exceeded 1s real lease window: {total:?}"
+                );
+                assert_eq!(stderr.len(), 1);
+            }
+
+            // 12b) lease_seconds = 2, fast provider, authority refuses bare for 1100ms then succeeds:
+            // proves real 2-second window stays open past 1 second (kills shrinking to ms/zero).
+            {
+                let body = json!({
+                    "id": "chatcmpl-lease-12b",
+                    "model": "model-client-v1",
+                    "choices": [{"message": {"role": "assistant", "content": "lease-2s-ok"}}],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 5}
+                })
+                .to_string();
+                let body_srv = body.clone();
+                let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = tcp.local_addr().unwrap();
+                let prov_hits = Arc::new(AtomicUsize::new(0));
+                let prov_hits_c = prov_hits.clone();
+                let srv = tokio::spawn(async move {
+                    let (mut s, _) = tcp.accept().await.unwrap();
+                    prov_hits_c.fetch_add(1, Ordering::SeqCst);
+                    let mut buf = vec![0u8; 64 * 1024];
+                    let _ = s.read(&mut buf).await.unwrap();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body_srv.len(),
+                        body_srv
+                    );
+                    s.write_all(resp.as_bytes()).await.unwrap();
+                });
+                let sock = cwd.join("e12b.sock");
+                let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+                let prep_v = make_prep_value("disp-12b", true, &prov);
+                let ok_env = ok_commit_envelope.clone();
+                let auth_started = std::time::Instant::now();
+                let commit_attempts = Arc::new(AtomicUsize::new(0));
+                let commit_attempts_c = commit_attempts.clone();
+                let auth = tokio::spawn(async move {
+                    let (mut s1, _) = listener.accept().await.unwrap();
+                    let _ = read_one_framed_json(&mut s1, MAX_DEFAULT_REQUEST_FRAME_BYTES).await;
+                    write_one_framed_json(&mut s1, &json!({"status": "complete", "value": prep_v}))
+                        .await;
+                    loop {
+                        let (mut sc, _) = listener.accept().await.unwrap();
+                        commit_attempts_c.fetch_add(1, Ordering::SeqCst);
+                        let _ =
+                            read_one_framed_json(&mut sc, MAX_COMMIT_EXECUTION_REQUEST_FRAME_BYTES)
+                                .await;
+                        if auth_started.elapsed() < Duration::from_millis(1100) {
+                            write_one_framed_json(&mut sc, &json!({"status": "refused"})).await;
+                        } else {
+                            write_one_framed_json(&mut sc, &ok_env).await;
+                            break;
+                        }
+                    }
+                });
+                let mut input = make_input(&sock, "ticket-12b");
+                input.lease_seconds = 2;
+                let mut stderr = Vec::new();
+                let out = tokio::time::timeout(
+                    Duration::from_secs(4),
+                    execute_task_client_inner(
+                        input,
+                        real_lease_cfg,
+                        Duration::ZERO,
+                        Some(&format!("http://{addr}/v1/chat/completions")),
+                        &mut stderr,
+                    ),
+                )
+                .await
+                .expect("lease_seconds=2 must complete cleanly")
+                .expect("lease_seconds=2 must succeed once authority recovers at 1100ms");
+                auth.await.unwrap();
+                srv.await.unwrap();
+                assert_eq!(
+                    out["value"]["receipt_id"],
+                    "formal-execution-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                );
+                assert_eq!(prov_hits.load(Ordering::SeqCst), 1);
+                assert!(commit_attempts.load(Ordering::SeqCst) >= 2);
+            }
+        }
+
         println!("{DONE}");
     }
 
@@ -93234,6 +94193,7 @@ mod local_host_pure_client_tests {
                 ])
                 .current_dir(directory.path())
                 .env(CHILD, "1")
+                .env("RUST_MIN_STACK", super::LARGE_TEST_BODY_STACK)
                 .env(GRADER_KEY, GRADER_SECRET)
                 .env(ADMIN_KEY, ADMIN_SECRET)
                 .output()
@@ -93514,6 +94474,7 @@ mod local_host_pure_client_tests {
                 ])
                 .current_dir(directory.path())
                 .env(CHILD, "1")
+                .env("RUST_MIN_STACK", super::LARGE_TEST_BODY_STACK)
                 .env(SOCKET_KEY, SOCKET_SECRET)
                 .env(METER_KEY, METER_SECRET)
                 .env(WRONG_METER_KEY, WRONG_METER_SECRET)
@@ -94136,19 +95097,12 @@ mod local_host_pure_client_tests {
                 other => panic!("expected record_cost_transport_failed, got {other:?}"),
             }
 
-            for (tag, refusal_wire) in [
-                ("bare", json!({"status": "refused"})),
-                (
-                    "idem",
-                    json!({
-                        "status": "refused",
-                        "error": {
-                            "schema_version": "rsia.formal_operator_refusal.v1",
-                            "code": "formal_idempotency_conflict"
-                        }
-                    }),
-                ),
-            ] {
+            // 4d-coded) Coded RecordCost refusal -> NO retry (rc_attempts==1), meter_hits==1,
+            // single sanitized reconciliation line with ticket, request_digest, response_sha256,
+            // response_bytes, and refusal_code.
+            {
+                let meter_body = r#"{"id":"m-refuse-coded","secret_payload":"never-in-stderr"}"#;
+                let meter_body_srv = meter_body.to_owned();
                 let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let addr = tcp.local_addr().unwrap();
                 let meter_hits = Arc::new(AtomicUsize::new(0));
@@ -94158,18 +95112,17 @@ mod local_host_pure_client_tests {
                     meter_hits_c.fetch_add(1, Ordering::SeqCst);
                     let mut buf = vec![0u8; 32 * 1024];
                     let _ = s.read(&mut buf).await;
-                    let body = r#"{"id":"m-refuse"}"#;
                     let resp = format!(
                         "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        body.len(),
-                        body
+                        meter_body_srv.len(),
+                        meter_body_srv
                     );
                     let _ = s.write_all(resp.as_bytes()).await;
                 });
-                let sock = cwd.join(format!("mc4d-{tag}.sock"));
+                let sock = cwd.join("mc4d-idem.sock");
                 let listener = tokio::net::UnixListener::bind(&sock).unwrap();
-                let cap_v =
-                    make_capture_value(&format!("ticket-4d-{tag}"), METER_KEY, &meter_principal);
+                let cap_v = make_capture_value("ticket-4d-idem", METER_KEY, &meter_principal);
+                let expected_req_digest = cap_v["request_digest"].as_str().unwrap().to_owned();
                 let rc_attempts = Arc::new(AtomicUsize::new(0));
                 let rc_attempts_c = rc_attempts.clone();
                 let auth = tokio::spawn(async move {
@@ -94181,7 +95134,17 @@ mod local_host_pure_client_tests {
                     rc_attempts_c.fetch_add(1, Ordering::SeqCst);
                     let _ =
                         read_one_framed_json(&mut s2, MAX_RECORD_COST_REQUEST_FRAME_BYTES).await;
-                    write_one_framed_json(&mut s2, &refusal_wire).await;
+                    write_one_framed_json(
+                        &mut s2,
+                        &json!({
+                            "status": "refused",
+                            "error": {
+                                "schema_version": "rsia.formal_operator_refusal.v1",
+                                "code": "formal_idempotency_conflict"
+                            }
+                        }),
+                    )
+                    .await;
                     if let Ok(Ok((_s3, _))) =
                         tokio::time::timeout(Duration::from_millis(80), listener.accept()).await
                     {
@@ -94190,7 +95153,7 @@ mod local_host_pure_client_tests {
                 });
                 let mut stderr = Vec::new();
                 let err = capture_and_record_cost_client_inner(
-                    make_input(&sock, &format!("ticket-4d-{tag}")),
+                    make_input(&sock, "ticket-4d-idem"),
                     fast_retry_cfg(Duration::from_secs(1)),
                     Some((&format!("http://{addr}/v1/measure"), Duration::from_secs(5))),
                     &mut stderr,
@@ -94203,19 +95166,166 @@ mod local_host_pure_client_tests {
                 assert_eq!(
                     rc_attempts.load(Ordering::SeqCst),
                     1,
-                    "{tag}: explicit RecordCost refusal must NOT retry"
+                    "coded RecordCost refusal must NOT retry"
                 );
                 match err {
                     FormalHostClientFailure::MeterDiagnostic(line) => {
                         assert_eq!(stderr, vec![line.clone()]);
                         assert!(line.contains("failure_kind=record_cost_refused"));
+                        assert!(line.contains(&format!("request_digest={expected_req_digest}")));
+                        assert!(
+                            line.contains(&format!(
+                                "response_sha256={}",
+                                hash(meter_body.as_bytes())
+                            ))
+                        );
+                        assert!(line.contains(&format!("response_bytes={}", meter_body.len())));
+                        assert!(line.contains("refusal_code=formal_idempotency_conflict"));
+                        assert!(!line.contains("never-in-stderr"));
+                        assert!(!line.contains(METER_SECRET));
+                        assert!(!line.contains(SOCKET_SECRET));
                     }
-                    other => panic!("{tag}: expected record_cost_refused, got {other:?}"),
+                    other => panic!("expected record_cost_refused MeterDiagnostic, got {other:?}"),
+                }
+            }
+
+            // 4d-bare-transient) Transient bare refusal on RecordCost -> retries exact same meter
+            // body and succeeds with meter_hits == 1!
+            {
+                let meter_body = r#"{"id":"m-bare-ok","ok":true}"#;
+                let meter_body_srv = meter_body.to_owned();
+                let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = tcp.local_addr().unwrap();
+                let meter_hits = Arc::new(AtomicUsize::new(0));
+                let meter_hits_c = meter_hits.clone();
+                let meter_srv = tokio::spawn(async move {
+                    let (mut s, _) = tcp.accept().await.unwrap();
+                    meter_hits_c.fetch_add(1, Ordering::SeqCst);
+                    let mut buf = vec![0u8; 32 * 1024];
+                    let _ = s.read(&mut buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        meter_body_srv.len(),
+                        meter_body_srv
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+                let sock = cwd.join("mc4d-bare-ok.sock");
+                let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+                let cap_v = make_capture_value("ticket-4d-bare-ok", METER_KEY, &meter_principal);
+                let rec_v = ok_record_envelope("ticket-4d-bare-ok");
+                let auth = tokio::spawn(async move {
+                    let (mut s1, _) = listener.accept().await.unwrap();
+                    let _ = read_one_framed_json(&mut s1, MAX_DEFAULT_REQUEST_FRAME_BYTES).await;
+                    write_one_framed_json(&mut s1, &json!({"status": "complete", "value": cap_v}))
+                        .await;
+                    let (mut s2, _) = listener.accept().await.unwrap();
+                    let r1 =
+                        read_one_framed_json(&mut s2, MAX_RECORD_COST_REQUEST_FRAME_BYTES).await;
+                    write_one_framed_json(&mut s2, &json!({"status": "refused"})).await;
+                    let (mut s3, _) = listener.accept().await.unwrap();
+                    let r2 =
+                        read_one_framed_json(&mut s3, MAX_RECORD_COST_REQUEST_FRAME_BYTES).await;
+                    write_one_framed_json(&mut s3, &rec_v).await;
+                    (r1, r2)
+                });
+                let mut stderr = Vec::new();
+                let out = capture_and_record_cost_client_inner(
+                    make_input(&sock, "ticket-4d-bare-ok"),
+                    fast_retry_cfg(Duration::from_secs(2)),
+                    Some((&format!("http://{addr}/v1/measure"), Duration::from_secs(5))),
+                    &mut stderr,
+                )
+                .await
+                .unwrap();
+                let (r1, r2) = auth.await.unwrap();
+                meter_srv.await.unwrap();
+                assert_eq!(
+                    out["value"]["episode_cost_id"],
+                    "formal-cost-ticket-4d-bare-ok"
+                );
+                assert_eq!(r1["command"], r2["command"]);
+                assert_eq!(meter_hits.load(Ordering::SeqCst), 1);
+                assert!(stderr.is_empty());
+            }
+
+            // 4d-bare-expire) Persistent bare refusal on RecordCost until deadline -> retries >= 2
+            // with exact same meter body (meter_hits == 1), then emits single sanitized
+            // reconciliation line with refusal_code=bare_refused!
+            {
+                let meter_body = r#"{"id":"m-bare-expire","secret_meter":"never-leaked"}"#;
+                let meter_body_srv = meter_body.to_owned();
+                let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = tcp.local_addr().unwrap();
+                let meter_hits = Arc::new(AtomicUsize::new(0));
+                let meter_hits_c = meter_hits.clone();
+                let meter_srv = tokio::spawn(async move {
+                    let (mut s, _) = tcp.accept().await.unwrap();
+                    meter_hits_c.fetch_add(1, Ordering::SeqCst);
+                    let mut buf = vec![0u8; 32 * 1024];
+                    let _ = s.read(&mut buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        meter_body_srv.len(),
+                        meter_body_srv
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+                let sock = cwd.join("mc4d-bare-exp.sock");
+                let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+                let cap_v = make_capture_value("ticket-4d-bare-exp", METER_KEY, &meter_principal);
+                let expected_req_digest = cap_v["request_digest"].as_str().unwrap().to_owned();
+                let rc_attempts = Arc::new(AtomicUsize::new(0));
+                let rc_attempts_c = rc_attempts.clone();
+                let auth = tokio::spawn(async move {
+                    let (mut s1, _) = listener.accept().await.unwrap();
+                    let _ = read_one_framed_json(&mut s1, MAX_DEFAULT_REQUEST_FRAME_BYTES).await;
+                    write_one_framed_json(&mut s1, &json!({"status": "complete", "value": cap_v}))
+                        .await;
+                    while let Ok(Ok((mut sc, _))) =
+                        tokio::time::timeout(Duration::from_millis(250), listener.accept()).await
+                    {
+                        rc_attempts_c.fetch_add(1, Ordering::SeqCst);
+                        let _ = read_one_framed_json(&mut sc, MAX_RECORD_COST_REQUEST_FRAME_BYTES)
+                            .await;
+                        write_one_framed_json(&mut sc, &json!({"status": "refused"})).await;
+                    }
+                });
+                let mut stderr = Vec::new();
+                let err = capture_and_record_cost_client_inner(
+                    make_input(&sock, "ticket-4d-bare-exp"),
+                    fast_retry_cfg(Duration::from_millis(90)),
+                    Some((&format!("http://{addr}/v1/measure"), Duration::from_secs(5))),
+                    &mut stderr,
+                )
+                .await
+                .unwrap_err();
+                auth.await.unwrap();
+                meter_srv.await.unwrap();
+                assert_eq!(meter_hits.load(Ordering::SeqCst), 1);
+                assert!(rc_attempts.load(Ordering::SeqCst) >= 2);
+                match err {
+                    FormalHostClientFailure::MeterDiagnostic(line) => {
+                        assert_eq!(stderr, vec![line.clone()]);
+                        assert!(line.contains("failure_kind=record_cost_refused"));
+                        assert!(line.contains(&format!("request_digest={expected_req_digest}")));
+                        assert!(
+                            line.contains(&format!(
+                                "response_sha256={}",
+                                hash(meter_body.as_bytes())
+                            ))
+                        );
+                        assert!(line.contains(&format!("response_bytes={}", meter_body.len())));
+                        assert!(line.contains("refusal_code=bare_refused"));
+                        assert!(!line.contains("never-leaked"));
+                    }
+                    other => panic!("expected bare_refused MeterDiagnostic, got {other:?}"),
                 }
             }
         }
 
-        // 5) Malformed CaptureCostResponse and malformed RecordCostResponse fail validate_shape.
+        // 5) Malformed CaptureCostResponse fails pre-meter; malformed RecordCostResponse while holding
+        //    meter response retries until deadline (meter_hits==1) and emits sanitized reconciliation line!
         {
             let sock = cwd.join("mc5.sock");
             let listener = tokio::net::UnixListener::bind(&sock).unwrap();
@@ -94242,57 +95352,114 @@ mod local_host_pure_client_tests {
                 FormalHostClientFailure::Engine(Error::Invalid(_))
             ));
 
-            let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = tcp.local_addr().unwrap();
-            let meter_srv = tokio::spawn(async move {
-                let (mut s, _) = tcp.accept().await.unwrap();
-                let mut buf = vec![0u8; 32 * 1024];
-                let _ = s.read(&mut buf).await;
-                let body = r#"{"id":"m-badrec"}"#;
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
-                );
-                let _ = s.write_all(resp.as_bytes()).await;
-            });
-            let sock = cwd.join("mc6.sock");
-            let listener = tokio::net::UnixListener::bind(&sock).unwrap();
-            let cap_v = make_capture_value("ticket-cost-badrec", METER_KEY, &meter_principal);
-            let auth = tokio::spawn(async move {
-                let (mut s1, _) = listener.accept().await.unwrap();
-                let _ = read_one_framed_json(&mut s1, MAX_DEFAULT_REQUEST_FRAME_BYTES).await;
-                write_one_framed_json(&mut s1, &json!({"status": "complete", "value": cap_v}))
-                    .await;
-                let (mut s2, _) = listener.accept().await.unwrap();
-                let _ = read_one_framed_json(&mut s2, MAX_RECORD_COST_REQUEST_FRAME_BYTES).await;
-                write_one_framed_json(
-                    &mut s2,
-                    &json!({
-                        "status": "complete",
-                        "value": {
-                            "episode_cost_id": "formal-cost-badrec",
-                            "measurement_source_ids": ["s1", "s2", "s3", "s4"]
+            for (tag, raw_garbage) in [("bad-shape", false), ("raw-garbage", true)] {
+                let meter_body = format!(r#"{{"id":"m-{tag}","secret_body":"hide-me-{tag}"}}"#);
+                let meter_body_srv = meter_body.clone();
+                let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = tcp.local_addr().unwrap();
+                let meter_hits = Arc::new(AtomicUsize::new(0));
+                let meter_hits_c = meter_hits.clone();
+                let meter_srv = tokio::spawn(async move {
+                    let (mut s, _) = tcp.accept().await.unwrap();
+                    meter_hits_c.fetch_add(1, Ordering::SeqCst);
+                    let mut buf = vec![0u8; 32 * 1024];
+                    let _ = s.read(&mut buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        meter_body_srv.len(),
+                        meter_body_srv
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+                let sock = cwd.join(format!("mc6-{tag}.sock"));
+                let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+                let cap_v =
+                    make_capture_value(&format!("ticket-cost-{tag}"), METER_KEY, &meter_principal);
+                let expected_req_digest = cap_v["request_digest"].as_str().unwrap().to_owned();
+                let rc_attempts = Arc::new(AtomicUsize::new(0));
+                let rc_attempts_c = rc_attempts.clone();
+                let auth = tokio::spawn(async move {
+                    let (mut s1, _) = listener.accept().await.unwrap();
+                    let _ = read_one_framed_json(&mut s1, MAX_DEFAULT_REQUEST_FRAME_BYTES).await;
+                    write_one_framed_json(&mut s1, &json!({"status": "complete", "value": cap_v}))
+                        .await;
+                    while let Ok(Ok((mut sc, _))) =
+                        tokio::time::timeout(Duration::from_millis(250), listener.accept()).await
+                    {
+                        rc_attempts_c.fetch_add(1, Ordering::SeqCst);
+                        let _ = read_one_framed_json(&mut sc, MAX_RECORD_COST_REQUEST_FRAME_BYTES)
+                            .await;
+                        if raw_garbage {
+                            let bytes = b"unreadable-record-cost-frame!!!";
+                            sc.write_u32(bytes.len() as u32).await.unwrap();
+                            sc.write_all(bytes).await.unwrap();
+                            sc.flush().await.unwrap();
+                        } else {
+                            write_one_framed_json(
+                                &mut sc,
+                                &json!({
+                                    "status": "complete",
+                                    "value": {
+                                        "episode_cost_id": "formal-cost-badrec",
+                                        "measurement_source_ids": ["s1", "s2", "s3", "s4"]
+                                    }
+                                }),
+                            )
+                            .await;
                         }
-                    }),
+                    }
+                });
+                let mut stderr = Vec::new();
+                let err = capture_and_record_cost_client_inner(
+                    make_input(&sock, &format!("ticket-cost-{tag}")),
+                    fast_retry_cfg(Duration::from_millis(90)),
+                    Some((&format!("http://{addr}/v1/measure"), Duration::from_secs(5))),
+                    &mut stderr,
                 )
-                .await;
-            });
-            let mut stderr = Vec::new();
-            let err = capture_and_record_cost_client_inner(
-                make_input(&sock, "ticket-cost-badrec"),
-                fast_retry_cfg(Duration::from_millis(100)),
-                Some((&format!("http://{addr}/v1/measure"), Duration::from_secs(5))),
-                &mut stderr,
-            )
-            .await
-            .unwrap_err();
-            auth.await.unwrap();
-            meter_srv.await.unwrap();
-            assert!(matches!(
-                err,
-                FormalHostClientFailure::Engine(Error::Invalid(_))
-            ));
+                .await
+                .unwrap_err();
+                auth.await.unwrap();
+                meter_srv.await.unwrap();
+                assert_eq!(meter_hits.load(Ordering::SeqCst), 1, "{tag}");
+                assert!(
+                    rc_attempts.load(Ordering::SeqCst) >= 2,
+                    "{tag}: malformed RecordCost response must retry within window"
+                );
+                match err {
+                    FormalHostClientFailure::MeterDiagnostic(line) => {
+                        assert_eq!(stderr, vec![line.clone()], "{tag}");
+                        assert!(
+                            line.contains("failure_kind=record_cost_refused"),
+                            "{tag}: {line}"
+                        );
+                        assert!(
+                            line.contains(&format!("request_digest={expected_req_digest}")),
+                            "{tag}"
+                        );
+                        assert!(
+                            line.contains(&format!(
+                                "response_sha256={}",
+                                hash(meter_body.as_bytes())
+                            )),
+                            "{tag}"
+                        );
+                        assert!(
+                            line.contains(&format!("response_bytes={}", meter_body.len())),
+                            "{tag}"
+                        );
+                        assert!(
+                            line.contains("refusal_code=malformed_response"),
+                            "{tag}: {line}"
+                        );
+                        assert!(!line.contains(&format!("hide-me-{tag}")));
+                        assert!(!line.contains(METER_SECRET));
+                        assert!(!line.contains(SOCKET_SECRET));
+                    }
+                    other => {
+                        panic!("{tag}: expected malformed_response MeterDiagnostic, got {other:?}")
+                    }
+                }
+            }
         }
 
         println!("{DONE}");

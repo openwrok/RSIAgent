@@ -128,6 +128,13 @@ async fn async_main() -> std::process::ExitCode {
             eprintln!("{{\"status\":\"refused\",\"reason\":\"internal\"}}");
             std::process::ExitCode::from(2)
         }
+        Err(
+            FormalHostClientFailure::BareOperatorRefusal
+            | FormalHostClientFailure::MalformedOperatorResponse,
+        ) => {
+            eprintln!("{{\"status\":\"refused\",\"reason\":\"forbidden\"}}");
+            std::process::ExitCode::from(2)
+        }
         Err(FormalHostClientFailure::Engine(error)) => {
             // Error variants carry no credentials, protected inputs or oracle.
             let code = match &error {

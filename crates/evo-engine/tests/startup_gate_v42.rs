@@ -3221,10 +3221,179 @@ async fn v3_restore_receipt_upgraded_from_validation() {
     assert_eq!(decision.posture(), RecoveryPosture::RestoredVerified);
 }
 
+#[cfg(unix)]
+fn run_formal_authority_window(database: &Path) -> std::process::Output {
+    use evo_core::contract::{
+        HostCapabilities, SYSTEM_SNAPSHOT_SCHEMA_V3, SystemSnapshotV3, TOOL_SOURCE_SCHEMA,
+        ToolSourceV1,
+    };
+    use evo_engine::formal_authority::{
+        HOST_SCHEMA_V3, LoadedRegisteredFormalHost, PRINCIPALS_SCHEMA, RegisteredFormalHostV3,
+        RegisteredPrincipal, RegisteredPrincipalSet, ServingPrincipal,
+    };
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixStream;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    use std::time::{Duration, Instant};
+
+    const SERVING_KEY: &str = "RSIA_STARTUP_GATE_SERVING_KEY";
+    const SERVING_SECRET: &str = "startup-gate-serving-secret-32b!!";
+
+    let ws_guard = private_tempdir();
+    let ws = std::fs::canonicalize(ws_guard.path()).unwrap();
+    let sock_guard = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o750))
+        .tempdir()
+        .unwrap();
+    std::fs::set_permissions(sock_guard.path(), std::fs::Permissions::from_mode(0o750)).unwrap();
+    let sock_dir = std::fs::canonicalize(sock_guard.path()).unwrap();
+    let socket = sock_dir.join("g.sock");
+
+    let uid = std::fs::metadata(&ws).unwrap().uid();
+    let bin_digest = hash(&std::fs::read(env!("CARGO_BIN_EXE_formal_local_host")).unwrap());
+    let mut other_uids = (26_101_u32..).filter(|u| *u != uid);
+    let (host_uid, grader_uid, admin_uid) = (
+        other_uids.next().unwrap(),
+        other_uids.next().unwrap(),
+        other_uids.next().unwrap(),
+    );
+    let mut principals = RegisteredPrincipalSet {
+        id: String::new(),
+        schema_version: PRINCIPALS_SCHEMA.into(),
+        namespace: "n".into(),
+        host_registration_id: String::new(),
+        version: 1,
+        host: RegisteredPrincipal {
+            uid: host_uid,
+            actor: "gate-host".into(),
+            principal: hash(b"gate-host-provider-secret"),
+            credential_digest: hash(b"gate-host-socket-secret-32-bytes!"),
+        },
+        grader: RegisteredPrincipal {
+            uid: grader_uid,
+            actor: "gate-grader".into(),
+            principal: hash(b"gate-grader-principal"),
+            credential_digest: hash(b"gate-grader-socket-secret-32byte!"),
+        },
+        administrator: RegisteredPrincipal {
+            uid: admin_uid,
+            actor: "gate-admin".into(),
+            principal: hash(b"gate-admin-principal"),
+            credential_digest: hash(b"gate-admin-socket-secret-32bytes!"),
+        },
+        worker: RegisteredPrincipal {
+            uid,
+            actor: "gate-worker".into(),
+            principal: hash(b"gate-worker-principal"),
+            credential_digest: hash(b"gate-worker-socket-secret-32byte!"),
+        },
+    };
+    let cred_binding = principals.credential_binding_digest_v2().unwrap();
+    let mut v3 = RegisteredFormalHostV3 {
+        id: String::new(),
+        schema_version: HOST_SCHEMA_V3.into(),
+        namespace: "n".into(),
+        host_id: "formal-local-host".into(),
+        host_version: "3.0.0".into(),
+        code_digest: hash(b"gate-host-bin"),
+        grader_code_digest: hash(b"gate-grader-bin"),
+        host_uid,
+        grader_uid,
+        administrator_uid: admin_uid,
+        host_workspace: "/tmp/gate-distinct-host-ws".into(),
+        grader_workspace: "/tmp/gate-distinct-grader-ws".into(),
+        grader_credential_environment_key: "RSIA_GATE_UNUSED_GRADER_KEY".into(),
+        host_principal: principals.host.principal.clone(),
+        grader_principal: principals.grader.principal.clone(),
+        administrator_principal: principals.administrator.principal.clone(),
+        worker_principal: principals.worker.principal.clone(),
+        credential_binding_digest: cred_binding,
+        isolated_workspace_digest: hash(b"gate-host-ws"),
+        grader_workspace_digest: hash(b"gate-grader-ws"),
+        snapshot: SystemSnapshotV3 {
+            schema_version: SYSTEM_SNAPSHOT_SCHEMA_V3.into(),
+            profile_id: "gate-profile".into(),
+            host_id: "formal-local-host".into(),
+            host_version: "3.0.0".into(),
+            model_id: "gate-model".into(),
+            tools: vec![],
+            mandatory_context_digest: hash(b"gate-mandatory"),
+            tool_source: ToolSourceV1 {
+                schema_version: TOOL_SOURCE_SCHEMA.into(),
+                domain: "registered_chat_wire_v1_adapter".into(),
+                producer_id: "evo-engine.RegisteredExternalTransport".into(),
+                producer_version: "rsia.chat_wire_v1.native_tool_contract.v1".into(),
+                definitions: vec![],
+            },
+        },
+        capabilities: HostCapabilities {
+            available: Default::default(),
+            granted: Default::default(),
+        },
+        host_surface_digest: hash(b"gate-surface"),
+        adapter_digest: hash(b"gate-adapter"),
+        authorized_by: "gate-admin".into(),
+        serving_principal: ServingPrincipal {
+            uid,
+            actor: "gate-serving".into(),
+            code_digest: bin_digest,
+            workspace: ws.to_string_lossy().into_owned(),
+            principal: hash(SERVING_SECRET.as_bytes()),
+            credential_environment_key: SERVING_KEY.into(),
+        },
+    };
+    v3.id = v3.recompute_id().unwrap();
+    principals.host_registration_id = v3.id.clone();
+    principals.id = format!("formal-principals-{}", v3.id);
+    principals.validate_serving_host(&v3).unwrap();
+    let loaded = LoadedRegisteredFormalHost::from(v3);
+
+    let payload = serde_json::to_vec(&json!({
+        "operation": "authority",
+        "database": database.to_str().unwrap(),
+        "host": loaded,
+        "principals": principals,
+        "socket": socket.to_str().unwrap(),
+        "connections": 1,
+    }))
+    .unwrap();
+
+    let done = Arc::new(AtomicBool::new(false));
+    let done_c = done.clone();
+    let sock_c = socket.clone();
+    let connector = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done_c.load(Ordering::SeqCst) && Instant::now() < deadline {
+            if let Ok(stream) = UnixStream::connect(&sock_c) {
+                drop(stream);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    });
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_formal_local_host"))
+        .current_dir(&ws)
+        .env_clear()
+        .env(SERVING_KEY, SERVING_SECRET)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(&payload).unwrap();
+    let out = child.wait_with_output().unwrap();
+    done.store(true, Ordering::SeqCst);
+    connector.join().unwrap();
+    out
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn formal_local_host_refuses_pending_scrub_database_with_zero_writes() {
-    use std::io::Write as _;
-    use std::process::Stdio;
     let fixture = Fixture::new().await;
     let restored = fixture.root.join("restored-for-formal-host");
     let (ok, output) = run_restore(
@@ -3239,27 +3408,17 @@ async fn formal_local_host_refuses_pending_scrub_database_with_zero_writes() {
     let db = restored.join("rsia.sqlite3");
     let before = snapshot(&restored);
 
-    let payload = serde_json::to_vec(&json!({
-        "operation": "finalize",
-        "database": db.to_str().unwrap(),
-        "namespace": "n",
-        "actor": "evaluator",
-        "ticket_id": "ticket-1",
-    }))
-    .unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_formal_local_host"))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child.stdin.take().unwrap().write_all(&payload).unwrap();
-    let out = child.wait_with_output().unwrap();
+    let out = run_formal_authority_window(&db);
     assert!(
         !out.status.success(),
         "formal_local_host must exit non-zero on pending-scrub DB: out={} err={}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.stdout.is_empty());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stderr).unwrap(),
+        json!({"status": "refused", "reason": "conflict"})
     );
     assert_eq!(
         snapshot(&restored),
@@ -3269,10 +3428,9 @@ async fn formal_local_host_refuses_pending_scrub_database_with_zero_writes() {
     assert!(!restored.join(".rsia.lock").exists());
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn formal_local_host_refuses_restored_directory_missing_scrub_receipt_with_zero_writes() {
-    use std::io::Write as _;
-    use std::process::Stdio;
     let fixture = Fixture::new().await;
     // Fixture::new() produces a scrubbed restored directory (`PRAGMA user_version = 0`)
     // containing `restore.json` and `restore.scrub.json` without `restore.admitted.json`.
@@ -3285,26 +3443,7 @@ async fn formal_local_host_refuses_restored_directory_missing_scrub_receipt_with
     .unwrap();
     let before = snapshot(&fixture.restored);
 
-    let run_formal_finalize = || {
-        let payload = serde_json::to_vec(&json!({
-            "operation": "finalize",
-            "database": fixture.data.to_str().unwrap(),
-            "namespace": "n",
-            "actor": "evaluator",
-            "ticket_id": "ticket-1",
-        }))
-        .unwrap();
-        let mut child = Command::new(env!("CARGO_BIN_EXE_formal_local_host"))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        child.stdin.take().unwrap().write_all(&payload).unwrap();
-        child.wait_with_output().unwrap()
-    };
-
-    let refused = run_formal_finalize();
+    let refused = run_formal_authority_window(&fixture.data);
     assert!(
         !refused.status.success(),
         "formal_local_host must exit non-zero when restore.scrub.json is missing: out={} err={}",
@@ -3333,17 +3472,23 @@ async fn formal_local_host_refuses_restored_directory_missing_scrub_receipt_with
     assert_eq!(snapshot(&fixture.restored), before);
 
     // Once the scrub receipt is present and first-start admission completes, formal_local_host
-    // passes mount_gate and reaches the ticket lookup ("missing").
+    // authority passes mount_gate, Store::open, and projections_complete and serves its window.
     evo_engine::startup_gate::write_restore_scrub_receipt(&fixture.data).unwrap();
     let decision = fixture.with_anchor(&fixture.live).evaluate().await.unwrap();
     assert_eq!(decision.posture(), RecoveryPosture::RestoredVerified);
     decision.admit().unwrap();
 
-    let admitted = run_formal_finalize();
-    assert!(!admitted.status.success());
-    assert!(admitted.stdout.is_empty());
+    let admitted = run_formal_authority_window(&fixture.data);
+    assert!(
+        admitted.status.success(),
+        "admitted formal_local_host authority must succeed: out={} err={}",
+        String::from_utf8_lossy(&admitted.stdout),
+        String::from_utf8_lossy(&admitted.stderr)
+    );
+    assert!(admitted.stderr.is_empty());
+    let summary: Value = serde_json::from_slice(&admitted.stdout).unwrap();
     assert_eq!(
-        serde_json::from_slice::<Value>(&admitted.stderr).unwrap(),
-        json!({"status": "refused", "reason": "missing"})
+        summary["schema_version"],
+        "rsia.finite_principal_authority_run.v1"
     );
 }
