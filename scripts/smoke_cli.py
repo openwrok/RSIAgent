@@ -848,7 +848,7 @@ def restore_inputs(base: Path, source: Path) -> tuple[Path, Path, Path]:
         ]
     manifest = json.dumps(
         {
-            "schema_version": "rsia.backup.v2",
+            "schema_version": "rsia.backup.v3",
             "complete": True,
             "database": {
                 "path": "rsia.sqlite3",

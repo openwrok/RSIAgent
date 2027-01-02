@@ -926,6 +926,7 @@ pattern = '''RevocableSourceKind::|ManagementRevocationSourceKind|\bvalidate_sou
 "crates/evo-engine/src/review.rs::read_stage" = 1
 "crates/evo-engine/src/seeds.rs::revalidate" = 1
 "crates/evo-engine/src/service.rs::refuse_taken_run_id" = 1
+"crates/evo-engine/src/startup_gate.rs::exempt_source_revoke_job" = 1
 "crates/evo-engine/src/streaming_evaluator.rs::validate_node_shape" = 1
 "crates/evo-storage/src/capacity.rs::tombstone" = 1
 "crates/evo-storage/src/lib.rs::enum ManagementRevocationResultV2" = 2
@@ -942,6 +943,7 @@ pattern = '''RevocableSourceKind::|ManagementRevocationSourceKind|\bvalidate_sou
 "crates/evo-storage/src/revocation.rs::revocation_dependency" = 1
 "crates/evo-storage/src/revocation.rs::valid_tombstone" = 1
 "crates/evo-storage/src/upgrade_scan.rs::check_run_service_run_collisions" = 1
+"scripts/restore_backup.py::parse_source_revoke_candidate" = 1
 "scripts/restore_backup.py::verify_delta" = 1
 "scripts/restore_backup.py::verify_delta_event" = 1
 
@@ -1043,6 +1045,11 @@ anchor = "plan2:D-115"
 name = "rsia.session_scope.v1"
 reason = "canonical digest preimage schema string used to derive sess: ScopeId values; never stored as a record"
 anchor = "plan2:D-53"
+
+[[not_a_format_added]]
+name = "rsia.backup.v3"
+reason = "backup manifest file format written alongside backup directories; never stored inside the database"
+anchor = "plan2:A1-03"
 
 [[not_a_format_added]]
 name = "rsia.capture_ingest_id.v1"
