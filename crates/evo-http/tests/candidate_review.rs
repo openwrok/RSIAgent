@@ -486,7 +486,7 @@ async fn existing_authentication_codes_and_identity_guards_are_preserved() {
         let body = json!({"kind":"typed_candidate","id":CANDIDATE_ID,(key):"forged"}).to_string();
         assert_eq!(
             send(&base, Some(ADMIN_TOKEN), &body).await,
-            (StatusCode::BAD_REQUEST, error("invalid_review_payload"))
+            (StatusCode::FORBIDDEN, error("body_identity_forbidden"))
         );
     }
     task.abort();

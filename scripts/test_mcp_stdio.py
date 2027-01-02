@@ -24,6 +24,8 @@ import json
 import os
 from pathlib import Path
 import selectors
+import secrets
+import socket
 import sqlite3
 import subprocess
 import tempfile
@@ -31,6 +33,8 @@ import time
 import tomllib
 from typing import Any
 import unittest
+import urllib.error
+import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
 FRAME_LIMIT = 65536
@@ -713,6 +717,168 @@ class McpStdioTests(unittest.TestCase):
         self.assertEqual(self.structured(first)["run"]["goal"], "clean")
         self.assertEqual(self.success(retry, "evo_prepare", legal), first)
         self.unchanged(retry, "evo_prepare", self.structured(first))
+
+    def test_mt07_bridge_uncertified_host_limitation_and_tools_list_parity(self) -> None:
+        """Multi-identity rsia mcp-bridge over uncertified rsia serve matches tools/list
+        and emits uncertified_host in evo_prepare limitations while standalone rsia mcp does not."""
+        standalone = self.host()
+        standalone_tools = standalone.result("tools/list", {})
+        standalone_prepared = self.structured(
+            self.success(standalone, "evo_prepare", {
+                "request_key": "mt07-standalone", "goal": "check standalone", "capabilities": ["fs_read"],
+            })
+        )
+        self.assertNotIn("uncertified_host", standalone_prepared["limitations"])
+
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = int(sock.getsockname()[1])
+        bind = f"127.0.0.1:{port}"
+        endpoint = f"http://{bind}"
+
+        serve_dir = Path(self.directory.name) / "mt07-bridge"
+        serve_dir.mkdir(mode=0o700, exist_ok=True)
+        serve_db = serve_dir / "rsia.sqlite3"
+        agent_tok = "mt07-agent-" + secrets.token_hex(16)
+        host_tok = "mt07-host-" + secrets.token_hex(16)
+        admin_tok = "mt07-admin-" + secrets.token_hex(16)
+        tok_path = serve_dir / "agent.token"
+        tok_path.write_text(agent_tok + "\n", encoding="utf-8")
+        os.chmod(tok_path, 0o600)
+
+        identities_path = serve_dir / "identities.json"
+        identities_doc = {
+            "schema": "rsia.identities.v1",
+            "namespace": NAMESPACE,
+            "identities": [
+                {
+                    "actor": "bridge-claude-agent",
+                    "role": "agent",
+                    "host_class": "claude-code",
+                    "ingress": "mcp_bridge",
+                    "token_file": str(tok_path),
+                },
+            ],
+        }
+        identities_path.write_text(json.dumps(identities_doc), encoding="utf-8")
+        os.chmod(identities_path, 0o600)
+
+        serve_env = credential_free_environment()
+        serve_env["RSIA_ADMIN_TOKEN"] = admin_tok
+        serve_env["RSIA_AGENT_IDENTITIES_FILE"] = str(identities_path)
+        serve_stderr = tempfile.TemporaryFile(mode="w+b")
+        self.addCleanup(serve_stderr.close)
+        serve_proc = subprocess.Popen(
+            [
+                str(self.binary), "serve",
+                "--bind", bind,
+                "--data", str(serve_db),
+                "--namespace", NAMESPACE,
+            ],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=serve_stderr,
+            env=serve_env,
+        )
+
+        def _stop_serve() -> None:
+            if serve_proc.poll() is None:
+                serve_proc.terminate()
+                try:
+                    serve_proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    serve_proc.kill()
+                    serve_proc.wait(timeout=3)
+
+        self.addCleanup(_stop_serve)
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        deadline = time.monotonic() + TIMEOUT
+        while True:
+            if serve_proc.poll() is not None:
+                serve_stderr.seek(0)
+                self.fail(f"rsia serve exited early: {serve_stderr.read().decode('utf-8', 'replace')}")
+            try:
+                req = urllib.request.Request(
+                    f"{endpoint}/v1/health",
+                    headers={"Authorization": f"Bearer {agent_tok}"},
+                    method="GET",
+                )
+                with opener.open(req, timeout=1.0) as resp:
+                    if resp.status == 200:
+                        break
+            except (urllib.error.URLError, OSError):
+                if time.monotonic() >= deadline:
+                    self.fail("timed out waiting for multi-identity rsia serve")
+                time.sleep(0.05)
+
+        bridge_stderr = tempfile.TemporaryFile(mode="w+b")
+        self.addCleanup(bridge_stderr.close)
+        bridge_proc = subprocess.Popen(
+            [
+                str(self.binary), "mcp-bridge",
+                "--tool", "claude-code",
+                "--endpoint", endpoint,
+                "--token-file", str(tok_path),
+            ],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=bridge_stderr,
+            bufsize=0, env=credential_free_environment(),
+        )
+
+        def _stop_bridge() -> None:
+            if bridge_proc.stdin is not None:
+                try:
+                    bridge_proc.stdin.close()
+                except OSError:
+                    pass
+            if bridge_proc.poll() is None:
+                try:
+                    bridge_proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    bridge_proc.terminate()
+                    bridge_proc.wait(timeout=3)
+            if bridge_proc.stdout is not None:
+                bridge_proc.stdout.close()
+
+        self.addCleanup(_stop_bridge)
+        assert bridge_proc.stdin is not None and bridge_proc.stdout is not None
+
+        def _rpc(msg: dict[str, Any], expect_reply: bool = True) -> dict[str, Any] | None:
+            bridge_proc.stdin.write(compact(msg) + b"\n")
+            bridge_proc.stdin.flush()
+            if not expect_reply:
+                return None
+            line = bridge_proc.stdout.readline()
+            if not line:
+                bridge_stderr.seek(0)
+                self.fail(f"mcp-bridge EOF: {bridge_stderr.read().decode('utf-8', 'replace')}")
+            return json.loads(line.decode("utf-8"))
+
+        init_resp = _rpc({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "mt07-test", "version": "1"},
+            },
+        })
+        assert init_resp is not None and "result" in init_resp, init_resp
+        _rpc({"jsonrpc": "2.0", "method": "notifications/initialized"}, expect_reply=False)
+        bridge_tools_resp = _rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+        assert bridge_tools_resp is not None and "result" in bridge_tools_resp, bridge_tools_resp
+        self.assertEqual(bridge_tools_resp["result"], standalone_tools)
+
+        prep_resp = _rpc({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {
+                "name": "evo_prepare",
+                "arguments": {
+                    "request_key": "mt07-bridge",
+                    "goal": "check uncertified bridge",
+                    "capabilities": ["fs_read"],
+                },
+            },
+        })
+        assert prep_resp is not None and "result" in prep_resp, prep_resp
+        bridge_prepared = self.structured(prep_resp["result"])
+        self.assertIn("uncertified_host", bridge_prepared["limitations"])
 
 
 def add_case(name: str, method: str, *arguments: Any) -> None:

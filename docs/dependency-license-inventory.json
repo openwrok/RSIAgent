@@ -1,12 +1,12 @@
 {
   "inputs": {
-    "cargo_lock_sha256": "338d84dec669dc2e752a8c5a98b9fd39339b7acb294504fda05e7e8d08cdcee1",
+    "cargo_lock_sha256": "06327c0884f7c57367c43b2bb61eaabaf80789885b406cdf55269378d5cf0fec",
     "manifests": {
       "Cargo.toml": "2694682937a02cc7b0a76b7ced7a72bf5dcb1a2a61068e9d12b2dd3b8ec97c70",
       "apps/rsia-bench/Cargo.toml": "cdbe6d5a83c9db70671cf446f65779cb400792900aeb9a04415e3bdafe8c4196",
-      "apps/rsia/Cargo.toml": "709d1d9fdd4355b78f61428ee05aa9c154e2ee1549e297fe186dc96a9d9a5912",
-      "crates/evo-bridge/Cargo.toml": "feb75b357bc0142ee65a982b9e42b47257eebadc4c35a68cd7971fcc0fe6105a",
-      "crates/evo-core/Cargo.toml": "bf2c9237315c47fb7c2e655e33ad18e8834dbbd8a0b3dfe94dbfd036aae66e90",
+      "apps/rsia/Cargo.toml": "b51dd91fb1953a7646aa3f0201edea8e77495fc017106363689298017170565a",
+      "crates/evo-bridge/Cargo.toml": "6c066cbd4ac44b082898547afb42cc4d2faee30e6afc264bb55dbd6340fd93c7",
+      "crates/evo-core/Cargo.toml": "1ddc315ce69fe8edae5f0e5eb866767d168c24e990f22efdc5ce63dc99941878",
       "crates/evo-engine/Cargo.toml": "0435c7dd62de65fbf80c06632307a304fcf0e8265e6cdd6f5ceef91f9e3504c0",
       "crates/evo-http/Cargo.toml": "d75104c7dc6eb959f820df2c40e5d470166fe003fc2d4cdd3086bf90f463dc68",
       "crates/evo-mcp-schema/Cargo.toml": "3d410d4f3b0a2c01fa65f3cb5172de9f83612ff3d4a0e78e90588b2fdcc08821",
@@ -3399,6 +3399,26 @@
     {
       "bundled_license_texts": [
         {
+          "path": "serde_spanned-0.6.9/LICENSE-APACHE",
+          "sha256": "c6596eb7be8581c18be736c846fb9173b69eccf6ef94c5135893ec56bd92ba08"
+        },
+        {
+          "path": "serde_spanned-0.6.9/LICENSE-MIT",
+          "sha256": "6efb0476a1cc085077ed49357026d8c173bf33017278ef440f222fb9cbcb66e6"
+        }
+      ],
+      "bundled_text_status": "present",
+      "checksum": "bf41e0cfaf7226dca15e8197172c295a782857fcb97fad1808a166870dee75a3",
+      "license": "MIT OR Apache-2.0",
+      "license_file": null,
+      "metadata_sha256": "010fa9474b150d28d8a8a7d05305cf74a490959ed5a682ff929cb0da8b641830",
+      "name": "serde_spanned",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.6.9"
+    },
+    {
+      "bundled_license_texts": [
+        {
           "path": "serde_urlencoded-0.7.1/LICENSE-APACHE",
           "sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a"
         },
@@ -4091,6 +4111,66 @@
       "name": "tokio-util",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
       "version": "0.7.19"
+    },
+    {
+      "bundled_license_texts": [
+        {
+          "path": "toml-0.8.20/LICENSE-APACHE",
+          "sha256": "c6596eb7be8581c18be736c846fb9173b69eccf6ef94c5135893ec56bd92ba08"
+        },
+        {
+          "path": "toml-0.8.20/LICENSE-MIT",
+          "sha256": "6efb0476a1cc085077ed49357026d8c173bf33017278ef440f222fb9cbcb66e6"
+        }
+      ],
+      "bundled_text_status": "present",
+      "checksum": "cd87a5cdd6ffab733b2f74bc4fd7ee5fff6634124999ac278c35fc78c6120148",
+      "license": "MIT OR Apache-2.0",
+      "license_file": null,
+      "metadata_sha256": "d656c1bc5cabc867d587058f185925e9a6b037dc0745a45785131944eb3fdb09",
+      "name": "toml",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.8.20"
+    },
+    {
+      "bundled_license_texts": [
+        {
+          "path": "toml_datetime-0.6.8/LICENSE-APACHE",
+          "sha256": "c6596eb7be8581c18be736c846fb9173b69eccf6ef94c5135893ec56bd92ba08"
+        },
+        {
+          "path": "toml_datetime-0.6.8/LICENSE-MIT",
+          "sha256": "6efb0476a1cc085077ed49357026d8c173bf33017278ef440f222fb9cbcb66e6"
+        }
+      ],
+      "bundled_text_status": "present",
+      "checksum": "0dd7358ecb8fc2f8d014bf86f6f638ce72ba252a2c3a2572f2a795f1d23efb41",
+      "license": "MIT OR Apache-2.0",
+      "license_file": null,
+      "metadata_sha256": "a9e65f409e9c1835c3c19b5db8e0c92bf694b5de4fc3a8c4e01f3915beadf0c4",
+      "name": "toml_datetime",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.6.8"
+    },
+    {
+      "bundled_license_texts": [
+        {
+          "path": "toml_edit-0.22.24/LICENSE-APACHE",
+          "sha256": "c6596eb7be8581c18be736c846fb9173b69eccf6ef94c5135893ec56bd92ba08"
+        },
+        {
+          "path": "toml_edit-0.22.24/LICENSE-MIT",
+          "sha256": "6efb0476a1cc085077ed49357026d8c173bf33017278ef440f222fb9cbcb66e6"
+        }
+      ],
+      "bundled_text_status": "present",
+      "checksum": "17b4795ff5edd201c7cd6dca065ae59972ce77d1b80fa0a84d94950ece7d1474",
+      "license": "MIT OR Apache-2.0",
+      "license_file": null,
+      "metadata_sha256": "384658e08fbe52f906f2ee9d4bef5a49276c0c0dc8e10a51d235672c9a8aab5f",
+      "name": "toml_edit",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.22.24"
     },
     {
       "bundled_license_texts": [
@@ -5132,6 +5212,22 @@
       "name": "windows_x86_64_msvc",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
       "version": "0.52.6"
+    },
+    {
+      "bundled_license_texts": [
+        {
+          "path": "winnow-0.7.15/LICENSE-MIT",
+          "sha256": "cb5aedb296c5246d1f22e9099f925a65146f9f0d6b4eebba97fd27a6cdbbab2d"
+        }
+      ],
+      "bundled_text_status": "present",
+      "checksum": "df79d97927682d2fd8adb29682d1140b343be4ac0f08fd68b7765d9c059d3945",
+      "license": "MIT",
+      "license_file": null,
+      "metadata_sha256": "819b55f4ba81a84e3742d3550c68f6e04996d126d463cdb87ef88fbb43d42197",
+      "name": "winnow",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.7.15"
     },
     {
       "bundled_license_texts": [

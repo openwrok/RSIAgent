@@ -6,10 +6,10 @@
 
 use evo_bridge::capture::{
     BufferEvent, CaptureError, CapturePhase, EventKind, FlushDecision, Outcome,
-    PrintRequestOptions, StatePaths, ToolClass, TraceEvent, TripwireRule, TripwireSet,
-    append_buffer_events, attestation_digest, build_print_request, claude_tool_class,
-    convert_claude_code_hook, convert_generic_hook_event, derive_ingest_id, derive_intent_id,
-    derive_trace_id, ensure_state_dir, normalize_worktree_paths, parse_claude_first_line_exit_code,
+    PrintRequestOptions, StatePaths, ToolClass, TraceEvent, TripwireSet, append_buffer_events,
+    attestation_digest, build_print_request, claude_tool_class, convert_claude_code_hook,
+    convert_generic_hook_event, derive_ingest_id, derive_intent_id, derive_trace_id,
+    ensure_state_dir, normalize_worktree_paths, parse_claude_first_line_exit_code,
     parse_generic_hook_event, plan_batches, prepare_flush_batch, prune_stale_state_files,
     redact_and_truncate_event, run_compact_phase, run_event_phase, should_flush_on_tool_result,
     validate_capture_scopes,
@@ -37,10 +37,15 @@ fn load_vector(name: &str) -> Value {
 }
 
 fn test_tripwire() -> TripwireSet {
-    TripwireSet::from_rules(vec![
-        TripwireRule::new("example_rule", "SECRET_TOKEN_XYZ").unwrap(),
-        TripwireRule::new("api_key", "sk-live-9999888877776666").unwrap(),
-    ])
+    TripwireSet::compiled()
+}
+
+fn test_github_secret() -> String {
+    format!("ghp_{}", "aB3dE5fG7hJ9kL1mN2pQ4rS6tU8vW0xYz123")
+}
+
+fn test_stripe_secret() -> String {
+    format!("s{}_live_{}", "k", "aB3dE5fG7hJ9kL1mN2pQ4rS6")
 }
 
 #[test]
@@ -368,18 +373,18 @@ fn capture_ids_batching_and_state_filenames_match_all_norm_vectors() {
 }
 
 #[test]
-fn g1_redacts_before_truncating_keeps_error_head_tail_and_fails_closed_when_rules_missing() {
-    // 1. Default missing tripwire path MUST fail closed (never allow unredacted pass-through).
-    let missing = TripwireSet::load_from_path(Path::new("/nonexistent/memory-tripwire.toml"));
-    assert!(missing.is_err());
+fn g1_redacts_before_truncating_keeps_error_head_tail_and_uses_compiled_rules() {
+    // 1. Compiled-in tripwire rules work without reading any file from disk.
+    let rules = test_tripwire();
+    let gh = test_github_secret();
+    let stripe = test_stripe_secret();
 
     // 2. Redaction happens BEFORE truncation: secret straddling truncation boundary is fully redacted.
-    let rules = test_tripwire();
     let error_event = BufferEvent {
         call_id: Some("c1".into()),
         command: Some("pytest /home/u/repo/tests/test_x.py".into()),
         content: Some(format!(
-            "FIRST_ERR_LINE: failed with SECRET_TOKEN_XYZ\n{}\nLAST_ERR_LINE: AssertionError sk-live-9999888877776666",
+            "FIRST_ERR_LINE: failed with {gh}\n{}\nLAST_ERR_LINE: AssertionError {stripe}",
             "middle noise line\n".repeat(40)
         )),
         exit_code: Some(1),
@@ -399,11 +404,8 @@ fn g1_redacts_before_truncating_keeps_error_head_tail_and_fails_closed_when_rule
         "truncated content exceeded cap: {}",
         content.len()
     );
-    assert!(!content.contains("SECRET_TOKEN_XYZ"), "secret leaked!");
-    assert!(
-        !content.contains("sk-live-9999888877776666"),
-        "api key leaked!"
-    );
+    assert!(!content.contains(&gh), "secret leaked!");
+    assert!(!content.contains(&stripe), "api key leaked!");
     assert!(
         content.contains("FIRST_ERR_LINE"),
         "error first line lost: {content}"
@@ -412,7 +414,66 @@ fn g1_redacts_before_truncating_keeps_error_head_tail_and_fails_closed_when_rule
         content.contains("LAST_ERR_LINE"),
         "error last line lost: {content}"
     );
-    assert!(content.contains("[REDACTED:example_rule]"));
+    assert!(content.contains("[REDACTED:github_token]"));
+
+    // 3. Item 8 (kills M14): secrets physically straddling the exact truncation
+    //    boundary on BOTH Outcome::Ok and Outcome::Error. If truncation ran
+    //    before redaction, only a short prefix/suffix would survive, failing
+    //    regex length minimums and leaking raw secret bytes.
+    let ok_prefix = "ok-pad-".repeat(6); // 42 bytes
+    let ok_event = BufferEvent {
+        call_id: Some("c-straddle-ok".into()),
+        command: None,
+        content: Some(format!("{ok_prefix}{gh} trailing text after cut")),
+        exit_code: Some(0),
+        kind: EventKind::ToolResult,
+        outcome: Some(Outcome::Ok),
+        path: None,
+        role: None,
+        tool_class: Some(ToolClass::Exec),
+    };
+    // Cap at 60 bytes so the 40-byte `ghp_...` token (bytes 42..82) straddles byte 60.
+    let ok_proc = redact_and_truncate_event(&ok_event, None, &rules, 60);
+    let ok_out = ok_proc.content.as_deref().unwrap();
+    assert!(ok_out.len() <= 60, "len={}", ok_out.len());
+    assert!(
+        !ok_out.contains(&gh[..16]),
+        "raw secret prefix leaked across Ok truncation cut: {ok_out}"
+    );
+    assert!(
+        ok_out.contains("[REDACTED:github_"),
+        "expected redaction marker in Ok truncated output: {ok_out}"
+    );
+
+    // Error head+tail truncation: place `gh` straddling the head cut (~byte 60)
+    // and `stripe` straddling the tail cut inside a long multi-line error body.
+    let err_head_prefix = "FIRST_ERR_HEAD:".to_owned() + &"x".repeat(45); // 60 bytes
+    let err_tail_suffix = "y".repeat(40) + ":END";
+    let err_straddle = BufferEvent {
+        call_id: Some("c-straddle-err".into()),
+        command: None,
+        content: Some(format!(
+            "{err_head_prefix}{gh}\n{}\n{stripe}{err_tail_suffix}",
+            "middle-noise-line\n".repeat(30)
+        )),
+        exit_code: Some(1),
+        kind: EventKind::ToolResult,
+        outcome: Some(Outcome::Error),
+        path: None,
+        role: None,
+        tool_class: Some(ToolClass::Exec),
+    };
+    let err_proc = redact_and_truncate_event(&err_straddle, None, &rules, 140);
+    let err_out = err_proc.content.as_deref().unwrap();
+    assert!(err_out.len() <= 140, "len={}", err_out.len());
+    assert!(
+        !err_out.contains(&gh[..12]),
+        "raw github secret prefix leaked across Error head cut: {err_out}"
+    );
+    assert!(
+        !err_out.contains(&stripe[stripe.len() - 12..]),
+        "raw stripe secret suffix leaked across Error tail cut: {err_out}"
+    );
 }
 
 #[test]
@@ -424,6 +485,7 @@ fn buffer_locking_event_compact_flush_and_print_request_enforce_zero_network_and
     let rules = test_tripwire();
 
     // 1. `event` phase creates 0700 state dirs and 0600 events.jsonl without any network call.
+    let gh = test_github_secret();
     let hook_payload = json!({
         "session_id": "session-lock-test",
         "hook_event_name": "PostToolUse",
@@ -431,7 +493,7 @@ fn buffer_locking_event_compact_flush_and_print_request_enforce_zero_network_and
         "tool_name": "Bash",
         "tool_use_id": "c-1",
         "tool_input": {"command": "cargo test /home/u/repo/src/a.rs"},
-        "tool_response": {"stdout": "ok SECRET_TOKEN_XYZ"}
+        "tool_response": {"stdout": format!("ok {gh}")}
     });
     let appended = run_event_phase(
         &state_root,
@@ -460,8 +522,8 @@ fn buffer_locking_event_compact_flush_and_print_request_enforce_zero_network_and
         );
     }
     let raw_buf = fs::read_to_string(&paths.events).unwrap();
-    assert!(!raw_buf.contains("SECRET_TOKEN_XYZ"));
-    assert!(raw_buf.contains("[REDACTED:example_rule]"));
+    assert!(!raw_buf.contains(&gh));
+    assert!(raw_buf.contains("[REDACTED:github_token]"));
     assert!(raw_buf.contains("cargo test src/a.rs"));
 
     // 2. `compact` phase does NOT touch `.compact.json` and does NOT touch network.

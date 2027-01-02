@@ -1,0 +1,13 @@
+{
+  "schema": "rsia.host_adapter_manifest.v1",
+  "adapter_name": "ce-04b-unreachable-stdout",
+  "recall_command": [
+    "ce-04b-unreachable-stdout",
+    "recall"
+  ],
+  "capture_command": [
+    "ce-04b-unreachable-stdout",
+    "capture"
+  ],
+  "mcp_client": true
+}

@@ -1681,4 +1681,91 @@ mod tests {
         ok_bank.bank_id = Some("bank_vec.1:a-b".to_owned());
         assert!(render(&ok_bank).is_ok());
     }
+
+    #[test]
+    fn mt18_item2_codex_toml_parses_with_real_toml_parser_and_matches_table_structure() {
+        let mut standard = base_request(Tool::Codex, Part::Mcp);
+        let rendered = render(&standard).expect("render codex mcp");
+        let parsed: toml::Value =
+            toml::from_str(&rendered).expect("codex output must parse with real TOML parser");
+
+        let mut expected_server = toml::map::Map::new();
+        expected_server.insert("command".into(), toml::Value::String("rsia".into()));
+        expected_server.insert(
+            "args".into(),
+            toml::Value::Array(
+                [
+                    "mcp-bridge",
+                    "--tool",
+                    "codex",
+                    "--endpoint",
+                    "http://127.0.0.1:7788",
+                    "--token-file",
+                    "/tmp/fake dir/fake agent token.txt",
+                ]
+                .into_iter()
+                .map(|s| toml::Value::String(s.into()))
+                .collect(),
+            ),
+        );
+        let mut expected_servers = toml::map::Map::new();
+        expected_servers.insert("rsiagent".into(), toml::Value::Table(expected_server));
+        let mut expected_root = toml::map::Map::new();
+        expected_root.insert("mcp_servers".into(), toml::Value::Table(expected_servers));
+        assert_eq!(
+            parsed,
+            toml::Value::Table(expected_root),
+            "MT-18(2): parsed TOML table structure must match expected Codex schema"
+        );
+
+        // Adversarial characters (quotes, backslashes, tabs, controls, $VAR, bank_id, multi-scope)
+        // must round-trip losslessly through the real TOML parser without structural corruption.
+        standard.endpoint = "http://[::1]:7788".to_owned();
+        standard.token_file = "/tmp/quote\"and\\slash\t$VAR\x7f/token.txt".to_owned();
+        standard.bank_id = Some("bank_01".to_owned());
+        standard.scopes = vec![
+            "proj:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+            "team:alpha".to_owned(),
+        ];
+        let adv_rendered = render(&standard).expect("render adversarial codex mcp");
+        let adv_parsed: toml::Value =
+            toml::from_str(&adv_rendered).expect("adversarial codex TOML must parse");
+        let adv_table = adv_parsed
+            .as_table()
+            .and_then(|t| t.get("mcp_servers"))
+            .and_then(toml::Value::as_table)
+            .and_then(|t| t.get("rsiagent"))
+            .and_then(toml::Value::as_table)
+            .expect("[mcp_servers.rsiagent] table");
+        assert_eq!(adv_table.len(), 2, "only command and args keys expected");
+        assert_eq!(
+            adv_table.get("command").and_then(toml::Value::as_str),
+            Some("rsia")
+        );
+        let adv_args: Vec<&str> = adv_table
+            .get("args")
+            .and_then(toml::Value::as_array)
+            .expect("args array")
+            .iter()
+            .map(|v| v.as_str().expect("string arg"))
+            .collect();
+        assert_eq!(
+            adv_args,
+            vec![
+                "mcp-bridge",
+                "--tool",
+                "codex",
+                "--endpoint",
+                "http://[::1]:7788",
+                "--token-file",
+                "/tmp/quote\"and\\slash\t$VAR\x7f/token.txt",
+                "--bank-id",
+                "bank_01",
+                "--scope",
+                "proj:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "--scope",
+                "team:alpha",
+            ]
+        );
+    }
 }

@@ -4697,6 +4697,9 @@ impl Store {
     pub fn now(&self) -> Result<i64> {
         self.clock.seconds()
     }
+    pub fn clock(&self) -> Clock {
+        self.clock.clone()
+    }
     pub fn now_millis(&self) -> Result<i64> {
         self.clock.millis()
     }

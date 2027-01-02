@@ -3,9 +3,7 @@
 //! plan2:RV-72, plan2:RV-73, plan2:RV-81, plan2:RV-86, plan2:RV-88).
 
 use crate::bridge::read_token_file;
-use crate::capture::{
-    DEFAULT_TRIPWIRE_PATH, StatePaths, TripwireSet, ensure_state_dir, truncate_utf8_bytes,
-};
+use crate::capture::{StatePaths, TripwireSet, ensure_state_dir, truncate_utf8_bytes};
 use crate::mcp_config::{MAX_SCOPES, Tool, validate_loopback_endpoint};
 use crate::recall_gate::{
     self, Gate, Outcome as GateOutcome, SKILL_TOO_LONG, Status as GateStatus, answered_status,
@@ -1298,18 +1296,7 @@ pub async fn run_recall_cli(args: &[String]) -> i32 {
         return 1;
     }
 
-    // Fail closed when official tripwire rule file is absent (never transmit unredacted goal).
-    let tripwire = match TripwireSet::load_from_path(Path::new(DEFAULT_TRIPWIRE_PATH)) {
-        Ok(rules) => rules,
-        Err(err) => {
-            if opts.tool == Tool::Generic {
-                eprintln!("{}", json!({"status": "failed", "error_class": err.code()}));
-            } else {
-                eprintln!("{}", err.code());
-            }
-            return 0;
-        }
-    };
+    let tripwire = TripwireSet::compiled();
 
     let result = run_recall(&opts, &stdin_bytes, &tripwire, RECALL_TOTAL_TIMEOUT).await;
     if !result.stdout.is_empty() {

@@ -25,7 +25,7 @@ use crate::capture::normalize::truncate_utf8_bytes;
 use crate::capture::tripwire::TripwireSet;
 use crate::capture::trusted_trace::{
     TRACE_QUOTA_LOCK_TIMEOUT, TraceQuotaOutcome, TrustedTraceBuildError,
-    build_trusted_trace_submission, try_consume_trace_quota, utc_today_string,
+    build_trusted_trace_submission_with_stats, try_consume_trace_quota, utc_today_string,
 };
 use crate::mcp_config::{Tool, validate_loopback_endpoint};
 use crate::recall::HOOK_RECALL_STATE_SCHEMA;
@@ -1224,7 +1224,8 @@ async fn read_bounded_body(
 
 fn extract_error_code(body: &[u8]) -> Option<String> {
     let val: Value = serde_json::from_slice(body).ok()?;
-    val.get("error_code")
+    val.get("error")?
+        .get("code")
         .and_then(Value::as_str)
         .map(str::to_owned)
 }
@@ -1568,7 +1569,7 @@ async fn submit_trusted_trace_step(
     deadline: Instant,
     stderr_lines: &mut Vec<String>,
 ) {
-    let built = match build_trusted_trace_submission(
+    let (built_opt, dropped_event_lines) = match build_trusted_trace_submission_with_stats(
         session_id,
         batch,
         project_scope,
@@ -1577,13 +1578,18 @@ async fn submit_trusted_trace_step(
         events,
         tripwire,
     ) {
-        Ok(Some(b)) => b,
-        Ok(None) => return,
+        Ok(pair) => pair,
         Err(TrustedTraceBuildError::HeaderTripwireHit)
         | Err(TrustedTraceBuildError::InvalidMetadata(_)) => {
             stderr_lines.push("trace_submit_failed".into());
             return;
         }
+    };
+    if dropped_event_lines > 0 {
+        stderr_lines.push(format!("dropped_event_lines={dropped_event_lines}"));
+    }
+    let Some(built) = built_opt else {
+        return;
     };
 
     let today = runtime
@@ -3219,21 +3225,7 @@ pub async fn run_capture_cli(args: &[String]) -> i32 {
         return 1;
     }
 
-    // Fail closed when `governance/memory-tripwire.toml` is absent: never send unredacted content.
-    let tripwire =
-        match TripwireSet::load_from_path(Path::new(crate::capture::DEFAULT_TRIPWIRE_PATH)) {
-            Ok(set) => set,
-            Err(_) => {
-                if opts.tool == Tool::Generic {
-                    eprintln!(
-                        r#"{{"error_class":"tripwire_rules_unavailable","status":"failed"}}"#
-                    );
-                } else {
-                    eprintln!("tripwire_rules_unavailable");
-                }
-                return 0;
-            }
-        };
+    let tripwire = TripwireSet::compiled();
 
     let result = run_capture(
         &opts,
