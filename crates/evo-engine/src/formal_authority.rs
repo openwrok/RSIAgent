@@ -37791,6 +37791,7 @@ mod registration_version_new_facts_rollback_read_tests {
                 ])
                 .current_dir(dir.path())
                 .env(CHILD, "1")
+                .env("RUST_MIN_STACK", super::LARGE_TEST_BODY_STACK)
                 .env(SERVING_KEY_A, SERVING_SECRET_A)
                 .env(SERVING_KEY_B, SERVING_SECRET_B)
                 .output()
@@ -40267,6 +40268,14 @@ mod registration_version_new_facts_rollback_read_tests {
     }
 }
 
+/// The stack of the test threads in the child process of a test whose own body is
+/// thousands of lines. In a debug build such a body alone takes up to 1.5 MiB of
+/// the default 2 MiB, so a few more fields anywhere below it end the process. The
+/// formal commands themselves take about 0.6 MiB, and every other test here keeps
+/// the default stack.
+#[cfg(test)]
+const LARGE_TEST_BODY_STACK: &str = "8388608";
+
 #[cfg(test)]
 mod registration_version_hardening_tests {
     use super::formal_socket_transport_status_tests::{decode_framed_wire, exchange_frame};
@@ -41670,6 +41679,7 @@ mod registration_version_hardening_tests {
                 ])
                 .current_dir(directory.path())
                 .env(CHILD, "1")
+                .env("RUST_MIN_STACK", super::LARGE_TEST_BODY_STACK)
                 .env(SERVING_KEY_A, SERVING_SECRET_A)
                 .env(SERVING_KEY_B, SERVING_SECRET_B)
                 .output()
@@ -42804,6 +42814,7 @@ c.close()
                 ])
                 .current_dir(directory.path())
                 .env(CHILD, "1")
+                .env("RUST_MIN_STACK", super::LARGE_TEST_BODY_STACK)
                 .env(SERVING_KEY_1, SERVING_SECRET_1)
                 .env(SERVING_KEY_2, SERVING_SECRET_2)
                 .env(SERVING_KEY_3, SERVING_SECRET_3)
@@ -44379,6 +44390,7 @@ c.close()
                 ])
                 .current_dir(directory.path())
                 .env(CHILD, "1")
+                .env("RUST_MIN_STACK", super::LARGE_TEST_BODY_STACK)
                 .env(GRADER_KEY, GRADER_SECRET)
                 .env(SERVING_KEY_2, SERVING_SECRET_2)
                 .env(SERVING_KEY_3, SERVING_SECRET_3)
@@ -46192,6 +46204,7 @@ c.close()
                 ])
                 .current_dir(directory.path())
                 .env(CHILD, "1")
+                .env("RUST_MIN_STACK", super::LARGE_TEST_BODY_STACK)
                 .env(SERVING_KEY_A, SERVING_SECRET_A)
                 .env(SERVING_KEY_B, SERVING_SECRET_B)
                 .output()
@@ -46880,6 +46893,7 @@ c.close()
                 ])
                 .current_dir(directory.path())
                 .env(CHILD, "1")
+                .env("RUST_MIN_STACK", super::LARGE_TEST_BODY_STACK)
                 .env(SERVING_KEY_A, SERVING_SECRET_A)
                 .env(SERVING_KEY_B, SERVING_SECRET_B)
                 .env(GRADER_KEY_V2, GRADER_SECRET_V2)
@@ -49179,6 +49193,7 @@ c.close()
                 ])
                 .current_dir(directory.path())
                 .env(CHILD, "1")
+                .env("RUST_MIN_STACK", super::LARGE_TEST_BODY_STACK)
                 .env(SERVING_KEY, SERVING_SECRET)
                 .env(GRADER_KEY, GRADER_SECRET)
                 .output()
@@ -51960,6 +51975,7 @@ c.close()
                 ])
                 .current_dir(dir.path())
                 .env(CHILD, "1")
+                .env("RUST_MIN_STACK", super::LARGE_TEST_BODY_STACK)
                 .env(SERVING_KEY, SERVING_SECRET)
                 .env(V2_GRADER_KEY, V2_GRADER_SECRET)
                 .output()
@@ -62638,6 +62654,7 @@ mod commit_execution_tests {
                 ])
                 .current_dir(dir.path())
                 .env(CHILD, "1")
+                .env("RUST_MIN_STACK", super::LARGE_TEST_BODY_STACK)
                 .env(SERVING_KEY, SERVING_SECRET)
                 .env(V2_GRADER_KEY, V2_GRADER_SECRET)
                 .output()
@@ -68547,6 +68564,7 @@ mod prepare_commit_grade_tests {
                 ])
                 .current_dir(dir.path())
                 .env(CHILD, "1")
+                .env("RUST_MIN_STACK", super::LARGE_TEST_BODY_STACK)
                 .env(SERVING_KEY, SERVING_SECRET)
                 .env(V2_GRADER_KEY, V2_GRADER_SECRET)
                 .output()
@@ -70582,6 +70600,7 @@ print(json.dumps(None if row is None else row[0]))
                 ])
                 .current_dir(dir.path())
                 .env(CHILD, "1")
+                .env("RUST_MIN_STACK", super::LARGE_TEST_BODY_STACK)
                 .env(SERVING_KEY, SERVING_SECRET)
                 .output()
                 .unwrap();
@@ -73469,6 +73488,7 @@ mod seal_budget_tests {
                 ])
                 .current_dir(dir.path())
                 .env(CHILD, "1")
+                .env("RUST_MIN_STACK", super::LARGE_TEST_BODY_STACK)
                 .env(SERVING_KEY, SERVING_SECRET)
                 .env(V2_GRADER_KEY, V2_GRADER_SECRET)
                 .output()
@@ -75369,6 +75389,7 @@ mod seal_budget_tests {
                 ])
                 .current_dir(dir.path())
                 .env(CHILD, "1")
+                .env("RUST_MIN_STACK", super::LARGE_TEST_BODY_STACK)
                 .env(SERVING_KEY, SERVING_SECRET)
                 .output()
                 .unwrap();
