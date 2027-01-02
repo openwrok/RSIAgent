@@ -2303,7 +2303,19 @@ impl ReleaseStore {
     ) -> Result<HostApplicationRecord> {
         ctx.require(&[Role::Host])?;
         identifier(run_id)?;
-        let mut session = store.session().await?;
+        let mut session = store.write_session().await?;
+        // Enforce revocation in the same write transaction before any replay or
+        // archive check so concurrent revocation between pre-check and write
+        // (and direct write-layer callers) always fail closed with 409 and zero
+        // writes (precedence: revoked 409 -> identical replay -> archived 410,
+        // plan2:A1-17, plan2:D-84, plan2:RV-60).
+        crate::revocation_gate::ensure_dependencies_live(
+            ctx,
+            &mut session,
+            &[(crate::service::SERVICE_RUN_KIND.into(), run_id.into())],
+            "host application",
+        )
+        .await?;
         let snapshot =
             Self::validate_run_snapshot_live_in_session(ctx, &mut session, run_id).await?;
         // Historical snapshots remain readable and replayable, but cannot
@@ -2417,6 +2429,16 @@ impl ReleaseStore {
             .await?;
             session.commit().await?;
             return Ok(existing);
+        }
+        // Re-check service-run archive state inside this write transaction
+        // after identical-replay handling so concurrent archiving (or direct
+        // write-layer callers) returns 410 `run_archived` with zero writes
+        // (plan2:A1-17, plan2:AM-50, plan2:D-84).
+        if let Some(archived) = session.valid_archived_service_run(ctx, run_id).await? {
+            if snapshot.id != archived.snapshot_id {
+                return Err(Error::Conflict("service run snapshot differs".into()));
+            }
+            return Err(Error::Conflict("run_archived".into()));
         }
         Self::validate_run_capability_for_new_use_in_session(ctx, &mut session, &snapshot).await?;
         session

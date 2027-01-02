@@ -28,7 +28,7 @@ use tokio::sync::Mutex;
 // E03 owns Store kind=`run` for its trusted authority envelope. Service runs
 // therefore live in the existing generic artifact kind and are linked to the
 // separately frozen RunApplicationSnapshot.
-const SERVICE_RUN_KIND: &str = "artifact";
+pub(crate) const SERVICE_RUN_KIND: &str = "artifact";
 const CAPTURE_PARENT_FAMILY: &str = "rsia-capture-sessions";
 const CAPTURE_SOURCE_HEADER_SCHEMA: &str = "rsia.capture_source_header.v1";
 const CAPTURE_HEADER_TOOLS: [&str; 8] = [
@@ -98,11 +98,17 @@ fn parse_capture_source_header(authority: &StoredTraceAuthority) -> Result<Captu
     Ok(header)
 }
 
+#[cfg(test)]
+type BeforeRecordApplicationWriteHook =
+    Arc<dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync>;
+
 #[derive(Clone)]
 pub struct HostService {
     store: Store,
     trusted_host: Context,
     application_lock: Arc<Mutex<()>>,
+    #[cfg(test)]
+    before_application_write: Arc<Mutex<Option<BeforeRecordApplicationWriteHook>>>,
 }
 
 /// Store-owned RAII slot shared by all services of this deployment instance.
@@ -128,7 +134,22 @@ impl HostService {
             store,
             trusted_host,
             application_lock: Arc::new(Mutex::new(())),
+            #[cfg(test)]
+            before_application_write: Arc::new(Mutex::new(None)),
         })
+    }
+
+    #[cfg(test)]
+    async fn set_before_application_write_hook(&self, hook: BeforeRecordApplicationWriteHook) {
+        *self.before_application_write.lock().await = Some(hook);
+    }
+
+    #[cfg(test)]
+    async fn run_before_application_write_hook(&self) {
+        let hook = self.before_application_write.lock().await.take();
+        if let Some(hook) = hook {
+            hook().await;
+        }
     }
 
     /// Walks every active profile pointer's formal registration version chain
@@ -1356,6 +1377,8 @@ impl HostService {
                 && fingerprint(&existing.receipt)? == fingerprint(&expected_receipt)?;
             session.commit().await?;
             if same {
+                #[cfg(test)]
+                self.run_before_application_write_hook().await;
                 return ReleaseStore::record_applied_request_with_attribution(
                     &self.trusted_host,
                     &self.store,
@@ -1380,6 +1403,8 @@ impl HostService {
         }
         self.validate_application_evidence(&snapshot, &evidence)?;
         session.commit().await?;
+        #[cfg(test)]
+        self.run_before_application_write_hook().await;
         ReleaseStore::record_applied_request_with_attribution(
             &self.trusted_host,
             &self.store,
@@ -2278,5 +2303,485 @@ mod tool_only_service_controls {
             0
         );
         session.commit().await.unwrap();
+    }
+
+    async fn setup_real_v3_service_run_for_archive_race(
+        store: &Store,
+        db_path: &std::path::Path,
+        ns: &str,
+        request_key: &str,
+        age_days: i64,
+    ) -> (
+        HostService,
+        Context,
+        Context,
+        Context,
+        String,
+        TrustedHostExecutionEvidence,
+    ) {
+        use evo_core::contract::{
+            HostCapabilities, HostSurfaceClassificationV2, HostSurfaceRegistrationV2,
+            ReviewedHostSourceEnvelopeV1, SurfaceCoverage, SystemSnapshotV3, TOOL_SOURCE_SCHEMA,
+            ToolSourceV1,
+        };
+        use evo_core::prepare_contract::CompleteHostPrepareConfig;
+        let admin = Context::new(ns, "admin-1", Role::Admin).unwrap();
+        let host = Context::new(ns, "gateway-host", Role::Host).unwrap();
+        let agent = Context::new(ns, "agent-1", Role::Agent).unwrap();
+        let surface_id = format!("surface-{ns}");
+        let need_surface = {
+            let mut s = store.session().await.unwrap();
+            let missing = s
+                .get::<Value>(&admin, "artifact", &surface_id)
+                .await
+                .unwrap()
+                .is_none();
+            s.commit().await.unwrap();
+            missing
+        };
+        if need_surface {
+            let source = ReviewedHostSourceEnvelopeV1 {
+                schema_version: "rsia.host_source_envelope.v1".into(),
+                source_kind: "reviewed_fixture".into(),
+                source_schema: "rsia.host_reviewed_declarations.v1".into(),
+                extractor_version: "rsia.host_reviewed_declarations.extractor.v1".into(),
+                original_utf8: r#"{"schema_version":"rsia.host_reviewed_declarations.v1","host":"reference-host","host_version":"1.0.0","declarations":[{"name":"model","value_type":"string","enum_values":[],"default":{"kind":"none"}}]}"#.into(),
+            };
+            let registration = HostSurfaceRegistrationV2 {
+                adapter_version: "adapter-v1".into(),
+                classifications: vec![HostSurfaceClassificationV2 {
+                    name: "model".into(),
+                    coverage: SurfaceCoverage::RuntimeOwned,
+                    mapped_field: None,
+                    consumer: None,
+                    reason: "model identity stays host-owned".into(),
+                    renamed_from: None,
+                    test_ref: None,
+                    capability: None,
+                }],
+                retired: vec![],
+            };
+            ReleaseStore::register_host_surface_from_source(
+                &admin,
+                store,
+                &surface_id,
+                source,
+                registration,
+                None,
+            )
+            .await
+            .unwrap();
+        }
+
+        let service = HostService::new(store.clone(), host.clone()).unwrap();
+        let caps = HostCapabilities {
+            available: ["fs_read".into()].into_iter().collect(),
+            granted: ["fs_read".into()].into_iter().collect(),
+        };
+        let tool_source = ToolSourceV1 {
+            schema_version: TOOL_SOURCE_SCHEMA.into(),
+            domain: "mcp_protocol".into(),
+            producer_id: "rmcp.ToolRouter.list_all".into(),
+            producer_version: "rmcp-3.3.0".into(),
+            definitions: serde_json::from_str(include_str!(
+                "../tests/fixtures/ag168-actual-mcp-descriptors.json"
+            ))
+            .unwrap(),
+        };
+        let tools = tool_source.names().unwrap();
+        let system_snapshot = SystemSnapshotV3 {
+            schema_version: "rsia.system_snapshot.v3".into(),
+            profile_id: "profile-race".into(),
+            host_id: "reference-host".into(),
+            host_version: "1.0.0".into(),
+            model_id: "disabled".into(),
+            tools,
+            tool_source,
+            mandatory_context_digest: hash(b"race-mandatory"),
+        };
+        let cfg = CompleteHostPrepareConfig {
+            profile_id: "profile-race".into(),
+            system_snapshot,
+            host_surface_id: surface_id,
+            host_capabilities: caps,
+            evolution_enabled: false,
+            capability_level: CapabilityLevel::ToolOnly,
+        };
+        let prepared = service
+            .prepare_complete(
+                &agent,
+                evo_core::Prepare {
+                    request_key: request_key.into(),
+                    goal: "race fixture goal".into(),
+                    capabilities: vec!["fs_read".into()],
+                },
+                &cfg,
+            )
+            .await
+            .unwrap();
+        let run_id = prepared.run.id.clone();
+
+        // Age the service run so `memory.cleanup.run` with `run_archive_after_days = 30` archives it.
+        if age_days > 0 {
+            let old_ts = evo_core::now().unwrap() - age_days * 86_400;
+            let pool =
+                evo_storage::sqlx::SqlitePool::connect(&format!("sqlite://{}", db_path.display()))
+                    .await
+                    .unwrap();
+            let body: String = evo_storage::sqlx::query_scalar(
+                "SELECT body FROM objects WHERE namespace=? AND kind='artifact' AND id=?",
+            )
+            .bind(ns)
+            .bind(&run_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            let mut val: Value = serde_json::from_str(&body).unwrap();
+            val["created_at"] = json!(old_ts);
+            evo_storage::sqlx::query(
+                "UPDATE objects SET body=? WHERE namespace=? AND kind='artifact' AND id=?",
+            )
+            .bind(val.to_string())
+            .bind(ns)
+            .bind(&run_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+            pool.close().await;
+        }
+
+        let snapshot = {
+            let mut s = store.session().await.unwrap();
+            let snap = ReleaseStore::validate_run_snapshot_live_in_session(&host, &mut s, &run_id)
+                .await
+                .unwrap();
+            s.commit().await.unwrap();
+            snap
+        };
+        let evidence = TrustedHostExecutionEvidence {
+            actual_request_material: snapshot.request_material.clone(),
+            environment_digest: snapshot.environment_digest.clone(),
+            host_surface_digest: snapshot.host_surface_digest.clone(),
+            host_capabilities_digest: snapshot.host_capabilities_digest.clone(),
+            offered: Vec::new(),
+            attached: Vec::new(),
+            used: Vec::new(),
+            truncated: false,
+            execution_receipt_id: None,
+        };
+        (service, admin, host, agent, run_id, evidence)
+    }
+
+    async fn archive_old_runs_via_cleanup(store: &Store, admin: &Context, req_key: &str) -> u64 {
+        let bank_id = {
+            let mut s = store.session().await.unwrap();
+            let created = s
+                .create_memory_bank(
+                    admin,
+                    evo_storage::memory::banks::InstanceKind::PersistentDev,
+                    &evo_storage::memory::banks::CreateBankRequest {
+                        request_key: format!("create-bank-{}", admin.namespace()),
+                        repo_id: format!("repo-{}", admin.namespace()),
+                        bank_label: "main".into(),
+                        data_use: evo_storage::memory::banks::DataUse::Development,
+                    },
+                )
+                .await
+                .unwrap();
+            s.commit().await.unwrap();
+            created.bank_id
+        };
+        let dispatcher =
+            crate::dispatch::ManagementDispatcher::new(store.clone(), vec![admin.clone()]).unwrap();
+        let crate::dispatch::ManagementOutcome::Job(job) = dispatcher
+            .execute(
+                admin,
+                "memory.cleanup.run",
+                json!({
+                    "request_key": req_key,
+                    "bank_id": bank_id,
+                    "receipt_retention_days": 30,
+                    "run_archive_after_days": 30,
+                }),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected async cleanup job");
+        };
+        for _ in 0..200 {
+            let view = dispatcher.status_view(admin, &job.id).await.unwrap();
+            if view.state == crate::dispatch::ManagementJobState::Succeeded {
+                let res = serde_json::to_value(view.result.unwrap()).unwrap();
+                return res["runs_archived"].as_u64().unwrap();
+            }
+            assert_ne!(
+                view.state,
+                crate::dispatch::ManagementJobState::Failed,
+                "cleanup failed: {view:?}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+        panic!("memory.cleanup.run did not complete");
+    }
+
+    async fn receipt_and_applied_audit_counts(db_path: &std::path::Path, ns: &str) -> (i64, i64) {
+        let pool =
+            evo_storage::sqlx::SqlitePool::connect(&format!("sqlite://{}", db_path.display()))
+                .await
+                .unwrap();
+        let receipts: i64 = evo_storage::sqlx::query_scalar(
+            "SELECT COUNT(*) FROM objects WHERE namespace=? AND kind='receipt'",
+        )
+        .bind(ns)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let audits: i64 = evo_storage::sqlx::query_scalar(
+            "SELECT COUNT(*) FROM audit WHERE namespace=? AND json_extract(payload, '$.operation')='release.applied_request'",
+        )
+        .bind(ns)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+        (receipts, audits)
+    }
+
+    #[tokio::test]
+    async fn record_application_concurrent_archive_between_tx_returns_410_zero_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("race-archive.sqlite3");
+        let store = Store::open(&db_path).await.unwrap();
+        let ns = "race-arch-ns";
+        let (service, admin, host, _agent, run_id, evidence) =
+            setup_real_v3_service_run_for_archive_race(&store, &db_path, ns, "prep-race-arch", 45)
+                .await;
+
+        let hook_store = store.clone();
+        let hook_admin = admin.clone();
+        service
+            .set_before_application_write_hook(Arc::new(move || {
+                let s = hook_store.clone();
+                let a = hook_admin.clone();
+                Box::pin(async move {
+                    let archived = archive_old_runs_via_cleanup(&s, &a, "hook-archive-run").await;
+                    assert_eq!(
+                        archived, 1,
+                        "hook must archive the service run between tx 1 and tx 2"
+                    );
+                })
+            }))
+            .await;
+
+        let before = receipt_and_applied_audit_counts(&db_path, ns).await;
+        let err = service
+            .record_application(&host, &run_id, evidence)
+            .await
+            .expect_err("concurrent archive between check tx and write tx must return 410");
+        assert!(
+            matches!(&err, Error::Conflict(code) if code == "run_archived"),
+            "expected Conflict(run_archived) (HTTP 410), got {err:?}"
+        );
+        assert_eq!(
+            receipt_and_applied_audit_counts(&db_path, ns).await,
+            before,
+            "application count and audit rows must remain unchanged on 410 refusal"
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn record_application_concurrent_revoke_between_tx_returns_409_zero_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("race-revoke.sqlite3");
+        let store = Store::open(&db_path).await.unwrap();
+        let ns = "race-rev-ns";
+        let (service, admin, host, _agent, run_id, evidence) =
+            setup_real_v3_service_run_for_archive_race(&store, &db_path, ns, "prep-race-rev", 0)
+                .await;
+
+        // 1) New application: revoke via begin_revoke (tombstone only, snapshot untouched)
+        //    in the exact gap between tx 1 and tx 2 -> must return 409 with zero writes.
+        let hook_store = store.clone();
+        let hook_admin = admin.clone();
+        let hook_run_id = run_id.clone();
+        service
+            .set_before_application_write_hook(Arc::new(move || {
+                let s = hook_store.clone();
+                let a = hook_admin.clone();
+                let rid = hook_run_id.clone();
+                Box::pin(async move {
+                    evo_storage::lifecycle::LifecycleStore::begin_revoke(
+                        &a,
+                        &s,
+                        evo_storage::lifecycle::TypedObjectRef {
+                            kind: SERVICE_RUN_KIND.into(),
+                            id: rid,
+                        },
+                        "concurrent revoke between record_application transactions",
+                        100,
+                    )
+                    .await
+                    .unwrap();
+                })
+            }))
+            .await;
+
+        let before = receipt_and_applied_audit_counts(&db_path, ns).await;
+        let err = service
+            .record_application(&host, &run_id, evidence)
+            .await
+            .expect_err("concurrent revoke between check tx and write tx must return 409");
+        assert!(
+            matches!(&err, Error::Conflict(code) if code != "run_archived"),
+            "expected revocation 409 Conflict (not run_archived), got {err:?}"
+        );
+        assert_eq!(
+            receipt_and_applied_audit_counts(&db_path, ns).await,
+            before,
+            "zero writes allowed on concurrent revocation refusal"
+        );
+
+        // 2) Pre-recorded application replay: revoke between tx 1 and tx 2 -> 409 beats replay.
+        let (service2, admin2, host2, _agent2, run_id2, evidence2) =
+            setup_real_v3_service_run_for_archive_race(&store, &db_path, ns, "prep-race-rev-2", 0)
+                .await;
+        service2
+            .record_application(&host2, &run_id2, evidence2.clone())
+            .await
+            .unwrap();
+        let hook_store2 = store.clone();
+        let hook_admin2 = admin2.clone();
+        let hook_run_id2 = run_id2.clone();
+        service2
+            .set_before_application_write_hook(Arc::new(move || {
+                let s = hook_store2.clone();
+                let a = hook_admin2.clone();
+                let rid = hook_run_id2.clone();
+                Box::pin(async move {
+                    evo_storage::lifecycle::LifecycleStore::begin_revoke(
+                        &a,
+                        &s,
+                        evo_storage::lifecycle::TypedObjectRef {
+                            kind: SERVICE_RUN_KIND.into(),
+                            id: rid,
+                        },
+                        "concurrent revoke before replay write tx",
+                        200,
+                    )
+                    .await
+                    .unwrap();
+                })
+            }))
+            .await;
+        let replay_err = service2
+            .record_application(&host2, &run_id2, evidence2)
+            .await
+            .expect_err("revocation must beat identical replay across transactions");
+        assert!(
+            matches!(&replay_err, Error::Conflict(code) if code != "run_archived"),
+            "expected revocation 409 on replay, got {replay_err:?}"
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn release_store_record_applied_request_direct_enforces_archive_410_and_precedence() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("direct-archive.sqlite3");
+        let store = Store::open(&db_path).await.unwrap();
+        let ns = "direct-arch-ns";
+        let (_service1, admin, host, _agent1, run_unapplied, evidence_unapplied) =
+            setup_real_v3_service_run_for_archive_race(
+                &store,
+                &db_path,
+                ns,
+                "prep-direct-unapplied",
+                45,
+            )
+            .await;
+        let (_service2, _admin2, _host2, _agent2, run_pre_applied, evidence_pre_applied) =
+            setup_real_v3_service_run_for_archive_race(
+                &store,
+                &db_path,
+                ns,
+                "prep-direct-preapplied",
+                45,
+            )
+            .await;
+
+        // Record application on `run_pre_applied` BEFORE archiving.
+        let recorded = ReleaseStore::record_applied_request_with_attribution(
+            &host,
+            &store,
+            &run_pre_applied,
+            evidence_pre_applied.clone(),
+            None,
+        )
+        .await
+        .unwrap();
+
+        // Archive both old runs via real `memory.cleanup.run`.
+        let archived = archive_old_runs_via_cleanup(&store, &admin, "direct-archive-both").await;
+        assert_eq!(archived, 2);
+
+        // 1) Direct write-layer call on archived unapplied run -> 410 `run_archived`, zero writes.
+        let before = receipt_and_applied_audit_counts(&db_path, ns).await;
+        let err = ReleaseStore::record_applied_request_with_attribution(
+            &host,
+            &store,
+            &run_unapplied,
+            evidence_unapplied,
+            None,
+        )
+        .await
+        .expect_err("direct write-layer call on archived run must return 410");
+        assert!(
+            matches!(&err, Error::Conflict(code) if code == "run_archived"),
+            "expected Conflict(run_archived), got {err:?}"
+        );
+        assert_eq!(receipt_and_applied_audit_counts(&db_path, ns).await, before);
+
+        // 2) Direct write-layer identical replay on archived pre-applied run -> Ok(existing).
+        let replayed = ReleaseStore::record_applied_request_with_attribution(
+            &host,
+            &store,
+            &run_pre_applied,
+            evidence_pre_applied.clone(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(replayed.id, recorded.id);
+
+        // 3) Revoke the archived pre-applied run -> 409 beats both identical replay and 410!
+        evo_storage::lifecycle::LifecycleStore::begin_revoke(
+            &admin,
+            &store,
+            evo_storage::lifecycle::TypedObjectRef {
+                kind: SERVICE_RUN_KIND.into(),
+                id: run_pre_applied.clone(),
+            },
+            "revoke beats replay and archive at write layer",
+            300,
+        )
+        .await
+        .unwrap();
+        let rev_err = ReleaseStore::record_applied_request_with_attribution(
+            &host,
+            &store,
+            &run_pre_applied,
+            evidence_pre_applied,
+            None,
+        )
+        .await
+        .expect_err("revocation must take 409 precedence over replay and archive");
+        assert!(
+            matches!(&rev_err, Error::Conflict(code) if code != "run_archived"),
+            "expected 409 revocation precedence, got {rev_err:?}"
+        );
+
+        store.close().await;
     }
 }
