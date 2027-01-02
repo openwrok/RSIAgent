@@ -2937,21 +2937,17 @@ async fn admit_optimization_step_v2(
     let mut in_use_check_runs = selection.run_ids.clone();
     in_use_check_runs.extend(derived.binding_closure_runs.iter().cloned());
     let in_use_sources = match crate::boxed(|| {
-        crate::step_control::check_step_in_use_content_in_session(
-            &mut session,
-            ctx,
-            &in_use_check_runs,
-        )
+        crate::step_control::check_step_in_use_content_typed(&mut session, ctx, &in_use_check_runs)
     })
     .await
     {
         Ok(sources) => sources,
-        Err(Error::Conflict(code)) if code == crate::step_control::TRACE_CONTENT_IN_USE_CODE => {
+        Err(crate::step_control::StepInUseContentError::TraceContentInUse) => {
             return Err(CommandError::refusal(
                 crate::step_control::TRACE_CONTENT_IN_USE_CODE,
             ));
         }
-        Err(other) => return Err(other.into()),
+        Err(crate::step_control::StepInUseContentError::Other(other)) => return Err(other.into()),
     };
 
     // 6. Construct DevelopmentStepControlV1 from the 4-part union and enforce

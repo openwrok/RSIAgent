@@ -1,11 +1,8 @@
 //! Memory cleanup runs (`memory.cleanup.run`; plan2:AM-07, plan2:AM-16,
-//! plan2:A1-13, plan2:A1-14, plan2:A1-17, plan2:D-84).
-//!
-//! Service-run archiving (`run_archive_after_days`) stays explicitly unwired
-//! until the dedicated engine wiring lands, so no entry point can archive
-//! service runs prematurely.
+//! plan2:AM-50, plan2:A1-13, plan2:A1-14, plan2:A1-17, plan2:D-84).
 use super::*;
 use evo_storage::memory::error::MemoryError;
+use evo_storage::memory::run_archive::MAX_ARCHIVE_PAGE;
 use evo_storage::{ManagementMemoryResultV2, ManagementResultV2};
 
 pub(super) const OPERATIONS: [&str; 1] = ["memory.cleanup.run"];
@@ -75,13 +72,10 @@ pub(super) fn validate(ctx: &Context, request: &MemoryCleanupRunRequest) -> Resu
     {
         return Err(Error::Invalid("invalid_input".into()));
     }
-    if let Some(days) = request.run_archive_after_days {
-        if days < MIN_RUN_ARCHIVE_DAYS {
-            return Err(Error::Invalid("invalid_input".into()));
-        }
-        // Service-run archiving entry point stays unwired until its dedicated
-        // wiring lands.
-        return Err(Error::Invalid("management_operation_not_wired".into()));
+    if let Some(days) = request.run_archive_after_days
+        && days < MIN_RUN_ARCHIVE_DAYS
+    {
+        return Err(Error::Invalid("invalid_input".into()));
     }
     Ok(())
 }
@@ -94,6 +88,16 @@ pub(super) async fn precheck_submit(
     // Cleanup is allowed on archived banks (plan2:AM-16); only missing or
     // cross-namespace banks are refused with NotFound.
     let _bank = session.memory_bank(ctx, &request.bank_id).await?;
+    // When service-run archiving is requested and the instance is already at
+    // MAX_ARCHIVED_SERVICE_RUNS, refuse at submit with zero writes
+    // (plan2:AM-50, plan2:A1-13, plan2:A1-17; replay check precedes precheck).
+    if request.run_archive_after_days.is_some()
+        && session.archived_service_run_places(ctx).await? == 0
+    {
+        return Err(Error::Conflict(
+            "service_run_archive_capacity_exceeded".into(),
+        ));
+    }
     Ok(())
 }
 
@@ -204,14 +208,17 @@ pub(super) async fn execute(
             &progress,
         ));
     }
-    if request.run_archive_after_days.is_some() {
+    if let Some(days) = request.run_archive_after_days
+        && days < MIN_RUN_ARCHIVE_DAYS
+    {
         return Ok(failure_exit(
-            Error::Invalid("management_operation_not_wired".into()),
+            Error::Invalid("invalid_input".into()),
             &progress,
         ));
     }
 
-    // 1. Delete expired snapshots first so they no longer hold inactive postings.
+    // 1. Delete expired snapshots first so they no longer hold inactive postings
+    //    or anchor old service runs eligible for archiving.
     loop {
         let mut session = store.session().await?;
         let mut next_progress = progress.clone();
@@ -239,6 +246,54 @@ pub(super) async fn execute(
             }
             Err(error @ (Error::ClockRegressed | Error::Internal)) => return Err(error),
             Err(error) => return Ok(failure_exit(error, &progress)),
+        }
+    }
+
+    // 2. Archive eligible old service runs in bounded `(created_at, id)` pages
+    //    (<= 500 per write transaction), recording `CleanupProgress.runs_archived`
+    //    in the same transaction so cancel/failure/kill preserves exact progress.
+    let mut run_archive_blocked = false;
+    if let Some(days) = request.run_archive_after_days {
+        let mut cursor: Option<(i64, String)> = None;
+        loop {
+            let mut session = store.session().await?;
+            let mut next_progress = progress.clone();
+            let page = async {
+                let mut current =
+                    begin_management_step(ctx, &mut session, &claimed, control).await?;
+                let now_ms = session.now_millis()?;
+                let (page, next_cursor) = session
+                    .archive_service_runs_from(ctx, now_ms, days, MAX_ARCHIVE_PAGE, cursor.as_ref())
+                    .await?;
+                if page.archived > 0 {
+                    next_progress.runs_archived = next_progress
+                        .runs_archived
+                        .checked_add(page.archived)
+                        .ok_or(Error::Internal)?;
+                    record_partial_progress(ctx, &mut session, &mut current, &next_progress)
+                        .await?;
+                }
+                Ok::<_, Error>((page, next_cursor))
+            }
+            .await;
+            match page {
+                Ok((page, next_cursor)) => {
+                    if page.archived > 0 {
+                        session.commit().await?;
+                        progress = next_progress;
+                    }
+                    cursor = next_cursor;
+                    if page.more && page.remaining_capacity == 0 {
+                        run_archive_blocked = true;
+                        break;
+                    }
+                    if !page.more || page.archived == 0 {
+                        break;
+                    }
+                }
+                Err(error @ (Error::ClockRegressed | Error::Internal)) => return Err(error),
+                Err(error) => return Ok(failure_exit(error, &progress)),
+            }
         }
     }
 
@@ -405,10 +460,19 @@ pub(super) async fn execute(
     let finished = async {
         let mut current = begin_management_step(ctx, &mut session, &claimed, control).await?;
         let outcome = JobOutcome {
-            state: ManagementJobState::Succeeded,
-            step: "memory_cleanup_completed".into(),
+            state: if run_archive_blocked {
+                ManagementJobState::Blocked
+            } else {
+                ManagementJobState::Succeeded
+            },
+            step: if run_archive_blocked {
+                "memory_cleanup_blocked".into()
+            } else {
+                "memory_cleanup_completed".into()
+            },
             result: Some(progress.completed_result()),
-            error_code: None,
+            error_code: run_archive_blocked
+                .then(|| "service_run_archive_capacity_exceeded".to_owned()),
         };
         apply_completed_outcome(&mut current, &outcome)?;
         put_management_job(&mut session, ctx, ctx.actor(), &mut current).await?;

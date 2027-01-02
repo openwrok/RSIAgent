@@ -193,20 +193,32 @@ class RevocationResidueDoc(unittest.TestCase):
         limits = " ".join(self.known_limits.split())
         for text in (ops, limits):
             self.assertNotIn("cleanup or", text.lower())
+            self.assertNotIn("management_operation_not_wired", text)
+            self.assertNotIn("do not pass `run_archive_after_days`", text)
             self.assertIn("`rsia.service_run_archive.v1`", text)
-            self.assertIn(
-                "passing `run_archive_after_days` to `memory.cleanup.run` still returns HTTP 400 `management_operation_not_wired`, so no command currently produces `rsia.service_run_archive.v1` records",
-                text,
-            )
+            self.assertIn("`run_archive_after_days`", text)
+            self.assertIn("irreversibl", text.lower())
             self.assertIn(
                 "in any namespace that has a revocation watermark in the backup, if any service run was archived after the backup",
-                text,
+                text.lower(),
             )
             self.assertIn(
                 "namespaces without a watermark in the backup are outside this check",
                 text,
             )
             self.assertIn("fresh backup", text.lower())
+        self.assertIn(
+            "in a namespace that has no revocation watermark, restoring an older pre-archive backup brings the erased service-run bodies back.",
+            ops.lower(),
+        )
+        self.assertIn(
+            "older pre-archive backup files themselves still contain the original unarchived service-run text and must be deleted manually.",
+            ops.lower(),
+        )
+        self.assertIn(
+            "verify the machine clock before running service-run archiving, because a clock set forward will archive service runs prematurely.",
+            ops.lower(),
+        )
 
     def test_a_lost_or_foreign_name_is_seen(self):
         for old, new in [
@@ -245,8 +257,21 @@ class RevocationResidueDoc(unittest.TestCase):
             "When a cleanup job fails and its result omits `export_file`, a file for that job id (`cleanup-<job_id>.jsonl`) may still remain under `exports/`",
             body,
         )
+        self.assertNotIn("management_operation_not_wired", body)
+        self.assertNotIn("do not pass `run_archive_after_days`", body)
+        self.assertIn("`run_archive_after_days`", body)
+        self.assertIn("irreversibly rewrites", body)
+        self.assertIn("HTTP `410` `run_archived`", body)
+        self.assertIn("new `record_application` (`/v1/host/application`) calls", body)
+        self.assertIn("pre-archive `record_application` and `ingest_trace` identical replays still return `200`", body)
+        self.assertIn("HTTP `409` `service_run_archive_capacity_exceeded`", body)
+        self.assertIn("8.87 ms median and 46.28 ms max", body)
         self.assertIn(
-            "Supplying `run_archive_after_days` currently returns HTTP 400 `management_operation_not_wired`; do not pass `run_archive_after_days` until service-run archiving is wired",
+            "queue-wait (`write_session` acquisition) 0.30 ms P50, 45.07 ms P95, 129.08 ms P99, and 170.71 ms max",
+            body,
+        )
+        self.assertIn(
+            "lock-hold (`ingest_memory_trace` + `commit`) 0.91 ms P50, 3.04 ms P95, 6.89 ms P99, and 11.23 ms max",
             body,
         )
         self.assertIn(

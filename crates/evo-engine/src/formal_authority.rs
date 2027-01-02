@@ -996,6 +996,30 @@ pub(crate) fn compiler_dependency_schema(kind: &str, schema: &str) -> bool {
     }
 }
 
+/// Typed failure from compiler-input / typed-closure resolution so callers can
+/// distinguish service-run closure boundaries (present or archived form) from
+/// unrelated conflicts without string matching (`plan2:D-123`, `plan2:A1-17`).
+#[derive(Debug)]
+pub enum CompilerInputsResolveError {
+    ServiceRunNotInFormalClosure { message: &'static str },
+    Other(Error),
+}
+
+impl CompilerInputsResolveError {
+    pub fn into_error(self) -> Error {
+        match self {
+            Self::ServiceRunNotInFormalClosure { message } => Error::Conflict(message.into()),
+            Self::Other(err) => err,
+        }
+    }
+}
+
+impl From<Error> for CompilerInputsResolveError {
+    fn from(err: Error) -> Self {
+        Self::Other(err)
+    }
+}
+
 fn supported_node_schema(kind: &str, id: &str, body: &Value) -> Result<String> {
     // The original source-selection wire has no schema member. Its only
     // supported legacy adapter is the exact core type under its canonical id.
@@ -1356,6 +1380,29 @@ fn supported_node_schema(kind: &str, id: &str, body: &Value) -> Result<String> {
     }
     Ok(schema.into())
 }
+
+fn supported_node_schema_for_closure(
+    kind: &str,
+    id: &str,
+    body: &Value,
+) -> std::result::Result<String, CompilerInputsResolveError> {
+    if kind == "artifact" {
+        if evo_storage::revocation::service_run_body(body).is_some_and(|run| run.id == id) {
+            return Err(CompilerInputsResolveError::ServiceRunNotInFormalClosure {
+                message: "dependency missing typed schema",
+            });
+        }
+        if evo_storage::memory::run_archive::service_run_archive_body(body)
+            .is_some_and(|archived| archived.id == id)
+        {
+            return Err(CompilerInputsResolveError::ServiceRunNotInFormalClosure {
+                message: "unsupported typed dependency",
+            });
+        }
+    }
+    supported_node_schema(kind, id, body).map_err(CompilerInputsResolveError::Other)
+}
+
 /// Traverses every typed edge, retaining every node/edge in the digest.
 /// Only a cyclic SCC consisting entirely of same-ticket GA-18 fact relations
 /// may pass. Actual receipt/output/call/source bindings are rechecked in this
@@ -1365,10 +1412,18 @@ pub async fn read_typed_closure(
     ctx: &Context,
     roots: &[(String, String)],
 ) -> Result<TypedContentClosure> {
+    read_typed_closure_typed(s, ctx, roots)
+        .await
+        .map_err(CompilerInputsResolveError::into_error)
+}
+
+async fn read_typed_closure_typed(
+    s: &mut Session,
+    ctx: &Context,
+    roots: &[(String, String)],
+) -> std::result::Result<TypedContentClosure, CompilerInputsResolveError> {
     if roots.len() > 10_000 {
-        return Err(Error::Conflict(
-            "typed content root count exceeds bound".into(),
-        ));
+        return Err(Error::Conflict("typed content root count exceeds bound".into()).into());
     }
     crate::boxed(|| {
         crate::revocation_gate::ensure_dependencies_live(ctx, s, roots, "formal content")
@@ -1386,9 +1441,7 @@ pub async fn read_typed_closure(
             continue;
         }
         if nodes.len() >= 10_000 {
-            return Err(Error::Conflict(
-                "typed content closure exceeds bound".into(),
-            ));
+            return Err(Error::Conflict("typed content closure exceeds bound".into()).into());
         }
         let body = crate::boxed(|| s.need::<evo_core::contract::StrictJsonValue>(ctx, &kind, &id))
             .await?
@@ -1400,11 +1453,9 @@ pub async fn read_typed_closure(
             .checked_add(body_bytes)
             .ok_or(Error::Forbidden)?;
         if body_bytes > 4 * 1024 * 1024 || total_bytes > 64 * 1024 * 1024 {
-            return Err(Error::Conflict(
-                "typed dependency exceeds byte bound".into(),
-            ));
+            return Err(Error::Conflict("typed dependency exceeds byte bound".into()).into());
         }
-        let schema = supported_node_schema(&kind, &id, &body)?;
+        let schema = supported_node_schema_for_closure(&kind, &id, &body)?;
         let authority_role = match schema.as_str() {
             PROFILE_SCHEMA
             | PROFILE_SCHEMA_V2
@@ -1454,9 +1505,7 @@ pub async fn read_typed_closure(
         if schema == "rsia.delivery_surface.v1"
             && body.get("namespace").and_then(Value::as_str) != Some(ctx.namespace())
         {
-            return Err(Error::Conflict(
-                "delivery surface namespace mismatch".into(),
-            ));
+            return Err(Error::Conflict("delivery surface namespace mismatch".into()).into());
         }
         if matches!(
             schema.as_str(),
@@ -1498,7 +1547,7 @@ pub async fn read_typed_closure(
                     || action.authority_executable_digest != serving.code_digest
                     || action.authority_pid == 0
                 {
-                    return Err(Error::Forbidden);
+                    return Err(Error::Forbidden.into());
                 }
                 crate::boxed(|| {
                     require_serving_content_witness(s, ctx, serving, &kind, &id, &body)
@@ -1538,7 +1587,7 @@ pub async fn read_typed_closure(
                 || observation.serving_workspace != serving.workspace
                 || observation.serving_pid == 0
             {
-                return Err(Error::Forbidden);
+                return Err(Error::Forbidden.into());
             }
             crate::boxed(|| require_content_witness(s, ctx, &kind, &id, &body, Role::Admin))
                 .await?;
@@ -1559,7 +1608,7 @@ pub async fn read_typed_closure(
                     .as_deref()
                     == Some(HOST_SCHEMA_V3);
             if points_to_v3 {
-                return Err(Error::Forbidden);
+                return Err(Error::Forbidden.into());
             }
             crate::boxed(|| require_content_witness(s, ctx, &kind, &id, &body, Role::Admin))
                 .await?;
@@ -1585,7 +1634,7 @@ pub async fn read_typed_closure(
                 to_id: to_id.clone(),
             });
             if edges.len() > 100_000 {
-                return Err(Error::Conflict("typed closure exceeds edge bound".into()));
+                return Err(Error::Conflict("typed closure exceeds edge bound".into()).into());
             }
             pending.push((to_kind, to_id));
         }
@@ -1614,7 +1663,7 @@ pub async fn read_typed_closure(
         })
         .await?;
         if cyclic_edges.iter().any(|edge| !qualified.contains(edge)) {
-            return Err(typed_cycle());
+            return Err(typed_cycle().into());
         }
     }
     let nodes: Vec<_> = nodes.into_values().collect();
@@ -20982,7 +21031,17 @@ pub async fn resolve_current_compiler_inputs(
     ctx: &Context,
     request: &CompilerInputRequest,
 ) -> Result<CurrentVerifiedCompilerInputs> {
-    Box::pin(resolve_current_compiler_inputs_inner(
+    resolve_current_compiler_inputs_typed(s, ctx, request)
+        .await
+        .map_err(CompilerInputsResolveError::into_error)
+}
+
+pub(crate) async fn resolve_current_compiler_inputs_typed(
+    s: &mut Session,
+    ctx: &Context,
+    request: &CompilerInputRequest,
+) -> std::result::Result<CurrentVerifiedCompilerInputs, CompilerInputsResolveError> {
+    Box::pin(resolve_current_compiler_inputs_inner_typed(
         s,
         ctx,
         request,
@@ -20997,248 +21056,298 @@ pub(crate) async fn resolve_current_compiler_inputs_inner(
     request: &CompilerInputRequest,
     visiting: &mut BTreeSet<String>,
 ) -> Result<CurrentVerifiedCompilerInputs> {
+    resolve_current_compiler_inputs_inner_typed(s, ctx, request, visiting)
+        .await
+        .map_err(CompilerInputsResolveError::into_error)
+}
+
+async fn resolve_current_compiler_inputs_inner_typed(
+    s: &mut Session,
+    ctx: &Context,
+    request: &CompilerInputRequest,
+    visiting: &mut BTreeSet<String>,
+) -> std::result::Result<CurrentVerifiedCompilerInputs, CompilerInputsResolveError> {
     let key = request.profile.parent_digest.clone();
     if !visiting.insert(key.clone()) {
-        return Err(Error::Conflict("cyclic compiler parent lineage".into()));
+        return Err(Error::Conflict("cyclic compiler parent lineage".into()).into());
     }
-    let result = crate::boxed(|| async {
-        ctx.require(&[Role::Worker, Role::Host, Role::Admin, Role::Evaluator])?;
-        // Current labels are content commitments, including all-Set patches.
-        // Validate their format before a lookup or a full-original mismatch.
-        digest(&request.profile.parent_digest)?;
-        digest(&request.profile.baseline_digest)?;
-        request.search_parent.validate()?;
-        request.baseline.validate()?;
-        request.search_parent_strategy.validate()?;
-        request.baseline_strategy.validate()?;
-        let selection: ProfileSelection = attested_read(
-            s,
-            ctx,
-            "artifact",
-            &format!("formal-profile-{}", request.profile.id),
-            Role::Admin,
-        )
-        .await?;
-        let profile: LoadedFrozenCompilerProfile = crate::boxed(|| {
-            attested_read(s, ctx, "artifact", &selection.registration_id, Role::Admin)
-        })
-        .await?;
-        profile.validate(ctx)?;
-        crate::boxed(|| require_complete_profile_adapter(s, ctx, &profile)).await?;
-        let watermark = crate::boxed(|| s.watermark(ctx))
-            .await?
-            .ok_or_else(|| Error::Conflict("missing source revoke watermark".into()))?;
-        let sequence =
-            u64::try_from(watermark.0).map_err(|_| Error::Conflict("unknown watermark".into()))?;
-        if selection.schema_version != "rsia.formal_profile_selection.v1"
-            || selection.profile_id != request.profile.id
-            || selection.registration_digest != fingerprint(&profile)?
-            || profile.environment_digest != request.environment_digest
-            || profile.purpose != request.purpose
-            || request.revoke_watermark != sequence
-            || fingerprint(&profile.baseline_skill)? != fingerprint(&request.baseline)?
-            || fingerprint(&profile.baseline_strategy)? != fingerprint(&request.baseline_strategy)?
-            || fingerprint(&profile.capabilities)? != fingerprint(&request.capabilities)?
-            || profile.baseline_digest()? != request.profile.baseline_digest
-        {
-            return Err(Error::Conflict(
-                "full P/B profile/environment/version/capability binding mismatch".into(),
-            ));
-        }
-        let pointer_id = format!("profile-pointer-{}", request.profile.id);
-        let live_profile_pointer_digest =
-            match crate::boxed(|| s.get::<Value>(ctx, "pointer", &pointer_id)).await? {
-                Some(body) => {
-                    crate::boxed(|| {
-                        require_content_witness(s, ctx, "pointer", &pointer_id, &body, Role::Admin)
-                    })
-                    .await?;
-                    supported_node_schema("pointer", &pointer_id, &body)?;
-                    crate::boxed(|| {
-                        require_registered_body_authority(s, ctx, "pointer", &pointer_id, &body)
-                    })
-                    .await?;
-                    Some(content_digest(&body)?)
-                }
-                None => None,
-            };
-        let authority =
-            crate::boxed(|| parent_selection(s, ctx, &request.profile.parent_digest)).await?;
-        let (parent_skill, parent_strategy, parent_root, parent_body) = match authority {
-            ParentAuthority::EmptyRoot { id } => {
-                let root: EmptyRootAuthorization =
-                    crate::boxed(|| attested_read(s, ctx, "artifact", &id, Role::Admin)).await?;
-                root.validate(ctx, &profile)?;
-                if root.digest()? != request.profile.parent_digest {
-                    return Err(Error::Conflict("empty root digest mismatch".into()));
-                }
-                (
-                    root.skill.clone(),
-                    root.strategy.clone(),
-                    ("artifact".into(), id),
-                    CurrentParentBody::EmptyRoot(root),
+    let result: std::result::Result<CurrentVerifiedCompilerInputs, CompilerInputsResolveError> =
+        async {
+            let (
+                profile,
+                watermark,
+                live_profile_pointer_digest,
+                parent_skill,
+                parent_strategy_digest,
+                parent_body,
+                roots,
+            ) = crate::boxed(|| async {
+                ctx.require(&[Role::Worker, Role::Host, Role::Admin, Role::Evaluator])?;
+                // Current labels are content commitments, including all-Set patches.
+                // Validate their format before a lookup or a full-original mismatch.
+                digest(&request.profile.parent_digest)?;
+                digest(&request.profile.baseline_digest)?;
+                request.search_parent.validate()?;
+                request.baseline.validate()?;
+                request.search_parent_strategy.validate()?;
+                request.baseline_strategy.validate()?;
+                let selection: ProfileSelection = attested_read(
+                    s,
+                    ctx,
+                    "artifact",
+                    &format!("formal-profile-{}", request.profile.id),
+                    Role::Admin,
                 )
-            }
-            ParentAuthority::ApprovedRelease { release_id } => {
-                let release: crate::release_store::PersistentRelease =
-                    crate::boxed(|| attested_read(s, ctx, "release", &release_id, Role::Admin))
-                        .await?;
-                if !matches!(
-                    release.state,
-                    crate::release_store::PersistentReleaseState::Approved
-                        | crate::release_store::PersistentReleaseState::Canary
-                        | crate::release_store::PersistentReleaseState::Active
-                        | crate::release_store::PersistentReleaseState::Superseded
-                ) {
-                    return Err(Error::Forbidden);
-                }
-                let wire: crate::release_store::ReadCandidate =
-                    crate::boxed(|| s.need(ctx, "artifact", &release.candidate_id)).await?;
-                let candidate = wire.current()?;
-                crate::boxed(|| verify_current_release_principal(s, ctx, &release, candidate))
-                    .await?;
-                crate::boxed(|| {
-                    verify_current_issued_authority(s, ctx, &release.report_id, candidate)
+                .await?;
+                let profile: LoadedFrozenCompilerProfile = crate::boxed(|| {
+                    attested_read(s, ctx, "artifact", &selection.registration_id, Role::Admin)
                 })
                 .await?;
-                if release.profile_id != profile.profile_id
-                    || release.environment_digest != profile.environment_digest
-                    || release.bundle_digest != candidate.bundle.digest
-                    || release.report_digest.is_empty()
-                    || candidate.bundle.digest != request.profile.parent_digest
+                profile.validate(ctx)?;
+                crate::boxed(|| require_complete_profile_adapter(s, ctx, &profile)).await?;
+                let watermark = crate::boxed(|| s.watermark(ctx))
+                    .await?
+                    .ok_or_else(|| Error::Conflict("missing source revoke watermark".into()))?;
+                let sequence = u64::try_from(watermark.0)
+                    .map_err(|_| Error::Conflict("unknown watermark".into()))?;
+                if selection.schema_version != "rsia.formal_profile_selection.v1"
+                    || selection.profile_id != request.profile.id
+                    || selection.registration_digest != fingerprint(&profile)?
+                    || profile.environment_digest != request.environment_digest
+                    || profile.purpose != request.purpose
+                    || request.revoke_watermark != sequence
+                    || fingerprint(&profile.baseline_skill)? != fingerprint(&request.baseline)?
+                    || fingerprint(&profile.baseline_strategy)?
+                        != fingerprint(&request.baseline_strategy)?
+                    || fingerprint(&profile.capabilities)? != fingerprint(&request.capabilities)?
+                    || profile.baseline_digest()? != request.profile.baseline_digest
                 {
-                    return Err(Error::Conflict("approved P lineage mismatch".into()));
+                    return Err(Error::Conflict(
+                        "full P/B profile/environment/version/capability binding mismatch".into(),
+                    ));
                 }
-                let original = crate::boxed(|| {
-                    crate::compiler::read_current_parent_bundle_in_session(
+                let pointer_id = format!("profile-pointer-{}", request.profile.id);
+                let live_profile_pointer_digest = match crate::boxed(|| {
+                    s.get::<Value>(ctx, "pointer", &pointer_id)
+                })
+                .await?
+                {
+                    Some(body) => {
+                        crate::boxed(|| {
+                            require_content_witness(
+                                s,
+                                ctx,
+                                "pointer",
+                                &pointer_id,
+                                &body,
+                                Role::Admin,
+                            )
+                        })
+                        .await?;
+                        supported_node_schema("pointer", &pointer_id, &body)?;
+                        crate::boxed(|| {
+                            require_registered_body_authority(s, ctx, "pointer", &pointer_id, &body)
+                        })
+                        .await?;
+                        Some(content_digest(&body)?)
+                    }
+                    None => None,
+                };
+                let authority =
+                    crate::boxed(|| parent_selection(s, ctx, &request.profile.parent_digest))
+                        .await?;
+                let (parent_skill, parent_strategy, parent_root, parent_body) = match authority {
+                    ParentAuthority::EmptyRoot { id } => {
+                        let root: EmptyRootAuthorization =
+                            crate::boxed(|| attested_read(s, ctx, "artifact", &id, Role::Admin))
+                                .await?;
+                        root.validate(ctx, &profile)?;
+                        if root.digest()? != request.profile.parent_digest {
+                            return Err(Error::Conflict("empty root digest mismatch".into()));
+                        }
+                        (
+                            root.skill.clone(),
+                            root.strategy.clone(),
+                            ("artifact".into(), id),
+                            CurrentParentBody::EmptyRoot(root),
+                        )
+                    }
+                    ParentAuthority::ApprovedRelease { release_id } => {
+                        let release: crate::release_store::PersistentRelease = crate::boxed(|| {
+                            attested_read(s, ctx, "release", &release_id, Role::Admin)
+                        })
+                        .await?;
+                        if !matches!(
+                            release.state,
+                            crate::release_store::PersistentReleaseState::Approved
+                                | crate::release_store::PersistentReleaseState::Canary
+                                | crate::release_store::PersistentReleaseState::Active
+                                | crate::release_store::PersistentReleaseState::Superseded
+                        ) {
+                            return Err(Error::Forbidden);
+                        }
+                        let wire: crate::release_store::ReadCandidate =
+                            crate::boxed(|| s.need(ctx, "artifact", &release.candidate_id)).await?;
+                        let candidate = wire.current()?;
+                        crate::boxed(|| {
+                            verify_current_release_principal(s, ctx, &release, candidate)
+                        })
+                        .await?;
+                        crate::boxed(|| {
+                            verify_current_issued_authority(s, ctx, &release.report_id, candidate)
+                        })
+                        .await?;
+                        if release.profile_id != profile.profile_id
+                            || release.environment_digest != profile.environment_digest
+                            || release.bundle_digest != candidate.bundle.digest
+                            || release.report_digest.is_empty()
+                            || candidate.bundle.digest != request.profile.parent_digest
+                        {
+                            return Err(Error::Conflict("approved P lineage mismatch".into()));
+                        }
+                        let original = crate::boxed(|| {
+                            crate::compiler::read_current_parent_bundle_in_session(
+                                s,
+                                ctx,
+                                &candidate.bundle.digest,
+                                &candidate.environment_digest,
+                                candidate.revoke_watermark,
+                                visiting,
+                            )
+                        })
+                        .await?;
+                        if serde_json::to_vec(&original.bundle).map_err(|_| Error::Internal)?
+                            != serde_json::to_vec(&candidate.bundle).map_err(|_| Error::Internal)?
+                        {
+                            return Err(Error::Conflict(
+                                "approved P original bundle differs".into(),
+                            ));
+                        }
+                        (
+                            candidate.bundle.skill.clone(),
+                            candidate.bundle.improver.clone(),
+                            ("release".into(), release.id.clone()),
+                            CurrentParentBody::Bundle {
+                                release_id: release.id.clone(),
+                                bundle: candidate.bundle.clone(),
+                            },
+                        )
+                    }
+                };
+                require_builtin_parent_strategy(&parent_strategy)?;
+                require_resolved_strategy(&request.search_parent_strategy, &parent_strategy)?;
+                let parent_strategy_digest = fingerprint(&parent_strategy)?;
+                if request
+                    .expected_parent_strategy_digest
+                    .as_ref()
+                    .is_some_and(|expected| expected != &parent_strategy_digest)
+                {
+                    return Err(Error::Conflict("P strategy body substitution".into()));
+                }
+                let profile_host: LoadedRegisteredFormalHost = crate::boxed(|| {
+                    attested_read(
                         s,
                         ctx,
-                        &candidate.bundle.digest,
-                        &candidate.environment_digest,
-                        candidate.revoke_watermark,
-                        visiting,
+                        "artifact",
+                        &profile.host_registration_id,
+                        Role::Admin,
                     )
                 })
                 .await?;
-                if serde_json::to_vec(&original.bundle).map_err(|_| Error::Internal)?
-                    != serde_json::to_vec(&candidate.bundle).map_err(|_| Error::Internal)?
+                let pinned_ver = match crate::boxed(|| {
+                    verify_pinned_version_self_consistent(s, ctx, &profile, &profile_host)
+                })
+                .await
                 {
-                    return Err(Error::Conflict("approved P original bundle differs".into()));
+                    Ok(ver) => ver,
+                    Err(RegistrationChainError::Broken { .. }) => {
+                        return Err(Error::Conflict(
+                            "registration version record is inconsistent or broken".into(),
+                        ));
+                    }
+                    Err(RegistrationChainError::Other(err)) => return Err(err),
+                };
+                let profile_anchor_root = match pinned_ver {
+                    // Pin the immutable registration version record for versioned profiles so
+                    // historical closures remain valid after newer profile versions are appended
+                    // (plan2:UV-38). Pre-mechanism Phase 1 profiles keep their selection root.
+                    Some(ver) => ("artifact".into(), ver.version_record.id),
+                    None => ("artifact".into(), selection.id),
+                };
+                let mut roots = vec![
+                    parent_root,
+                    ("artifact".into(), profile.id.clone()),
+                    profile_anchor_root,
+                    (
+                        "formal_parent".into(),
+                        request.profile.parent_digest.clone(),
+                    ),
+                ];
+                // Both original P and B dependencies are resolved before any Reset/Set.
+                for dep in parent_skill
+                    .dependencies
+                    .iter()
+                    .chain(&profile.baseline_skill.dependencies)
+                    .chain(&request.search_parent.dependencies)
+                {
+                    let run = crate::boxed(|| s.get::<Value>(ctx, "run", dep))
+                        .await?
+                        .is_some();
+                    let artifact = crate::boxed(|| s.get::<Value>(ctx, "artifact", dep))
+                        .await?
+                        .is_some();
+                    if run == artifact {
+                        return Err(Error::Conflict(
+                            "missing or ambiguous untyped Skill dependency".into(),
+                        ));
+                    }
+                    roots.push((if run { "run" } else { "artifact" }.into(), dep.clone()));
                 }
-                (
-                    candidate.bundle.skill.clone(),
-                    candidate.bundle.improver.clone(),
-                    ("release".into(), release.id.clone()),
-                    CurrentParentBody::Bundle {
-                        release_id: release.id.clone(),
-                        bundle: candidate.bundle.clone(),
-                    },
-                )
-            }
-        };
-        require_builtin_parent_strategy(&parent_strategy)?;
-        require_resolved_strategy(&request.search_parent_strategy, &parent_strategy)?;
-        let parent_strategy_digest = fingerprint(&parent_strategy)?;
-        if request
-            .expected_parent_strategy_digest
-            .as_ref()
-            .is_some_and(|expected| expected != &parent_strategy_digest)
-        {
-            return Err(Error::Conflict("P strategy body substitution".into()));
+                Ok::<_, Error>((
+                    profile,
+                    watermark,
+                    live_profile_pointer_digest,
+                    parent_skill,
+                    parent_strategy_digest,
+                    parent_body,
+                    roots,
+                ))
+            })
+            .await?;
+            let closure = crate::boxed(|| read_typed_closure_typed(s, ctx, &roots)).await?;
+            let mut binding = CurrentFormalCompilerInputBinding {
+                schema_version: CURRENT_BINDING_SCHEMA.into(),
+                namespace: ctx.namespace().into(),
+                profile_registration_id: profile.id.clone(),
+                profile_digest: fingerprint(&profile)?,
+                parent_digest: request.profile.parent_digest.clone(),
+                baseline_digest: request.profile.baseline_digest.clone(),
+                parent_skill_digest: fingerprint(&parent_skill)?,
+                parent_strategy_digest,
+                search_parent_skill_digest: fingerprint(&request.search_parent)?,
+                search_parent_strategy_digest: fingerprint(&request.search_parent_strategy)?,
+                baseline_skill_digest: fingerprint(&profile.baseline_skill)?,
+                baseline_strategy_digest: fingerprint(&profile.baseline_strategy)?,
+                environment_digest: profile.environment_digest.clone(),
+                capabilities_digest: fingerprint(&profile.capabilities)?,
+                purpose: request.purpose,
+                application_order: profile.application_order.clone(),
+                watermark: Some(watermark),
+                live_profile_pointer_digest,
+                closure,
+                binding_digest: String::new(),
+            };
+            binding.binding_digest = fingerprint(&binding)?;
+            let verified = CurrentVerifiedCompilerInputs {
+                profile,
+                parent: parent_body,
+                search_parent_strategy: request.search_parent_strategy.clone(),
+                binding,
+            };
+            verified.content()?;
+            Ok(verified)
         }
-        let profile_host: LoadedRegisteredFormalHost = crate::boxed(|| {
-            attested_read(
-                s,
-                ctx,
-                "artifact",
-                &profile.host_registration_id,
-                Role::Admin,
-            )
-        })
-        .await?;
-        let pinned_ver = match crate::boxed(|| {
-            verify_pinned_version_self_consistent(s, ctx, &profile, &profile_host)
-        })
-        .await
-        {
-            Ok(ver) => ver,
-            Err(RegistrationChainError::Broken { .. }) => {
-                return Err(Error::Conflict(
-                    "registration version record is inconsistent or broken".into(),
-                ));
-            }
-            Err(RegistrationChainError::Other(err)) => return Err(err),
-        };
-        let profile_anchor_root = match pinned_ver {
-            // Pin the immutable registration version record for versioned profiles so
-            // historical closures remain valid after newer profile versions are appended
-            // (plan2:UV-38). Pre-mechanism Phase 1 profiles keep their selection root.
-            Some(ver) => ("artifact".into(), ver.version_record.id),
-            None => ("artifact".into(), selection.id),
-        };
-        let mut roots = vec![
-            parent_root,
-            ("artifact".into(), profile.id.clone()),
-            profile_anchor_root,
-            (
-                "formal_parent".into(),
-                request.profile.parent_digest.clone(),
-            ),
-        ];
-        // Both original P and B dependencies are resolved before any Reset/Set.
-        for dep in parent_skill
-            .dependencies
-            .iter()
-            .chain(&profile.baseline_skill.dependencies)
-            .chain(&request.search_parent.dependencies)
-        {
-            let run = crate::boxed(|| s.get::<Value>(ctx, "run", dep))
-                .await?
-                .is_some();
-            let artifact = crate::boxed(|| s.get::<Value>(ctx, "artifact", dep))
-                .await?
-                .is_some();
-            if run == artifact {
-                return Err(Error::Conflict(
-                    "missing or ambiguous untyped Skill dependency".into(),
-                ));
-            }
-            roots.push((if run { "run" } else { "artifact" }.into(), dep.clone()));
-        }
-        let closure = crate::boxed(|| read_typed_closure(s, ctx, &roots)).await?;
-        let mut binding = CurrentFormalCompilerInputBinding {
-            schema_version: CURRENT_BINDING_SCHEMA.into(),
-            namespace: ctx.namespace().into(),
-            profile_registration_id: profile.id.clone(),
-            profile_digest: fingerprint(&profile)?,
-            parent_digest: request.profile.parent_digest.clone(),
-            baseline_digest: request.profile.baseline_digest.clone(),
-            parent_skill_digest: fingerprint(&parent_skill)?,
-            parent_strategy_digest,
-            search_parent_skill_digest: fingerprint(&request.search_parent)?,
-            search_parent_strategy_digest: fingerprint(&request.search_parent_strategy)?,
-            baseline_skill_digest: fingerprint(&profile.baseline_skill)?,
-            baseline_strategy_digest: fingerprint(&profile.baseline_strategy)?,
-            environment_digest: profile.environment_digest.clone(),
-            capabilities_digest: fingerprint(&profile.capabilities)?,
-            purpose: request.purpose,
-            application_order: profile.application_order.clone(),
-            watermark: Some(watermark),
-            live_profile_pointer_digest,
-            closure,
-            binding_digest: String::new(),
-        };
-        binding.binding_digest = fingerprint(&binding)?;
-        let verified = CurrentVerifiedCompilerInputs {
-            profile,
-            parent: parent_body,
-            search_parent_strategy: request.search_parent_strategy.clone(),
-            binding,
-        };
-        verified.content()?;
-        Ok(verified)
-    })
-    .await;
+        .await;
     visiting.remove(&key);
     result
 }

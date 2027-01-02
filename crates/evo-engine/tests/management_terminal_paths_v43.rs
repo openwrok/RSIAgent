@@ -409,7 +409,7 @@ const SITES: &[(&str, &str, usize, Kind)] = &[
     (
         "dispatch/memory_cleanup.rs",
         "execute",
-        2,
+        3,
         Unrelated("memory.cleanup.run only"),
     ),
     (

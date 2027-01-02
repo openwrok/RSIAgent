@@ -4441,3 +4441,529 @@ async fn pre_upgrade_v1_job_with_committed_reserved_undispatched_call_reconciles
         store_snapshot(&world.store, &world.admin).await
     );
 }
+
+/// Archiving service runs through `memory.cleanup.run` (`run_archive_after_days`)
+/// must preserve byte-for-byte `trace_export::prepare_native_members` output,
+/// identical `check_step_in_use_content_in_session` results, and typed
+/// `409 trace_content_in_use` admission refusal (including when the archived
+/// service run id enters only via skill `dependencies`; `plan2:A1-17`,
+/// `plan2:AM-50`, `plan2:D-84`).
+#[tokio::test]
+async fn archived_service_run_preserves_trace_export_and_trace_content_in_use_guards() {
+    Box::pin(run_archived_service_run_trace_export_and_in_use_guards()).await;
+}
+
+async fn run_archived_service_run_trace_export_and_in_use_guards() {
+    use evo_core::Prepare;
+    use evo_engine::release_store::LoadedRunApplicationSnapshot;
+    use evo_engine::service::{CompleteHostPrepareConfig, HostService};
+    use evo_engine::step_control::check_step_in_use_content_in_session;
+    use evo_engine::trace_export::prepare_native_members;
+    use evo_storage::memory::banks::{CreateBankRequest, DataUse, InstanceKind as MemoryKind};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("activated-archived-inuse.sqlite3");
+    std::fs::copy(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/provider_other_build/activated.sqlite3"),
+        &path,
+    )
+    .unwrap();
+    let store = Store::open(&path).await.unwrap();
+    let admin = Context::new("n", "fixture-admin", Role::Admin).unwrap();
+    let gateway_host = Context::new("n", "gateway-host", Role::Host).unwrap();
+    let agent = Context::new("n", "agent-a", Role::Agent).unwrap();
+    let active_run_id = "run-ea8bc3f0f6794ae26de28986";
+
+    let (profile_id, root_id, env_digest, svc_active_id, svc_zero_id, zero_run_id) =
+        Box::pin(async {
+            let (frozen, root, active_snapshot) = {
+                let mut s = store.session().await.unwrap();
+                let mut profiles: Vec<Value> = s
+                    .list::<Value>(&admin, "artifact")
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .filter(|v| v["schema_version"] == "rsia.frozen_compiler_profile.v2")
+                    .collect();
+                let frozen: evo_engine::formal_authority::FrozenCompilerProfileV2 =
+                    serde_json::from_value(profiles.pop().unwrap()).unwrap();
+                let mut roots: Vec<Value> = s
+                    .list::<Value>(&admin, "artifact")
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .filter(|v| v["schema_version"] == "rsia.empty_root_authorization.v1")
+                    .collect();
+                let root: EmptyRootAuthorization =
+                    serde_json::from_value(roots.pop().unwrap()).unwrap();
+                let active_snapshot: LoadedRunApplicationSnapshot = s
+                    .need(
+                        &admin,
+                        "artifact",
+                        "run-snapshot-v3-run-ea8bc3f0f6794ae26de28986",
+                    )
+                    .await
+                    .unwrap();
+                assert!(active_snapshot.release_id.is_some());
+                s.commit().await.unwrap();
+                (frozen, root, active_snapshot)
+            };
+
+            {
+                let mut s = store.session().await.unwrap();
+                let wm = s.watermark(&admin).await.unwrap().unwrap().0 as u64;
+                let compiler = CompilerInputRequest {
+                    profile: evo_core::contract::Profile {
+                        id: frozen.profile_id.clone(),
+                        evolution_enabled: true,
+                        parent_digest: root.digest().unwrap(),
+                        baseline_digest: frozen.baseline_digest().unwrap(),
+                    },
+                    search_parent: root.skill.clone(),
+                    baseline: frozen.baseline_skill.clone(),
+                    search_parent_strategy: root.strategy.clone(),
+                    expected_parent_strategy_digest: None,
+                    baseline_strategy: frozen.baseline_strategy.clone(),
+                    capabilities: frozen.capabilities.clone(),
+                    environment_digest: frozen.environment_digest.clone(),
+                    purpose: Purpose::Development,
+                    revoke_watermark: wm,
+                };
+                compile_current_in_session(
+                    &mut s,
+                    &admin,
+                    &compiler,
+                    &SkillPatch::default(),
+                    &ImproverPatch::default(),
+                )
+                .await
+                .unwrap();
+                s.commit().await.unwrap();
+            }
+
+            store
+                .authorize_root_budget(
+                    &admin,
+                    &RootBudgetAuthorization {
+                        root_budget_id: "arch-inuse-root".into(),
+                        billing_scope: "arch-inuse-scope".into(),
+                        allowed_namespaces: vec!["n".into()],
+                        currency: "USD".into(),
+                        pricing_version: "p".into(),
+                        payment_subject: "fixture".into(),
+                        authorization_receipt_digest: hash(b"arch-inuse-auth"),
+                        per_call_cap_micros: 10_000,
+                        total_limit_micros: 100_000,
+                        created_at: 1,
+                    },
+                )
+                .await
+                .unwrap();
+            register_base_config_control(
+                &store,
+                &admin,
+                "arch-inuse-base-ctl",
+                "arch-inuse-scope",
+                "arch-inuse-root",
+                &frozen.environment_digest,
+                vec![],
+            )
+            .await;
+
+            let service = HostService::new(store.clone(), gateway_host.clone()).unwrap();
+            let svc_active = service
+                .record_service_facts(&gateway_host, active_run_id)
+                .await
+                .unwrap();
+            let zero_prepare_cfg = CompleteHostPrepareConfig {
+                profile_id: active_snapshot.profile_id.clone(),
+                system_snapshot: active_snapshot
+                    .current_v3()
+                    .unwrap()
+                    .system_snapshot
+                    .clone(),
+                host_surface_id: active_snapshot.host_surface_id.clone(),
+                host_capabilities: active_snapshot.raw_capabilities().unwrap().clone(),
+                evolution_enabled: false,
+                capability_level: active_snapshot.capability_level,
+            };
+            let zero_prepared = service
+                .prepare_complete(
+                    &agent,
+                    Prepare {
+                        request_key: "zero-skill-prepare-archived-test".into(),
+                        goal: "zero baseline goal archived".into(),
+                        capabilities: zero_prepare_cfg
+                            .host_capabilities
+                            .granted
+                            .iter()
+                            .cloned()
+                            .collect(),
+                    },
+                    &zero_prepare_cfg,
+                )
+                .await
+                .unwrap();
+            let svc_zero = service
+                .record_service_facts(&gateway_host, &zero_prepared.run.id)
+                .await
+                .unwrap();
+            (
+                frozen.profile_id,
+                root.id,
+                frozen.environment_digest,
+                svc_active.record.id,
+                svc_zero.record.id,
+                zero_prepared.run.id,
+            )
+        })
+        .await;
+    let _ = env_digest;
+
+    // Capture exact pre-archive trace_export members and step_control in-use outcomes.
+    let (pre_export_active, pre_export_zero) = Box::pin(async {
+        let mut s = store.session().await.unwrap();
+        let active_m = prepare_native_members(&admin, &mut s, std::slice::from_ref(&svc_active_id))
+            .await
+            .unwrap();
+        let zero_m = prepare_native_members(&admin, &mut s, std::slice::from_ref(&svc_zero_id))
+            .await
+            .unwrap();
+        assert!(matches!(
+            check_step_in_use_content_in_session(&mut s, &admin, std::slice::from_ref(&svc_active_id)).await,
+            Err(evo_core::Error::Conflict(ref c)) if c == "trace_content_in_use"
+        ));
+        assert!(
+            check_step_in_use_content_in_session(&mut s, &admin, std::slice::from_ref(&svc_zero_id))
+                .await
+                .is_ok()
+        );
+        s.commit().await.unwrap();
+        (active_m, zero_m)
+    })
+    .await;
+
+    // Create a memory bank, backdate both service runs, and archive them through
+    // the real `memory.cleanup.run` command.
+    let dispatcher = ManagementDispatcher::new(store.clone(), vec![admin.clone()]).unwrap();
+    Box::pin(async {
+        let bank_id = {
+            let mut s = store.session().await.unwrap();
+            let created = s
+                .create_memory_bank(
+                    &admin,
+                    MemoryKind::PersistentDev,
+                    &CreateBankRequest {
+                        request_key: "arch-opt-bank".into(),
+                        repo_id: "repo-opt".into(),
+                        bank_label: "main".into(),
+                        data_use: DataUse::Development,
+                    },
+                )
+                .await
+                .unwrap();
+            s.commit().await.unwrap();
+            created.bank_id
+        };
+        let pool = evo_storage::sqlx::SqlitePool::connect(&format!("sqlite://{}", path.display()))
+            .await
+            .unwrap();
+        for rid in [active_run_id, zero_run_id.as_str()] {
+            let raw_body: String = evo_storage::sqlx::query_scalar(
+                "SELECT body FROM objects WHERE namespace='n' AND kind='artifact' AND id=?",
+            )
+            .bind(rid)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            let mut val: Value = serde_json::from_str(&raw_body).unwrap();
+            val["created_at"] = json!(1);
+            evo_storage::sqlx::query(
+                "UPDATE objects SET body=? WHERE namespace='n' AND kind='artifact' AND id=?",
+            )
+            .bind(val.to_string())
+            .bind(rid)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        pool.close().await;
+
+        let ManagementOutcome::Job(arch_job) = dispatcher
+            .execute(
+                &admin,
+                "memory.cleanup.run",
+                json!({
+                    "request_key": "arch-opt-runs",
+                    "bank_id": bank_id,
+                    "receipt_retention_days": 30,
+                    "run_archive_after_days": 30,
+                }),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected Job");
+        };
+        let arch_done = wait_terminal(&dispatcher, &admin, &arch_job.id).await;
+        assert_eq!(
+            arch_done.state,
+            ManagementJobState::Succeeded,
+            "{arch_done:?}"
+        );
+        let arch_res = serde_json::to_value(arch_done.result.as_ref().unwrap()).unwrap();
+        assert_eq!(arch_res["runs_archived"], 2);
+
+        let mut s = store.session().await.unwrap();
+        for rid in [active_run_id, zero_run_id.as_str()] {
+            let body: Value = s.need(&admin, "artifact", rid).await.unwrap();
+            assert_eq!(body["schema_version"], "rsia.service_run_archive.v1");
+            assert!(body.get("goal").is_none());
+        }
+        s.commit().await.unwrap();
+    })
+    .await;
+
+    // 1 & 2. `trace_export::prepare_native_members` matches byte-for-byte, and
+    //        `check_step_in_use_content_in_session` matches pre-archive outcomes.
+    Box::pin(async {
+        let mut s = store.session().await.unwrap();
+        let post_export_active = prepare_native_members(&admin, &mut s, std::slice::from_ref(&svc_active_id))
+            .await
+            .unwrap();
+        let post_export_zero = prepare_native_members(&admin, &mut s, std::slice::from_ref(&svc_zero_id))
+            .await
+            .unwrap();
+        let assert_members_eq =
+            |post: &evo_engine::trace_export::NativeCandidateMembers,
+             pre: &evo_engine::trace_export::NativeCandidateMembers| {
+                assert_eq!(post.candidate_digest, pre.candidate_digest);
+                assert_eq!(post.total_bytes, pre.total_bytes);
+                let post_files: Vec<(&str, &[u8])> = post
+                    .files
+                    .iter()
+                    .map(|f| (f.path.as_str(), f.bytes.as_slice()))
+                    .collect();
+                let pre_files: Vec<(&str, &[u8])> = pre
+                    .files
+                    .iter()
+                    .map(|f| (f.path.as_str(), f.bytes.as_slice()))
+                    .collect();
+                assert_eq!(post_files, pre_files);
+                let post_snaps: Vec<(&str, &str, &str)> = post
+                    .source_snapshots
+                    .iter()
+                    .map(|s| {
+                        (
+                            s.source_id.as_str(),
+                            s.owner_actor.as_str(),
+                            s.storage_body_sha256.as_str(),
+                        )
+                    })
+                    .collect();
+                let pre_snaps: Vec<(&str, &str, &str)> = pre
+                    .source_snapshots
+                    .iter()
+                    .map(|s| {
+                        (
+                            s.source_id.as_str(),
+                            s.owner_actor.as_str(),
+                            s.storage_body_sha256.as_str(),
+                        )
+                    })
+                    .collect();
+                assert_eq!(post_snaps, pre_snaps);
+            };
+        assert_members_eq(&post_export_active, &pre_export_active);
+        assert_members_eq(&post_export_zero, &pre_export_zero);
+
+        assert!(matches!(
+            check_step_in_use_content_in_session(&mut s, &admin, std::slice::from_ref(&svc_active_id)).await,
+            Err(evo_core::Error::Conflict(ref c)) if c == "trace_content_in_use"
+        ));
+        assert!(
+            check_step_in_use_content_in_session(&mut s, &admin, std::slice::from_ref(&svc_zero_id))
+                .await
+                .is_ok()
+        );
+        s.commit().await.unwrap();
+    })
+    .await;
+
+    // 3. `optimization.step` v2 admission with archived runs.
+    let patch_ref =
+        register_improver_patch_cmd(&dispatcher, &admin, &ImproverPatch::default()).await;
+    let template_ref = Box::pin(async {
+        let ManagementOutcome::Command(bind_out) = dispatcher
+            .execute(
+                &admin,
+                "development.edit_template.register",
+                json!({
+                    "request_key": "bind-arch-inuse",
+                    "bind": {
+                        "profile_id": profile_id,
+                        "skill_id": "skill-arch-inuse",
+                        "skill_version": "v1",
+                        "parent": {"kind": "empty_root", "id": root_id},
+                    }
+                }),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected command outcome");
+        };
+        bind_out["edit_template_ref"].as_str().unwrap().to_owned()
+    })
+    .await;
+
+    // (a) Active-release `svc_active` in `source_selection_ref` -> 409 trace_content_in_use, 0 writes.
+    Box::pin(async {
+        let grant_active = grant_sources_cmd(&dispatcher, &admin, &[&svc_active_id]).await;
+        let before_a = store_snapshot(&store, &admin).await;
+        let counts_a = sqlite_admission_counts(&path).await;
+        assert_refusal(
+            "optimization.step",
+            dispatcher
+                .execute(
+                    &admin,
+                    "optimization.step",
+                    json!({
+                        "schema_version": OPTIMIZATION_STEP_V2_SCHEMA,
+                        "request_key": "arch-inuse-selected",
+                        "profile_id": profile_id,
+                        "parent": {"kind": "empty_root", "id": root_id},
+                        "source_selection_ref": grant_active,
+                        "edit_template_ref": template_ref,
+                        "improver_patch_ref": patch_ref,
+                        "development_control_id": "arch-inuse-base-ctl",
+                    }),
+                )
+                .await,
+            409,
+            "trace_content_in_use",
+        );
+        assert_eq!(before_a, store_snapshot(&store, &admin).await);
+        assert_eq!(sqlite_admission_counts(&path).await, counts_a);
+    })
+    .await;
+
+    // (b) `svc_active` (whose run -> artifact edge reaches archived `rsia.service_run_archive.v1`)
+    //     entering ONLY via skill `dependencies` -> `resolve_current_compiler_inputs_typed` returns
+    //     `ServiceRunNotInFormalClosure` -> `check_step_in_use_content_typed` refuses with
+    //     `409 trace_content_in_use` (NOT generic 409 conflict!), 0 writes.
+    {
+        let label = "svc-fact-dep";
+        let dep_id = svc_active_id.clone();
+        Box::pin(async {
+            let closure_env = hash(format!("arch-closure-{label}").as_bytes());
+            let prof_name = format!("prof-arch-{label}");
+            let ctl_name = format!("ctl-arch-{label}");
+            let mut fx = trusted_compiler_inputs::inputs(
+                "n",
+                &prof_name,
+                SkillSnapshot {
+                    content: "base".into(),
+                    applicability: "a".into(),
+                    counterexample: "c".into(),
+                    required_capabilities: vec![],
+                    dependencies: vec![dep_id],
+                },
+                Strategy::default(),
+                HostCapabilities {
+                    available: BTreeSet::new(),
+                    granted: BTreeSet::new(),
+                },
+                &closure_env,
+            );
+            fx.root.profile_digest = fingerprint(&fx.frozen).unwrap();
+            fx.profile.parent_digest = fx.root.digest().unwrap();
+            fx.profile.baseline_digest = fx.frozen.baseline_digest().unwrap();
+            trusted_compiler_inputs::install(&store, &fx).await.unwrap();
+            register_base_config_control(
+                &store,
+                &admin,
+                &ctl_name,
+                "arch-inuse-scope",
+                "arch-inuse-root",
+                &closure_env,
+                vec![],
+            )
+            .await;
+            let closure_tpl = SkillEditBatch {
+                schema_version: SKILL_EDIT_SCHEMA.into(),
+                compiler_version: SKILL_EDIT_COMPILER_VERSION.into(),
+                namespace: "n".into(),
+                profile_id: prof_name.clone(),
+                skill_id: format!("skill-{label}"),
+                skill_version: "v1".into(),
+                input_digest: skill_snapshot_digest(&fx.root.skill).unwrap(),
+                approved_parent_digest: fx.profile.parent_digest.clone(),
+                safe_baseline_digest: fx.profile.baseline_digest.clone(),
+                evidence: EvidenceClosure {
+                    support: vec![],
+                    counterexamples: vec![],
+                    dependencies: vec![],
+                },
+                edits: vec![],
+            };
+            let closure_tpl_ref =
+                register_edit_template_cmd(&dispatcher, &admin, &closure_tpl).await;
+            let grant_clean = grant_sources_cmd(&dispatcher, &admin, &["S1"]).await;
+            let before_dep = store_snapshot(&store, &admin).await;
+            let counts_dep = sqlite_admission_counts(&path).await;
+            assert_refusal(
+                "optimization.step",
+                dispatcher
+                    .execute(
+                        &admin,
+                        "optimization.step",
+                        json!({
+                            "schema_version": OPTIMIZATION_STEP_V2_SCHEMA,
+                            "request_key": format!("arch-inuse-dep-{label}"),
+                            "profile_id": prof_name,
+                            "parent": {"kind": "empty_root", "id": fx.root.id},
+                            "source_selection_ref": grant_clean,
+                            "edit_template_ref": closure_tpl_ref,
+                            "improver_patch_ref": patch_ref,
+                            "development_control_id": ctl_name,
+                        }),
+                    )
+                    .await,
+                409,
+                "trace_content_in_use",
+            );
+            assert_eq!(before_dep, store_snapshot(&store, &admin).await);
+            assert_eq!(sqlite_admission_counts(&path).await, counts_dep);
+        })
+        .await;
+    }
+
+    // (d) Zero-skill baseline `svc_zero` -> ADMITTED.
+    Box::pin(async {
+        let grant_zero = grant_sources_cmd(&dispatcher, &admin, &[&svc_zero_id]).await;
+        let ok_zero = dispatcher
+            .execute(
+                &admin,
+                "optimization.step",
+                json!({
+                    "schema_version": OPTIMIZATION_STEP_V2_SCHEMA,
+                    "request_key": "arch-zero-baseline-selected",
+                    "profile_id": profile_id,
+                    "parent": {"kind": "empty_root", "id": root_id},
+                    "source_selection_ref": grant_zero,
+                    "edit_template_ref": template_ref,
+                    "improver_patch_ref": patch_ref,
+                    "development_control_id": "arch-inuse-base-ctl",
+                }),
+            )
+            .await
+            .unwrap();
+        let ManagementOutcome::Job(zero_job) = ok_zero else {
+            panic!("expected zero-skill archived baseline step to be admitted");
+        };
+        let _ = wait_terminal(&dispatcher, &admin, &zero_job.id).await;
+    })
+    .await;
+}

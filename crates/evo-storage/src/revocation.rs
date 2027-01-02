@@ -125,7 +125,7 @@ pub struct ServiceRunStrict {
 /// The shape half of `valid_service_run_source`, which the cleanup also reads.
 /// Only the present form is read here; the archived one is
 /// `service_run_archive_body`.
-pub(crate) fn service_run_body(value: &serde_json::Value) -> Option<ServiceRunStrict> {
+pub fn service_run_body(value: &serde_json::Value) -> Option<ServiceRunStrict> {
     ServiceRunStrict::deserialize(value)
         .ok()
         .filter(|run| value.is_object() && run.source == SERVICE_RUN_SOURCE)
