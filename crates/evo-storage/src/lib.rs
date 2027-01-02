@@ -6885,12 +6885,14 @@ impl Session {
     /// SQL query (`priority ASC, rowid DESC`, `LIMIT limit + 1`) for unconfigured-
     /// namespace recovery diagnostics (`plan2:AM-22`, `plan2:MT-12`).
     ///
-    /// Rows that are not valid JSON objects with a strictly terminal `state`
+    /// Rows that are not valid JSON objects with a single strictly terminal `state`
     /// (`succeeded`, `failed`, `cancelled`, `blocked`) receive `priority = 0`
     /// ahead of clean terminal rows (`priority = 1`), ordered newest-first
-    /// (`rowid DESC`). Each row up to `limit` is passed directly to `on_row`
-    /// without buffering all bodies in memory; returns `Ok(true)` when more
-    /// than `limit` rows exist (`truncated`).
+    /// (`rowid DESC`). The temporary sort orders only `(priority, rowid)` and
+    /// joins back to `objects` by `rowid` to fetch bodies for the bounded window.
+    /// Each row up to `limit` is passed directly to `on_row` without buffering all
+    /// bodies in memory; returns `Ok(true)` when more than `limit` rows exist
+    /// (`truncated`).
     pub async fn scan_unconfigured_job_rows_by_namespace<F>(
         &mut self,
         namespace: &str,
@@ -6906,36 +6908,37 @@ impl Session {
         let mut truncated = false;
         let mut callback_error: Option<Error> = None;
         let result = sqlx::query(
-            "WITH ranked AS (
+            "WITH top_rows AS MATERIALIZED (
                  SELECT
-                     rowid,
-                     id,
-                     owner,
-                     body,
+                     ranked_src.rowid AS row_id,
                      CASE
-                         WHEN json_valid(body)
-                          AND json_type(body) = 'object'
-                          AND json_extract(body, '$.state') IN (
+                         WHEN json_valid(ranked_src.body)
+                          AND json_type(ranked_src.body) = 'object'
+                          AND json_extract(ranked_src.body, '$.state') IN (
                               'succeeded', 'failed', 'cancelled', 'blocked'
                           )
                           AND NOT EXISTS (
                               SELECT 1 FROM json_each(ranked_src.body) m
                               WHERE m.key = 'state'
-                                AND (
-                                    m.type != 'text'
-                                    OR m.value NOT IN ('succeeded', 'failed', 'cancelled', 'blocked')
-                                )
+                              LIMIT 1 OFFSET 1
                           )
                          THEN 1
                          ELSE 0
                      END AS priority
                  FROM objects AS ranked_src
-                 WHERE namespace = ? AND kind = 'job'
+                 WHERE ranked_src.namespace = ? AND ranked_src.kind = 'job'
+                 ORDER BY priority ASC, ranked_src.rowid DESC
+                 LIMIT ?
              )
-             SELECT priority, rowid, id, owner, body
-             FROM ranked
-             ORDER BY priority ASC, rowid DESC
-             LIMIT ?",
+             SELECT
+                 top_rows.priority AS priority,
+                 o.rowid AS rowid,
+                 o.id AS id,
+                 o.owner AS owner,
+                 o.body AS body
+             FROM top_rows
+             JOIN objects AS o ON o.rowid = top_rows.row_id
+             ORDER BY top_rows.priority ASC, top_rows.row_id DESC",
         )
         .bind(namespace)
         .bind(query_limit)
@@ -13825,5 +13828,62 @@ mod q03_publication_tests {
                 .unwrap()
         );
         reopened.close().await;
+    }
+}
+
+#[cfg(test)]
+mod unconfigured_namespace_scan_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn scan_unconfigured_prioritizes_duplicate_state_key_ahead_of_newer_terminal_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("unconf-dup-state.sqlite3");
+        let store = Store::open(&db).await.unwrap();
+
+        let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", db.display()))
+            .await
+            .unwrap();
+        // Older row with duplicate `"state"` keys: SQLite's `json_extract` sees the
+        // first `'succeeded'` value, while the `NOT EXISTS` guard must assign
+        // priority 0 so malformed/non-terminal duplicate-key rows are never hidden
+        // behind newer clean terminal rows when the scan window is bounded.
+        sqlx::query(
+            "INSERT INTO objects (namespace, kind, id, owner, body)
+             VALUES ('unconf-dup', 'job', 'job-dup', 'admin', ?)",
+        )
+        .bind(r#"{"id":"job-dup","state":"succeeded","state":"running"}"#)
+        .execute(&pool)
+        .await
+        .unwrap();
+        // Newer clean terminal row with higher rowid.
+        sqlx::query(
+            "INSERT INTO objects (namespace, kind, id, owner, body)
+             VALUES ('unconf-dup', 'job', 'job-clean', 'admin', ?)",
+        )
+        .bind(r#"{"id":"job-clean","state":"succeeded"}"#)
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+
+        let mut session = store.session().await.unwrap();
+        let mut seen = Vec::new();
+        let truncated = session
+            .scan_unconfigured_job_rows_by_namespace("unconf-dup", 1, |priority, row| {
+                seen.push((priority, row.id));
+                Ok(())
+            })
+            .await
+            .unwrap();
+        session.commit().await.unwrap();
+
+        assert!(truncated, "two rows with limit=1 must report truncated");
+        assert_eq!(
+            seen,
+            vec![(0, "job-dup".to_owned())],
+            "duplicate state key must sort at priority 0 ahead of newer terminal row"
+        );
+        store.close().await;
     }
 }
