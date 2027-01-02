@@ -5123,15 +5123,14 @@ async fn formal_dependency_memory_skill_dep_in_use_zero_skill_and_invalid_snapsh
         register_improver_patch_cmd(&dispatcher, &admin, &ImproverPatch::default()).await;
     let grant_clean = grant_sources_cmd(&dispatcher, &admin, &["S1"]).await;
 
-    // Install 3 profiles whose skill `dependencies` each point to one of the 3
-    // service-fact sources (while `source_selection_ref` selects clean `"S1"`).
-    let install_dep_profile = |prof_name: &str, ctl_name: &str, dep_id: &str| {
+    // Install profiles whose skill `dependencies` point to the service-fact
+    // sources (while `source_selection_ref` selects clean `"S1"`).
+    let install_dep_profile = |prof_name: &str, ctl_name: &str, dep_ids: Vec<String>| {
         let store = store.clone();
         let admin = admin.clone();
         let dispatcher = ManagementDispatcher::new(store.clone(), vec![admin.clone()]).unwrap();
         let prof_name = prof_name.to_owned();
         let ctl_name = ctl_name.to_owned();
-        let dep_id = dep_id.to_owned();
         Box::pin(async move {
             let env_digest = hash(format!("fdm-env-{prof_name}").as_bytes());
             let mut fx = trusted_compiler_inputs::inputs(
@@ -5142,7 +5141,7 @@ async fn formal_dependency_memory_skill_dep_in_use_zero_skill_and_invalid_snapsh
                     applicability: "a".into(),
                     counterexample: "c".into(),
                     required_capabilities: vec![],
-                    dependencies: vec![dep_id],
+                    dependencies: dep_ids,
                 },
                 Strategy::default(),
                 HostCapabilities {
@@ -5188,32 +5187,32 @@ async fn formal_dependency_memory_skill_dep_in_use_zero_skill_and_invalid_snapsh
     };
 
     let (zero_fx, zero_tpl_ref) =
-        install_dep_profile("prof-fdm-zero", "ctl-fdm-zero", &svc_zero_id).await;
-    let (active_fx, active_tpl_ref) =
-        install_dep_profile("prof-fdm-active", "ctl-fdm-active", &svc_active_id).await;
-    let (invalid_fx, invalid_tpl_ref) =
-        install_dep_profile("prof-fdm-invalid", "ctl-fdm-invalid", &svc_invalid_id).await;
-    // Mixed profile whose `empty_root` carries BOTH a physical edge to the
-    // invalid-snapshot service run (`"artifact"`, visited first in formal
-    // closure -> `ServiceRunSnapshotInvalid`) and a skill dependency on the
-    // active-release service-fact `"run"` (`svc_active_id`). The
-    // `OptimizationStep` fallback on `ServiceRunSnapshotInvalid` must still
-    // run `check_step_in_use_content_typed` and refuse with `409 trace_content_in_use`.
-    let (mixed_fx, mixed_tpl_ref) =
-        install_dep_profile("prof-fdm-mixed", "ctl-fdm-mixed", &svc_active_id).await;
-    {
-        let mut s = store.session().await.unwrap();
-        s.put_edge(
-            &admin,
-            "artifact",
-            &mixed_fx.root.id,
-            "artifact",
-            &invalid_run_id,
-        )
-        .await
-        .unwrap();
-        s.commit().await.unwrap();
-    }
+        install_dep_profile("prof-fdm-zero", "ctl-fdm-zero", vec![svc_zero_id.clone()]).await;
+    let (active_fx, active_tpl_ref) = install_dep_profile(
+        "prof-fdm-active",
+        "ctl-fdm-active",
+        vec![svc_active_id.clone()],
+    )
+    .await;
+    let (invalid_fx, invalid_tpl_ref) = install_dep_profile(
+        "prof-fdm-invalid",
+        "ctl-fdm-invalid",
+        vec![svc_invalid_id.clone()],
+    )
+    .await;
+    // Mixed profile whose skill `dependencies` contain BOTH `svc_active_id`
+    // (`"run"`, active-release service-fact source) and `invalid_run_id`
+    // (`"artifact"`, pushed last so LIFO `read_typed_closure_typed` pops it
+    // first and returns `ServiceRunSnapshotInvalid`). The `OptimizationStep`
+    // fallback on `ServiceRunSnapshotInvalid` must still run
+    // `check_step_in_use_content_typed` on `dep_runs` and refuse with
+    // `409 trace_content_in_use`.
+    let (mixed_fx, mixed_tpl_ref) = install_dep_profile(
+        "prof-fdm-mixed",
+        "ctl-fdm-mixed",
+        vec![svc_active_id.clone(), invalid_run_id.clone()],
+    )
+    .await;
 
     // Backdate all 3 service runs BEFORE capturing the pre-archive formal closure
     // digest and compiling `zero_fx` so archiving changes only storage form
