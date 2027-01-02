@@ -33,6 +33,8 @@ const FORMAL_COMPLETE_AUDIT: &str = "complete_formal_evaluation";
 const EXTERNAL_HOST: &str = "registered_external_host";
 const AUTHORITY_V2: &str = "rsia.issued_formal_authority.v2";
 const AUTHORITY_V3: &str = "rsia.issued_formal_authority.v3";
+const ENVIRONMENT_SIGNATURE: &str = "rsia.environment_signature.v1";
+const ENVIRONMENT_SIGNATURE_ID: &str = "rsia.environment_signature_id.v1";
 /// The migration that creates the two tables.
 const PROJECTION_MIGRATION: i64 = 9;
 const OBJECT_PAGE: i64 = 64;
@@ -72,6 +74,10 @@ pub struct DigestFallback {
 pub struct BackfillReport {
     pub candidates: ProjectionCounts,
     pub reports: ProjectionCounts,
+    /// Rows scanned from `objects` during projection collection.
+    pub scanned_object_rows: u64,
+    /// Rows scanned from `audit` while resolving first-seen timestamps.
+    pub scanned_audit_rows: u64,
     /// Rows given the time their table was created: neither the record nor
     /// the audit chain has a time for them. Early stopped and invalid reports
     /// are always among them, as no audit row names them.
@@ -194,10 +200,94 @@ pub async fn backfill_projections(store: &Store) -> Result<BackfillReport> {
 /// source is gone or redacted do not count against it.
 pub async fn projections_complete(store: &Store) -> Result<bool> {
     let mut tx = store.pool.begin().await.map_err(internal)?;
-    let sources = collect(&mut tx).await?;
-    let missing = missing_rows(&mut tx, &sources).await?;
+    let complete = projections_complete_in_tx(&mut tx).await?;
     tx.rollback().await.map_err(internal)?;
+    Ok(complete)
+}
+
+pub(crate) async fn projections_complete_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+) -> Result<bool> {
+    let sources = collect(tx).await?;
+    let missing = missing_rows(tx, &sources).await?;
     Ok(missing == 0)
+}
+
+pub(crate) async fn stale_revoked_projections_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+) -> Result<Vec<(bool, Key)>> {
+    let sources = collect(tx).await?;
+    let mut stale = Vec::new();
+    let rows: Vec<Key> = sqlx::query_as(
+        "SELECT namespace,candidate_id FROM view_candidate_index WHERE state<>'revoked'",
+    )
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(internal)?;
+    for key in rows {
+        let roots = [
+            ("artifact".into(), key.1.clone()),
+            ("candidate".into(), key.1.clone()),
+        ];
+        if sources.candidates.get(&key).is_some_and(|c| c.revoked)
+            || upstream_revoked(tx, &key.0, &roots).await?
+        {
+            stale.push((true, key));
+        }
+    }
+    let rows: Vec<Key> =
+        sqlx::query_as("SELECT namespace,report_id FROM view_report_index WHERE state<>'revoked'")
+            .fetch_all(&mut **tx)
+            .await
+            .map_err(internal)?;
+    for key in rows {
+        let mut roots = vec![
+            ("artifact".into(), key.1.clone()),
+            (
+                "artifact".into(),
+                format!("e05-{}", fingerprint(&(FORMAL_KIND, &key.1))?),
+            ),
+        ];
+        if let Some(report) = sources.reports.get(&key)
+            && !roots.iter().any(|(_, id)| id == &report.physical_id)
+        {
+            roots.push(("artifact".into(), report.physical_id.clone()));
+        }
+        if sources.reports.get(&key).is_some_and(|r| r.revoked)
+            || upstream_revoked(tx, &key.0, &roots).await?
+        {
+            stale.push((false, key));
+        }
+    }
+    Ok(stale)
+}
+
+/// Sets the rows whose source is revoked to `revoked`, 500 to a transaction,
+/// and returns how many there were; with `write` false it only counts them. A
+/// revoked source is what the backfill takes for one, and also, since a
+/// cleared record no longer names its own sources, its redaction.
+pub(crate) async fn revoke_projections(store: &Store, write: bool) -> Result<u64> {
+    let mut tx = store.pool.begin().await.map_err(internal)?;
+    let stale = stale_revoked_projections_in_tx(&mut tx).await?;
+    tx.rollback().await.map_err(internal)?;
+    if write {
+        for page in stale.chunks(500) {
+            let mut tx = store
+                .pool
+                .begin_with("BEGIN IMMEDIATE")
+                .await
+                .map_err(internal)?;
+            for (is_candidate, (namespace, id)) in page {
+                if *is_candidate {
+                    mark_candidate_projection_revoked(&mut tx, namespace, id).await?;
+                } else {
+                    mark_report_projection_revoked(&mut tx, namespace, id).await?;
+                }
+            }
+            tx.commit().await.map_err(internal)?;
+        }
+    }
+    Ok(stale.len() as u64)
 }
 
 /// (namespace, candidate id or report id)
@@ -228,10 +318,21 @@ struct FormalReport {
     audit_seq: Option<i64>,
 }
 
+struct ReportEnvironmentSignature {
+    physical_id: String,
+    subject_digest: String,
+    grader_isolation: Option<String>,
+    applicable_config_json: String,
+    model_unverified: bool,
+    created_at_ms: i64,
+    revoked: bool,
+}
+
 #[derive(Default)]
 struct Sources {
     candidates: BTreeMap<Key, Candidate>,
     reports: BTreeMap<Key, FormalReport>,
+    environment_signatures: BTreeMap<Key, ReportEnvironmentSignature>,
     /// Release states, by candidate.
     releases: BTreeMap<Key, Vec<String>>,
     /// Ticket (by report id) to the candidate it names.
@@ -239,6 +340,8 @@ struct Sources {
     skipped_candidates: BTreeSet<Key>,
     skipped_reports: BTreeSet<Key>,
     unknown_versions: BTreeMap<String, u64>,
+    scanned_object_rows: u64,
+    scanned_audit_rows: u64,
 }
 
 impl Sources {
@@ -251,6 +354,8 @@ impl Sources {
         BackfillReport {
             candidates: count(self.candidates.len(), self.skipped_candidates.len()),
             reports: count(self.reports.len(), self.skipped_reports.len()),
+            scanned_object_rows: self.scanned_object_rows,
+            scanned_audit_rows: self.scanned_audit_rows,
             untimed: Vec::new(),
             report_only_digests: Vec::new(),
             unknown_candidate_versions: self.unknown_versions.clone(),
@@ -616,6 +721,75 @@ fn unknown_candidate(sources: &mut Sources, key: Key, version: &str) {
     }
 }
 
+fn parse_environment_signature(
+    id: &str,
+    body: &str,
+) -> Option<(String, ReportEnvironmentSignature)> {
+    let value: Value = serde_json::from_str(body).ok()?;
+    let map = value.as_object()?;
+    if map.get("schema_version").and_then(Value::as_str) != Some(ENVIRONMENT_SIGNATURE) {
+        return None;
+    }
+    let stored_id = map.get("id").and_then(Value::as_str)?;
+    let created_at_ms = map.get("created_at_ms").and_then(Value::as_i64)?;
+    if created_at_ms <= 0 {
+        return None;
+    }
+    let subject = map.get("subject").and_then(Value::as_object)?;
+    if subject.get("kind").and_then(Value::as_str) != Some("formal_report") {
+        return None;
+    }
+    let report_id = subject.get("id").and_then(Value::as_str)?;
+    if report_id.is_empty() {
+        return None;
+    }
+    let subject_digest = subject.get("digest").and_then(Value::as_str)?;
+    validate_hex64(subject_digest, "subject.digest").ok()?;
+    let expected_preimage = serde_json::json!({
+        "schema": ENVIRONMENT_SIGNATURE_ID,
+        "subject_kind": "formal_report",
+        "subject_id": report_id,
+    });
+    let expected_full = canonical_fingerprint(&expected_preimage).ok()?;
+    let expected_id = format!("envsig-{}", &expected_full[..32]);
+    if stored_id != id || id != expected_id {
+        return None;
+    }
+    let host_class = map.get("host_class")?.clone();
+    let host_model = map.get("host_model").and_then(Value::as_str)?;
+    let exec_profile_digest = map.get("execution_profile_sha256")?.clone();
+    let routing_policy_digest = map.get("routing_policy_digest")?.clone();
+    let grader_isolation = match map.get("grader_isolation") {
+        Some(Value::String(s)) if s == "distinct_uid" => Some(s.clone()),
+        _ => return None,
+    };
+    let mut stripped = map.clone();
+    stripped.remove("id");
+    stripped.remove("subject");
+    stripped.remove("created_at_ms");
+    let environment_signature_digest = canonical_fingerprint(&Value::Object(stripped)).ok()?;
+    let applicable_config = serde_json::json!({
+        "host_class": host_class,
+        "host_model": host_model,
+        "exec_profile_digest": exec_profile_digest,
+        "routing_policy_digest": routing_policy_digest,
+        "environment_signature_digest": environment_signature_digest,
+    });
+    let applicable_config_json = serde_json::to_string(&applicable_config).ok()?;
+    Some((
+        report_id.to_owned(),
+        ReportEnvironmentSignature {
+            physical_id: id.to_owned(),
+            subject_digest: subject_digest.to_owned(),
+            grader_isolation,
+            applicable_config_json,
+            model_unverified: host_model == "unknown",
+            created_at_ms,
+            revoked: false,
+        },
+    ))
+}
+
 fn classify(sources: &mut Sources, namespace: String, kind: &str, id: String, body: &str) {
     let Ok(value) = serde_json::from_str::<Value>(body) else {
         return;
@@ -680,6 +854,13 @@ fn classify(sources: &mut Sources, namespace: String, kind: &str, id: String, bo
                 }
             }
         }
+        ("artifact", ENVIRONMENT_SIGNATURE) => {
+            if let Some((report_id, signature)) = parse_environment_signature(&id, body) {
+                sources
+                    .environment_signatures
+                    .insert((namespace, report_id), signature);
+            }
+        }
         ("artifact" | "candidate", REDACTED_SCHEMA) => match value["original_schema"].as_str() {
             Some(CANDIDATE_V1 | CANDIDATE_V2) => {
                 sources.skipped_candidates.insert(key);
@@ -713,7 +894,7 @@ async fn collect(tx: &mut Transaction<'_, Sqlite>) -> Result<Sources> {
             "SELECT namespace,kind,id,body FROM objects
              WHERE (namespace,kind,id)>(?,?,?)
                AND kind IN ('artifact','candidate','release')
-               AND (json_extract(body,'$.schema_version') IN (?,?,?,?,?)
+               AND (json_extract(body,'$.schema_version') IN (?,?,?,?,?,?)
                  OR instr(json_extract(body,'$.schema_version'),?)=1)
              ORDER BY namespace,kind,id LIMIT ?",
         )
@@ -725,6 +906,7 @@ async fn collect(tx: &mut Transaction<'_, Sqlite>) -> Result<Sources> {
         .bind(ENVELOPE)
         .bind(RELEASE)
         .bind(REDACTED_SCHEMA)
+        .bind(ENVIRONMENT_SIGNATURE)
         .bind(CANDIDATE_PREFIX)
         .bind(OBJECT_PAGE)
         .fetch_all(&mut **tx)
@@ -734,6 +916,7 @@ async fn collect(tx: &mut Transaction<'_, Sqlite>) -> Result<Sources> {
             break;
         }
         for row in rows {
+            sources.scanned_object_rows += 1;
             let namespace: String = row.try_get("namespace").map_err(internal)?;
             let kind: String = row.try_get("kind").map_err(internal)?;
             let id: String = row.try_get("id").map_err(internal)?;
@@ -802,6 +985,10 @@ async fn mark_revoked(tx: &mut Transaction<'_, Sqlite>, sources: &mut Sources) -
             report.revoked = true;
         }
     }
+    for ((namespace, _), signature) in &mut sources.environment_signatures {
+        let roots = [("artifact".into(), signature.physical_id.clone())];
+        signature.revoked = upstream_revoked(tx, namespace, &roots).await?;
+    }
     Ok(())
 }
 
@@ -835,6 +1022,7 @@ async fn read_audit_times(tx: &mut Transaction<'_, Sqlite>, sources: &mut Source
             return Ok(());
         }
         for row in rows {
+            sources.scanned_audit_rows += 1;
             after = row.try_get("seq").map_err(internal)?;
             let namespace: String = row.try_get("namespace").map_err(internal)?;
             let operation: Option<String> = row.try_get("operation").map_err(internal)?;
@@ -1098,12 +1286,20 @@ async fn insert_reports(
             &key.0,
         )
         .await?;
-        // Stored records carry no environment signature, grader isolation or
-        // model flag: the config is JSON null and the rest keep their defaults.
+        let env_sig = sources
+            .environment_signatures
+            .get(key)
+            .filter(|sig| !sig.revoked && sig.subject_digest == formal.digest);
+        let grader_isolation = env_sig.and_then(|sig| sig.grader_isolation.as_deref());
+        let applicable_config_json =
+            env_sig.map_or("null", |sig| sig.applicable_config_json.as_str());
+        let model_unverified = i64::from(env_sig.is_some_and(|sig| sig.model_unverified));
+        let created_at_ms =
+            env_sig.map_or_else(|| time.saturating_mul(1000), |sig| sig.created_at_ms);
         sqlx::query(
             "INSERT INTO view_report_index(namespace,seq,report_id,report_digest,record_kind,
-             report_kind,verdict,applicable_config_json,state,created_at_ms)
-             VALUES(?,?,?,?,?,'formal',?,'null',?,?)",
+             report_kind,verdict,grader_isolation,applicable_config_json,model_unverified,state,created_at_ms)
+             VALUES(?,?,?,?,?,'formal',?,?,?,?,?,?)",
         )
         .bind(&key.0)
         .bind(seq)
@@ -1111,8 +1307,11 @@ async fn insert_reports(
         .bind(&formal.digest)
         .bind(FORMAL_KIND)
         .bind(formal.verdict)
+        .bind(grader_isolation)
+        .bind(applicable_config_json)
+        .bind(model_unverified)
         .bind(if formal.revoked { "revoked" } else { "active" })
-        .bind(time.saturating_mul(1000))
+        .bind(created_at_ms)
         .execute(&mut **tx)
         .await
         .map_err(internal)?;
@@ -1324,6 +1523,31 @@ impl Session {
         ctx: &Context,
         input: &ReportProjectionInput<'_>,
     ) -> Result<()> {
+        self.project_report_recorded_inner(ctx, input, None).await
+    }
+
+    /// Projects a report with a caller-supplied transaction timestamp in
+    /// milliseconds so a report row and its companion environment signature
+    /// written inside the same transaction record the exact same clock sample.
+    pub async fn project_report_recorded_at(
+        &mut self,
+        ctx: &Context,
+        input: &ReportProjectionInput<'_>,
+        created_at_ms: i64,
+    ) -> Result<()> {
+        if created_at_ms <= 0 {
+            return Err(Error::Invalid("created_at_ms must be positive".into()));
+        }
+        self.project_report_recorded_inner(ctx, input, Some(created_at_ms))
+            .await
+    }
+
+    async fn project_report_recorded_inner(
+        &mut self,
+        ctx: &Context,
+        input: &ReportProjectionInput<'_>,
+        explicit_created_at_ms: Option<i64>,
+    ) -> Result<()> {
         identifier(ctx.namespace())?;
         identifier(input.report_id)?;
         validate_hex64(input.report_digest, "report_digest")?;
@@ -1381,7 +1605,10 @@ impl Session {
         .fetch_one(&mut *self.tx)
         .await
         .map_err(internal)?;
-        let created_at_ms = self.now_millis()?;
+        let created_at_ms = match explicit_created_at_ms {
+            Some(ts) => ts,
+            None => self.now_millis()?,
+        };
         sqlx::query(
             "INSERT INTO view_report_index(namespace,seq,report_id,report_digest,record_kind,
              report_kind,verdict,grader_isolation,applicable_config_json,model_unverified,

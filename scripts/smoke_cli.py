@@ -135,13 +135,23 @@ def replay_run_request(request_key: str, pool_digest: str) -> dict[str, Any]:
     }
 
 
+SMOKE_KEYCHAIN_NAMESPACE = f"rsia-smoke-ns-{os.getpid()}-{time.time_ns()}"
+
+
 def cli_manage(
     binary: Path, base: str, operation: str, *extra: str
 ) -> subprocess.CompletedProcess[str]:
+    env = credential_environment(RSIA_MANAGEMENT_TOKEN=ADMIN_TOKEN)
+    env.pop("DBUS_SESSION_BUS_ADDRESS", None)
+    env.pop("XDG_RUNTIME_DIR", None)
+    args = [str(binary), "manage", operation, "--url", base]
+    if "--namespace" not in extra:
+        args.extend(["--namespace", SMOKE_KEYCHAIN_NAMESPACE])
+    args.extend(extra)
     return run_process(
-        [str(binary), "manage", operation, "--url", base, *extra],
+        args,
         capture_output=True, text=True, timeout=5,
-        env=credential_environment(RSIA_MANAGEMENT_TOKEN=ADMIN_TOKEN),
+        env=env,
     )
 
 
@@ -174,6 +184,9 @@ def free_port() -> int:
     return 30000 + (os.getpid() % 20000)
 
 
+_LOOPBACK_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
 def http_post(
     base: str,
     path: str,
@@ -192,7 +205,7 @@ def http_post(
         method="POST",
     )
     try:
-        with urllib.request.urlopen(request, timeout=3) as response:
+        with _LOOPBACK_OPENER.open(request, timeout=3) as response:
             return response.status, json.loads(response.read())
     except urllib.error.HTTPError as error:
         return error.code, json.loads(error.read())
@@ -211,7 +224,7 @@ def http_post_raw(
         method="POST",
     )
     try:
-        with urllib.request.urlopen(request, timeout=3) as response:
+        with _LOOPBACK_OPENER.open(request, timeout=3) as response:
             return response.status, json.loads(response.read())
     except urllib.error.HTTPError as error:
         return error.code, json.loads(error.read())
@@ -835,7 +848,7 @@ def restore_inputs(base: Path, source: Path) -> tuple[Path, Path, Path]:
         ]
     manifest = json.dumps(
         {
-            "schema_version": "rsia.backup.v2",
+            "schema_version": "rsia.backup.v3",
             "complete": True,
             "database": {
                 "path": "rsia.sqlite3",
@@ -873,8 +886,10 @@ def restore_inputs(base: Path, source: Path) -> tuple[Path, Path, Path]:
     return live, backup, delta
 
 
-def restore_into(base: Path, name: str, live: Path, backup: Path, delta: Path) -> Path:
-    """Run the real restore script; returns the new data directory."""
+def restore_into(
+    base: Path, name: str, live: Path, backup: Path, delta: Path, binary: Path
+) -> Path:
+    """Run the real restore script with `rsia restore-scrub`; returns the new data directory."""
     destination = base / name
     restored = run_process(
         [
@@ -884,6 +899,7 @@ def restore_into(base: Path, name: str, live: Path, backup: Path, delta: Path) -
             "--dest", str(destination),
             "--revoke-delta", str(delta),
             "--trusted-revocations-db", str(live),
+            "--rsia-bin", str(binary),
         ],
         capture_output=True, text=True, timeout=60,
     )
@@ -917,9 +933,9 @@ def smoke_restore_admission(binary: Path, root: Path) -> None:
     base.mkdir(mode=0o700)
     base = base.resolve()  # restore_backup.py refuses symlinks in a supplied path
     live, backup, delta = restore_inputs(base, source)
-    serve_dir = restore_into(base, "restored-serve", live, backup, delta)
-    mcp_dir = restore_into(base, "restored-mcp", live, backup, delta)
-    stale_dir = restore_into(base, "restored-stale", live, backup, delta)
+    serve_dir = restore_into(base, "restored-serve", live, backup, delta, binary)
+    mcp_dir = restore_into(base, "restored-mcp", live, backup, delta, binary)
+    stale_dir = restore_into(base, "restored-stale", live, backup, delta, binary)
     port = free_port() + 3
     url = f"http://127.0.0.1:{port}"
 
@@ -1432,11 +1448,14 @@ def main(argv: list[str]) -> int:
             print("CLI help exposed an environment token", file=sys.stderr)
             return 1
     unusual_operation = 'unknown"\noperation'
+    unusual_env = credential_environment(RSIA_MANAGEMENT_TOKEN=ADMIN_TOKEN)
+    unusual_env.pop("DBUS_SESSION_BUS_ADDRESS", None)
+    unusual_env.pop("XDG_RUNTIME_DIR", None)
     unusual = run_process(
-        [str(binary), "manage", unusual_operation],
+        [str(binary), "manage", unusual_operation, "--namespace", SMOKE_KEYCHAIN_NAMESPACE],
         capture_output=True,
         text=True,
-        env=credential_environment(RSIA_MANAGEMENT_TOKEN=ADMIN_TOKEN),
+        env=unusual_env,
     )
     try:
         unusual_json = json.loads(unusual.stderr.splitlines()[0])

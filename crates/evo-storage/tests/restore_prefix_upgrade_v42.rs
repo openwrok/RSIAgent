@@ -18,9 +18,9 @@
 use evo_core::{Context, Error, Role, hash};
 use evo_storage::Store;
 use evo_storage::lifecycle::{
-    BACKUP_SCHEMA, BackupFileEntry, BackupManifest, BackupMigrationEntry, BackupWatermarkEntry,
-    CleanupState, ControlPlaneFacts, LifecycleStore, RevokeTombstone, TypedObjectRef,
-    parse_strict_json, read_control_plane_facts,
+    BACKUP_SCHEMA, BACKUP_SCHEMA_V2, BackupFileEntry, BackupManifest, BackupMigrationEntry,
+    BackupWatermarkEntry, CleanupState, ControlPlaneFacts, LifecycleStore, RevokeTombstone,
+    TypedObjectRef, parse_strict_json, read_control_plane_facts,
 };
 use serde_json::{Value, json};
 use sqlx::{Connection, Row, SqliteConnection, migrate::Migrator, sqlite::SqliteConnectOptions};
@@ -460,7 +460,7 @@ impl Scenario {
             .unwrap();
         connection.close().await.unwrap();
         let mut connection = connect(&database, false).await;
-        let migrations = sqlx::query(
+        let migrations: Vec<BackupMigrationEntry> = sqlx::query(
             "SELECT version,description,checksum,success FROM _sqlx_migrations ORDER BY version",
         )
         .fetch_all(&mut connection)
@@ -504,8 +504,13 @@ impl Scenario {
             BLOB,
         );
         let bytes = std::fs::read(database).unwrap();
+        let schema_version = if migrations.iter().any(|entry| entry.version >= 9) {
+            BACKUP_SCHEMA
+        } else {
+            BACKUP_SCHEMA_V2
+        };
         let manifest = BackupManifest {
-            schema_version: BACKUP_SCHEMA.into(),
+            schema_version: schema_version.into(),
             complete: true,
             database: BackupFileEntry {
                 path: "rsia.sqlite3".into(),
@@ -590,6 +595,7 @@ impl Scenario {
             .arg(delta)
             .arg("--trusted-revocations-db")
             .arg(anchor)
+            .arg("--defer-scrub")
             .output()
             .unwrap();
         (dest, output)
@@ -617,10 +623,17 @@ fn assert_restored(output: &Output, events: usize, applied: &str) {
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(0), "{stdout} {stderr}");
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 2, "{stdout}");
     assert_eq!(
-        stdout,
-        format!("RESTORE_OK events={events} migrations_applied={applied}\n"),
+        lines[0],
+        format!("RESTORE_OK events={events} migrations_applied={applied}"),
         "{stderr}"
+    );
+    assert!(
+        lines[1].starts_with("SCRUB_DEFERRED ")
+            && lines[1].contains("rsia restore-scrub --data-dir "),
+        "{stdout}"
     );
     assert!(stderr.is_empty(), "{stderr}");
 }
@@ -629,7 +642,11 @@ fn assert_restored(output: &Output, events: usize, applied: &str) {
 /// receipt has exactly the v2 fields, and the data directory's control-plane
 /// facts, read without `Store::open` and on the exact compiled migration set,
 /// equal the anchor's and the receipt's watermarks.
-async fn assert_gate_facts_admit(restored: &Path, anchor: &Path) -> ControlPlaneFacts {
+async fn assert_gate_facts_admit(
+    restored: &Path,
+    anchor: &Path,
+    expected_upgraded_from: Option<&str>,
+) -> ControlPlaneFacts {
     let receipt_bytes = std::fs::read(restored.join("restore.json")).unwrap();
     let receipt = parse_strict_json(std::str::from_utf8(&receipt_bytes).unwrap()).unwrap();
     let mut keys: Vec<&str> = receipt
@@ -639,7 +656,13 @@ async fn assert_gate_facts_admit(restored: &Path, anchor: &Path) -> ControlPlane
         .map(String::as_str)
         .collect();
     keys.sort_unstable();
-    assert_eq!(keys, RECEIPT_KEYS);
+    let mut expected_keys = RECEIPT_KEYS.to_vec();
+    if let Some(upgraded_from) = expected_upgraded_from {
+        expected_keys.push("upgraded_from");
+        expected_keys.sort_unstable();
+        assert_eq!(receipt["upgraded_from"], upgraded_from);
+    }
+    assert_eq!(keys, expected_keys);
     let mut anchor_keys: Vec<&str> = receipt["trusted_anchor"]
         .as_object()
         .unwrap()
@@ -716,7 +739,7 @@ fn assert_seeded_facts(facts: &ControlPlaneFacts) {
     );
 }
 
-fn migrations_record(restored: &Path) -> Value {
+fn migrations_record(restored: &Path, expected_upgraded_from: Option<&str>) -> Value {
     let text = std::fs::read_to_string(restored.join("restore.migrations.json")).unwrap();
     assert!(text.ends_with('\n'));
     let value = parse_strict_json(&text).unwrap();
@@ -727,12 +750,17 @@ fn migrations_record(restored: &Path) -> Value {
         .map(String::as_str)
         .collect();
     keys.sort_unstable();
-    assert_eq!(
-        keys,
-        ["applied", "current_versions", "schema", "source_versions"]
-    );
+    let mut expected_keys = vec!["applied", "current_versions", "schema", "source_versions"];
+    let mut ordered_keys = vec!["schema", "source_versions", "applied", "current_versions"];
+    if let Some(upgraded_from) = expected_upgraded_from {
+        expected_keys.push("upgraded_from");
+        expected_keys.sort_unstable();
+        ordered_keys.push("upgraded_from");
+        assert_eq!(value["upgraded_from"], upgraded_from);
+    }
+    assert_eq!(keys, expected_keys);
     // on disk the fields follow the documented order
-    let positions: Vec<usize> = ["schema", "source_versions", "applied", "current_versions"]
+    let positions: Vec<usize> = ordered_keys
         .iter()
         .map(|key| text.find(&format!("\"{key}\":")).unwrap())
         .collect();
@@ -793,7 +821,7 @@ async fn upgrade_matches_store_open(versions: &[i64], applied: &[i64]) {
         std::fs::read(restored.join(format!("blobs/legacy-a/{}", hash(BLOB)))).unwrap(),
         BLOB
     );
-    let record = migrations_record(&restored);
+    let record = migrations_record(&restored, Some(BACKUP_SCHEMA_V2));
     assert_eq!(
         record,
         json!({
@@ -804,6 +832,7 @@ async fn upgrade_matches_store_open(versions: &[i64], applied: &[i64]) {
                 .map(|version| json!({"version": version, "checksum_sha384": checksum_hex(*version)}))
                 .collect::<Vec<_>>(),
             "current_versions": CURRENT_VERSIONS,
+            "upgraded_from": BACKUP_SCHEMA_V2,
         })
     );
 
@@ -845,15 +874,21 @@ async fn upgrade_matches_store_open(versions: &[i64], applied: &[i64]) {
     }
 
     // The restored directory passes what the startup gate reads.
-    let facts = assert_gate_facts_admit(&restored, &anchor).await;
+    let facts = assert_gate_facts_admit(&restored, &anchor, Some(BACKUP_SCHEMA_V2)).await;
     assert_seeded_facts(&facts);
     assert_eq!(
         read_control_plane_facts(&restored_db).await.unwrap(),
         read_control_plane_facts(&reference).await.unwrap()
     );
-    // And the product opens it without migrating anything further.
+    // Pending-scrub marker blocks `Store::open`; the scrub opener (`open_for_restore_scrub`)
+    // runs the same `sqlx::migrate!` ledger check and migrates nothing further.
+    assert!(Store::open(&restored_db).await.is_err());
     let before = image(&restored_db).await;
-    Store::open(&restored_db).await.unwrap().close().await;
+    Store::open_for_restore_scrub(&restored_db)
+        .await
+        .unwrap()
+        .close()
+        .await;
     assert_eq!(image(&restored_db).await, before);
 }
 
@@ -865,6 +900,11 @@ async fn a_backup_on_0001_to_0006_is_upgraded_exactly_like_store_open() {
 #[tokio::test]
 async fn a_backup_on_0001_to_0007_is_upgraded_exactly_like_store_open() {
     upgrade_matches_store_open(&[1, 2, 4, 5, 6, 7], &[8, 9, 10]).await;
+}
+
+#[tokio::test]
+async fn a_backup_on_0001_to_0008_is_upgraded_exactly_like_store_open() {
+    upgrade_matches_store_open(&[1, 2, 4, 5, 6, 7, 8], &[9, 10]).await;
 }
 
 #[tokio::test]
@@ -925,19 +965,20 @@ async fn a_0005_backup_replays_a_revocation_made_after_the_binary_upgrade() {
     );
     let (restored, output) = scenario.restore(&backup, &anchor, &delta, "restored");
     assert_restored(&output, 1, "6,7,8,9,10");
-    let record = migrations_record(&restored);
+    let record = migrations_record(&restored, Some(BACKUP_SCHEMA_V2));
     assert_eq!(record["source_versions"], json!(versions));
     assert_eq!(record["current_versions"], json!(CURRENT_VERSIONS));
     let restored_db = restored.join("rsia.sqlite3");
     assert_ledger_is_the_compiled_set(&restored_db).await;
-    let facts = assert_gate_facts_admit(&restored, &anchor).await;
+    let facts = assert_gate_facts_admit(&restored, &anchor, Some(BACKUP_SCHEMA_V2)).await;
     assert_seeded_facts(&facts);
     assert_eq!(
         facts.tombstones[&("legacy-a".to_owned(), "run-1".to_owned())]["watermark_seq"],
         json!(base.seq + 1)
     );
 
-    let restored_store = Store::open(&restored_db).await.unwrap();
+    assert!(Store::open(&restored_db).await.is_err());
+    let restored_store = Store::open_for_restore_scrub(&restored_db).await.unwrap();
     let mut session = restored_store.session().await.unwrap();
     let replayed: RevokeTombstone = session.need(&context, "tombstone", "run-1").await.unwrap();
     assert_eq!(replayed.watermark_digest, revoked.watermark_digest);
@@ -1013,7 +1054,7 @@ async fn a_current_backup_applies_nothing_and_writes_no_migration_record() {
         .collect();
     names.sort();
     assert_eq!(names, ["restore.json", "rsia.sqlite3"]);
-    assert_gate_facts_admit(&restored, &live).await;
+    assert_gate_facts_admit(&restored, &live, None).await;
 }
 
 #[tokio::test]
@@ -1144,7 +1185,42 @@ async fn every_other_migration_ledger_is_still_isolated() {
     );
     let (restored, output) = prefix.restore(&backup, &anchor, &delta, "restored-valid");
     assert_restored(&output, 0, "7,8,9,10");
-    assert_gate_facts_admit(&restored, &anchor).await;
+    assert_gate_facts_admit(&restored, &anchor, Some(BACKUP_SCHEMA_V2)).await;
+
+    // Schema-version / migration-set mismatches are isolated.
+    let v2_with_phase2 = current
+        .backup("v2-with-phase2", None, |manifest| {
+            manifest["schema_version"] = json!(BACKUP_SCHEMA_V2);
+        })
+        .await;
+    let delta = current.delta(&v2_with_phase2, "v2-with-phase2-delta", None);
+    let (dest, output) =
+        current.restore(&v2_with_phase2, &anchor, &delta, "restored-v2-with-phase2");
+    current.assert_isolated(
+        &dest,
+        &output,
+        "rsia.backup.v2 backup cannot carry migration 0009 or later",
+    );
+
+    let phase1_eight = Scenario::new(&[1, 2, 4, 5, 6, 7, 8]).await;
+    let phase1_anchor = phase1_eight.copy(&phase1_eight.history, "live", true).await;
+    let v3_without_phase2 = phase1_eight
+        .backup("v3-without-phase2", None, |manifest| {
+            manifest["schema_version"] = json!(BACKUP_SCHEMA);
+        })
+        .await;
+    let delta = phase1_eight.delta(&v3_without_phase2, "v3-without-phase2-delta", None);
+    let (dest, output) = phase1_eight.restore(
+        &v3_without_phase2,
+        &phase1_anchor,
+        &delta,
+        "restored-v3-without-phase2",
+    );
+    phase1_eight.assert_isolated(
+        &dest,
+        &output,
+        "rsia.backup.v3 backup requires migration 0009 or later",
+    );
 
     // A migration that cannot apply to the copy isolates the restore, and the
     // Rust migrator refuses the same database.
@@ -1169,4 +1245,112 @@ async fn every_other_migration_ledger_is_still_isolated() {
             panic!("Store::open applied 0007 over a conflicting table");
         }
     }
+}
+
+#[tokio::test]
+async fn v2_phase1_upgrade_restores_empty_memory_and_routing_tables_and_scrub_backfills() {
+    let scenario = Scenario::new(&[1, 2, 4, 5, 6, 7, 8]).await;
+    // Remove the synthetic un-schemed pending cleanup job from the generic seed
+    // and add a real projectable Phase-1 release candidate so restore_scrub
+    // exercises genuine projection backfill after a v2 (0001..0008) upgrade.
+    let mut hist = connect(&scenario.history, false).await;
+    sqlx::raw_sql("DELETE FROM revoke_cleanup_events; DELETE FROM revoke_cleanup_frontier; DELETE FROM revoke_cleanup_jobs;")
+        .execute(&mut hist)
+        .await
+        .unwrap();
+    let cand_body = json!({
+        "id": "cand-v2-upgrade",
+        "schema_version": "rsia.release_candidate.v2",
+        "bundle": {
+            "schema_version": "bundle",
+            "compiler_version": "compiler",
+            "profile_id": "profile",
+            "parent_digest": digest_of("parent"),
+            "baseline_digest": digest_of("baseline"),
+            "skill": {
+                "content": "cand-v2-upgrade",
+                "applicability": "",
+                "counterexample": "",
+                "required_capabilities": [],
+                "dependencies": [],
+            },
+            "improver": evo_core::Strategy::default(),
+            "origins": [],
+            "digest": digest_of("cand-v2-upgrade"),
+        },
+        "bundle_digest": digest_of("cand-v2-upgrade"),
+        "environment_digest": digest_of("env"),
+        "profile_id": "profile",
+        "parent_digest": digest_of("parent"),
+        "proposer_actor": "worker",
+        "sources": [{"kind": "run", "id": "run-1", "content_digest": digest_of("run-1")}],
+        "revoke_watermark": 3,
+    })
+    .to_string();
+    sqlx::query(
+        "INSERT INTO objects(namespace,kind,id,owner,body,revision) VALUES('legacy-a','artifact','cand-v2-upgrade','worker',?,1)",
+    )
+    .bind(&cand_body)
+    .execute(&mut hist)
+    .await
+    .unwrap();
+    hist.close().await.unwrap();
+
+    let backup = scenario.backup("backup-v2", None, |_| {}).await;
+    let manifest: BackupManifest =
+        serde_json::from_slice(&std::fs::read(backup.join("backup-manifest.json")).unwrap())
+            .unwrap();
+    assert_eq!(manifest.schema_version, BACKUP_SCHEMA_V2);
+    let anchor = scenario.copy(&scenario.history, "live", true).await;
+    let delta = scenario.delta(&backup, "delta", None);
+    let (restored, output) = scenario.restore(&backup, &anchor, &delta, "restored-v2");
+    assert_restored(&output, 0, "9,10");
+    let facts = assert_gate_facts_admit(&restored, &anchor, Some(BACKUP_SCHEMA_V2)).await;
+    assert_seeded_facts(&facts);
+
+    let restored_db = restored.join("rsia.sqlite3");
+    assert!(Store::open(&restored_db).await.is_err());
+    let store = Store::open_for_restore_scrub(&restored_db).await.unwrap();
+    let scrub = evo_storage::memory::scrub::restore_scrub(&store)
+        .await
+        .unwrap();
+    assert_eq!(scrub.projection_rows_added, 1);
+    store.close().await;
+    Store::open(&restored_db).await.unwrap().close().await;
+
+    let mut conn = connect(&restored_db, false).await;
+    let cand_rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM view_candidate_index")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(cand_rows, 1);
+    let rep_rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM view_report_index")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(rep_rows, 0);
+    for table in [
+        "memory_banks",
+        "memory_records",
+        "memory_token_postings",
+        "memory_diff_events",
+        "memory_ingests",
+        "memory_promotions",
+        "memory_snapshots",
+        "code_threads",
+        "code_rounds",
+        "memory_recall_receipts",
+        "memory_recall_receipt_items",
+        "model_routing_policies",
+        "model_routing_bindings",
+        "model_service_registrations",
+    ] {
+        let count: i64 =
+            sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT COUNT(*) FROM {table}")))
+                .fetch_one(&mut conn)
+                .await
+                .unwrap();
+        assert_eq!(count, 0, "{table} must be empty after v2 upgrade");
+    }
+    conn.close().await.unwrap();
 }

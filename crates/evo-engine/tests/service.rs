@@ -560,6 +560,12 @@ fn seed_run(id: &str) -> Run {
         status: "prepared".into(),
         source: "trusted_host_snapshot".into(),
         created_at: 1,
+        host_class: None,
+        ingress: None,
+        host_registration: None,
+        session_id: None,
+        host_model: None,
+        eval_arm_sha256: None,
     }
 }
 
@@ -590,7 +596,7 @@ async fn prepare_refuses_the_run_past_mvp_capacity_and_writes_nothing() {
     );
     session.commit().await.unwrap();
 
-    // 999 runs exist: the thousandth run is admitted.
+    // MAX_RUNS - 1 runs exist: the final run is admitted.
     let admitted = service
         .prepare_complete(
             &agent,
@@ -654,6 +660,200 @@ async fn prepare_refuses_the_run_past_mvp_capacity_and_writes_nothing() {
         .await
         .unwrap();
     assert_eq!(replay.run.id, admitted.run.id);
+}
+
+fn database_image(directory: &std::path::Path) -> serde_json::Value {
+    let script = r#"
+import hashlib, json, pathlib, sqlite3, sys
+root = pathlib.Path(sys.argv[1])
+databases = sorted(root.glob('*.sqlite3'))
+assert len(databases) == 1
+con = sqlite3.connect('file:' + str(databases[0]) + '?mode=ro', uri=True)
+tables = {}
+for (name,) in con.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"):
+    q = '"' + name.replace('"', '""') + '"'
+    h = hashlib.sha256()
+    count = 0
+    for row in con.execute('SELECT * FROM ' + q):
+        count += 1
+        h.update(repr(row).encode('utf-8'))
+        h.update(b'\n')
+    tables[name] = {'count': count, 'sha256': h.hexdigest()}
+con.close()
+files = []
+for path in sorted(root.rglob('*')):
+    rel = str(path.relative_to(root))
+    if path.is_symlink():
+        files.append([rel, 'symlink', str(path.readlink())])
+    elif path.is_dir():
+        files.append([rel, 'directory'])
+    elif not path.name.endswith('-shm'):
+        data = path.read_bytes()
+        files.append([rel, len(data), hashlib.sha256(data).hexdigest()])
+print(json.dumps({'tables': tables, 'files': files}, sort_keys=True))
+"#;
+    let output = std::process::Command::new("python3")
+        .args(["-B", "-c", script])
+        .arg(directory)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+/// plan2:AM-50, plan2:A1-13(5): on a throwaway instance pre-seeded to 9,999
+/// runs, the 10,000th new key prepares and a replayed key still succeeds at
+/// the 10,000 bound with zero additional writes.
+#[tokio::test]
+async fn run_ten_thousand_is_admitted_from_one_below() {
+    assert_eq!(MAX_RUNS, 10_000);
+    assert_eq!(evo_core::capacity::CapacityItem::Run.limit(), 10_000);
+
+    let (dir, service, _host, config) = setup().await;
+    let agent = context("agent-a", Role::Agent);
+    let admin = context("admin", Role::Admin);
+    let mut session = service.store().session().await.unwrap();
+    for index in 0..9_999u64 {
+        let id = format!("seed-run-10k-{index:05}");
+        session
+            .put(&agent, "artifact", &id, "agent-a", &seed_run(&id))
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        session
+            .capacity_used(evo_core::capacity::CapacityItem::Run)
+            .await
+            .unwrap(),
+        9_999
+    );
+    session.commit().await.unwrap();
+
+    // Run 10,000 is admitted from one below the bound.
+    let admitted = service
+        .prepare_complete(
+            &agent,
+            prepare_request("run-10000", "ten thousandth admitted run"),
+            &config,
+        )
+        .await
+        .unwrap();
+    let mut session = service.store().session().await.unwrap();
+    assert_eq!(
+        session
+            .capacity_used(evo_core::capacity::CapacityItem::Run)
+            .await
+            .unwrap(),
+        10_000
+    );
+    session.commit().await.unwrap();
+
+    let audit_at_bound = service.store().verify_audit(&admin).await.unwrap();
+    let image_at_bound = database_image(dir.path());
+
+    // Replaying an existing key at the full 10,000 bound succeeds with zero writes.
+    let replay = service
+        .prepare_complete(
+            &agent,
+            prepare_request("run-10000", "ten thousandth admitted run"),
+            &config,
+        )
+        .await
+        .unwrap();
+    assert_eq!(replay.run.id, admitted.run.id);
+    assert_eq!(replay.run.snapshot_id, admitted.run.snapshot_id);
+    assert_eq!(replay.run.created_at, admitted.run.created_at);
+    assert_eq!(
+        service.store().verify_audit(&admin).await.unwrap(),
+        audit_at_bound
+    );
+    assert_eq!(database_image(dir.path()), image_at_bound);
+    assert_eq!(service.inflight_prepare(), 0);
+}
+
+/// plan2:AM-50, plan2:A1-13(5): run 10,001 is refused with a typed conflict
+/// (`CapacityItem::Run`, mapped to HTTP 409 `conflict`) and writes nothing.
+#[tokio::test]
+async fn run_past_ten_thousand_is_refused_with_zero_writes() {
+    assert_eq!(MAX_RUNS, 10_000);
+
+    let (dir, service, _host, config) = setup().await;
+    let agent = context("agent-a", Role::Agent);
+    let other_actor = context("agent-b", Role::Agent);
+    let admin = context("admin", Role::Admin);
+    let mut session = service.store().session().await.unwrap();
+    for index in 0..9_999u64 {
+        let id = format!("seed-run-full-{index:05}");
+        session
+            .put(&agent, "artifact", &id, "agent-a", &seed_run(&id))
+            .await
+            .unwrap();
+    }
+    session.commit().await.unwrap();
+
+    // Admit the 10,000th run so the instance sits cleanly at the ceiling.
+    let tenth_thousand = service
+        .prepare_complete(
+            &agent,
+            prepare_request("run-10000", "at the ceiling"),
+            &config,
+        )
+        .await
+        .unwrap();
+    let mut session = service.store().session().await.unwrap();
+    assert_eq!(
+        session
+            .capacity_used(evo_core::capacity::CapacityItem::Run)
+            .await
+            .unwrap(),
+        10_000
+    );
+    session.commit().await.unwrap();
+
+    let audit_before = service.store().verify_audit(&admin).await.unwrap();
+    let image_before = database_image(dir.path());
+
+    // Run 10,001 is refused twice (proving no idempotency record is persisted),
+    // and another actor is also refused with zero writes.
+    for (caller, key) in [
+        (&agent, "run-10001"),
+        (&agent, "run-10001"),
+        (&other_actor, "run-10001-other-actor"),
+    ] {
+        match service
+            .prepare_complete(caller, prepare_request(key, "one run past 10000"), &config)
+            .await
+        {
+            Err(Error::Capacity(detail)) => assert_eq!(
+                (detail.item, detail.used, detail.limit, detail.delta),
+                (evo_core::capacity::CapacityItem::Run, 10_000, 10_000, 1)
+            ),
+            other => panic!("expected 10,000-run capacity conflict for {key}, got {other:?}"),
+        }
+    }
+
+    assert_eq!(database_image(dir.path()), image_before);
+    assert_eq!(
+        service.store().verify_audit(&admin).await.unwrap(),
+        audit_before
+    );
+    assert_eq!(service.inflight_prepare(), 0);
+
+    // The 10,000th run still replays cleanly after the refusals.
+    let replay = service
+        .prepare_complete(
+            &agent,
+            prepare_request("run-10000", "at the ceiling"),
+            &config,
+        )
+        .await
+        .unwrap();
+    assert_eq!(replay.run.id, tenth_thousand.run.id);
+    assert_eq!(database_image(dir.path()), image_before);
 }
 
 /// F24: the run cap is per instance, not per namespace. Runs held by another
@@ -937,6 +1137,88 @@ async fn prepare_cannot_create_a_service_run_under_the_id_of_a_trusted_run() {
         .await
         .unwrap();
     assert_eq!(replay.run.id, first.run.id);
+}
+
+/// A memory record with a chosen id, in a bank of this namespace.
+async fn put_memory_record(store: &evo_storage::Store, database: &std::path::Path, id: &str) {
+    use evo_storage::memory::banks::{CreateBankRequest, DataUse, InstanceKind};
+    use evo_storage::sqlx::{self, Connection};
+    let mut session = store.session().await.unwrap();
+    let request = CreateBankRequest {
+        request_key: "memory-bank".into(),
+        repo_id: "repo".into(),
+        bank_label: "main".into(),
+        data_use: DataUse::Development,
+    };
+    let admin = evo_core::Context::new("tenant-a", "admin", evo_core::Role::Admin).unwrap();
+    let bank = session
+        .create_memory_bank(&admin, InstanceKind::PersistentDev, &request)
+        .await
+        .unwrap();
+    session.commit().await.unwrap();
+    let mut connection =
+        sqlx::SqliteConnection::connect(&format!("sqlite://{}", database.display()))
+            .await
+            .unwrap();
+    sqlx::query(
+        "INSERT INTO memory_records(record_id,bank_id,lineage_id,signal_sha256,scope_id,kind,state,narrative_summary,content_sha256,run_id,commit_seq,created_at_ms) VALUES(?,?,'lineage',?,'project','working_fact','active','summary',?,'run',1,0)",
+    )
+    .bind(id)
+    .bind(bank.bank_id)
+    .bind("a".repeat(64))
+    .bind("b".repeat(64))
+    .execute(&mut connection)
+    .await
+    .unwrap();
+    connection.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_trace_cannot_be_stored_under_the_id_of_a_memory_record() {
+    let (dir, service, host, _config) = setup().await;
+    let id = format!("rec_{}", "a".repeat(32));
+    put_memory_record(service.store(), &dir.path().join("service.sqlite3"), &id).await;
+    let before = tables(dir.path());
+    let refused = service.record_trace(&host, &trace_authority(&id)).await;
+    assert!(
+        matches!(&refused, Err(Error::Conflict(m)) if m.contains("a memory record already has this id")),
+        "{refused:?}"
+    );
+    assert_eq!(tables(dir.path()), before);
+}
+
+/// A tombstone alone, whatever it names, holds its id.
+#[tokio::test]
+async fn neither_a_trace_nor_a_service_run_is_stored_under_the_id_of_a_tombstone() {
+    let (dir, service, host, config) = setup().await;
+    let agent = context("agent-a", Role::Agent);
+    let id = format!(
+        "run-{}",
+        &hash(
+            ["tenant-a", "agent-a", "prepare.v3", "record-first"]
+                .join("\0")
+                .as_bytes()
+        )[..24]
+    );
+    for id in ["trace-gone", &id] {
+        let mut session = service.store().session().await.unwrap();
+        session
+            .put(&host, "tombstone", id, host.actor(), &json!({}))
+            .await
+            .unwrap();
+        session.commit().await.unwrap();
+    }
+    let before = tables(dir.path());
+    let trace = service
+        .record_trace(&host, &trace_authority("trace-gone"))
+        .await;
+    assert!(matches!(&trace, Err(Error::Forbidden)), "{trace:?}");
+    assert_eq!(tables(dir.path()), before);
+    let run = service
+        .prepare_complete(&agent, keyed_prepare("record-first"), &config)
+        .await;
+    assert!(matches!(&run, Err(Error::Forbidden)), "{run:?}");
+    assert_eq!(tables(dir.path()), before);
 }
 
 const DETAILS: &str = "details-marker-91c4";

@@ -818,6 +818,7 @@ async fn multi_identity_observer_host_mapping_and_admin_sha256_work_over_http() 
         ("POST", "/v1/host/trace", r#"{}"#),
         ("POST", "/v1/host/snapshot", r#"{"run_id":"r"}"#),
         ("POST", "/v1/host/application", r#"{}"#),
+        ("POST", "/v1/host/memory/ingest_trace", r#"{}"#),
         ("POST", "/v1/manage/view.runs.list", r#"{}"#),
         ("POST", "/v1/manage/budget.root.amend", r#"{}"#),
         ("GET", "/v1/manage/jobs/missing", ""),
