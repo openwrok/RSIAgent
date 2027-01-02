@@ -19,14 +19,14 @@ use tokio::sync::OwnedRwLockWriteGuard;
 pub const REVOKE_TOMBSTONE_SCHEMA: &str = "rsia.revoke_tombstone.v1";
 pub const MAX_CLEANUP_EDGE_PAGE: usize = 1_000;
 pub const BACKUP_SCHEMA: &str = "rsia.backup.v2";
-/// Monotonic cleanup rule version (`plan2:D-124`, `plan2:AM-58`).
-///
-/// Phase-2 baseline is `1`, incremented by `+1` for formal evaluation capture
-/// and execution-output cleanup and `+1` for indirect `rsia.budget_call_ref.v1`
-/// ledger redaction (`3`). Startup reopen wiring that accounts for earlier
-/// Phase-2 cleanup rule additions must increment relative to this baseline on
-/// merge.
-pub const CLEANUP_RULES_VERSION: u32 = 3;
+/// Monotonic cleanup rules version recorded in `cleanup_rules_applied` events
+/// at the start of every full cleanup sweep (plan2:D-124, plan2:AM-58, plan2:LC-07).
+/// Jobs without a `cleanup_rules_applied` event (Phase-1 jobs) have version 0.
+/// History:
+/// - 1: initial Phase-2 baseline
+/// - 2: (a) formal evaluation capture and execution-output cleanup (plan2:D-124)
+/// - 3: (d) indirect `rsia.budget_call_ref.v1` ledger redaction (plan2:D-124)
+pub const CLEANUP_RULES_VERSION: u64 = 3;
 
 /// A single validated component beneath this Store's fixed backup root.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -1770,9 +1770,10 @@ async fn budget_call_source_closure(
             Ok(budget_request_source_ids(schema, body))
         }
         crate::budget::RegisteredCallSources::Unqualified(_)
-        | crate::budget::RegisteredCallSources::Undecodable(_) => Ok(
-            BudgetRequestSources::Unknown(format!("unreadable_budget_call_ref:{schema}")),
-        ),
+        | crate::budget::RegisteredCallSources::Oversized
+        | crate::budget::RegisteredCallSources::Undecodable => Ok(BudgetRequestSources::Unknown(
+            format!("unreadable_budget_call_ref:{schema}"),
+        )),
     }
 }
 
@@ -4900,6 +4901,20 @@ async fn cleanup_node_content(
                 )
                 .await?;
                 return Ok(());
+            }
+            crate::budget::VerifiedBudgetCallRef::Oversized => {
+                // Oversized `rsia.budget_call_ref.v1` bodies (> 256 KiB) always
+                // fail closed here without deferring to `__budget_scan`
+                // (`plan2:D-124`).
+                return mark_unknown_scope(
+                    tx,
+                    ctx,
+                    job_id,
+                    node,
+                    "blocked_unknown_scope:budget_call_ref_binding",
+                    now,
+                )
+                .await;
             }
             crate::budget::VerifiedBudgetCallRef::Unverifiable {
                 owned_by_live_unredacted_request_call,

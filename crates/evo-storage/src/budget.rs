@@ -3144,6 +3144,21 @@ impl Session {
         }
     }
 
+    /// Returns the registered source closure for an existing budget call when a
+    /// `rsia.budget_call_ref.v1` artifact is already stored (`plan2:D-124`).
+    pub async fn registered_budget_call_sources(
+        &mut self,
+        ctx: &Context,
+        billing_scope: &str,
+        call_id: &str,
+    ) -> Result<Option<Vec<String>>> {
+        let Some(call) = load_call(&mut self.tx, billing_scope, call_id).await? else {
+            return Ok(None);
+        };
+        require_call_access(&mut self.tx, ctx, &call).await?;
+        registered_source_ids(&mut self.tx, &call).await
+    }
+
     /// Returns whether the budget call's registered source closure is revoked
     /// or its stored artifacts have already been redacted for source revocation
     /// (`plan2:D-124`).
@@ -6655,6 +6670,11 @@ async fn source_closure_blocked(
     )
 }
 
+/// Maximum permitted serialized size in bytes for a `rsia.budget_call_ref.v1`
+/// object body shared across both frontier verification and budget-scan readers
+/// (`plan2:D-124`).
+pub(crate) const MAX_BUDGET_CALL_REF_BYTES: usize = 256 * 1024;
+
 /// What the budget call reference of a legacy call registers as its source
 /// closure (`registered_call_source_ids`).
 pub(crate) enum RegisteredCallSources {
@@ -6675,24 +6695,68 @@ pub(crate) enum RegisteredCallSources {
     /// The revocation cleanup does not trust it and does not repair it; the legacy
     /// gates read its `source_ids` as before.
     Unqualified(Vec<String>),
+    /// A stored reference exceeds `MAX_BUDGET_CALL_REF_BYTES` and is neither
+    /// trusted nor parsed.
+    Oversized,
     /// A reference is stored and does not decode: it is neither trusted nor guessed
-    /// at. The decoding error is kept for the caller's diagnostic.
-    Undecodable(serde_json::Error),
+    /// at.
+    Undecodable,
 }
 
-/// The source closure registered for the call `call_id` of `billing_scope` in
-/// `namespace` when it was reserved: the `source_ids` of its budget call
-/// reference, whose id is derived exactly as `ensure_budget_call_ref` derives it,
-/// from the call's own namespace, billing scope and call id. The cleanup preserves
-/// the reference as a historical accounting fact, so it is still readable after the
-/// cleanup completes.
-///
-/// This is the one reader of the reference for the legacy dispatch and settlement
-/// gates (`legacy_call_sources`) and for the revocation cleanup's budget scan and
-/// its recheck, so the gates and the cleanup judge a call by the same registered
-/// closure, and fall back to the persisted request only when there is no reference.
-/// It also tells the cleanup whether the stored reference is the call's own
-/// (`RegisteredCallSources::Unqualified`), before the cleanup reads its closure.
+enum ParsedBudgetCallRef {
+    Verified(BudgetCallRef),
+    Unqualified(BudgetCallRef),
+    Oversized,
+    Undecodable,
+}
+
+/// Shared bounded strict reader for `rsia.budget_call_ref.v1` bodies used by
+/// both frontier verification (`verified_call_for_budget_ref_in_tx`) and
+/// budget-scan/recheck (`registered_call_source_ids`) (`plan2:D-124`).
+fn parse_budget_call_ref_body(
+    body: &str,
+    expected_namespace: &str,
+    expected_scope_and_call: Option<(&str, &str)>,
+    expected_id: Option<&str>,
+) -> Result<ParsedBudgetCallRef> {
+    if body.len() > MAX_BUDGET_CALL_REF_BYTES {
+        return Ok(ParsedBudgetCallRef::Oversized);
+    }
+    let Some(reference) = crate::lifecycle::parse_strict_json(body)
+        .ok()
+        .and_then(|value| serde_json::from_value::<BudgetCallRef>(value).ok())
+    else {
+        return Ok(ParsedBudgetCallRef::Undecodable);
+    };
+    let scope_and_call_ok = match expected_scope_and_call {
+        Some((billing_scope, call_id)) => {
+            reference.billing_scope == billing_scope && reference.call_id == call_id
+        }
+        None => {
+            identifier(&reference.billing_scope).is_ok() && identifier(&reference.call_id).is_ok()
+        }
+    };
+    if reference.schema_version != "rsia.budget_call_ref.v1"
+        || reference.namespace != expected_namespace
+        || !scope_and_call_ok
+        || !canonical_source_ids(&reference.source_ids)
+            .is_ok_and(|canonical| canonical == reference.source_ids)
+    {
+        return Ok(ParsedBudgetCallRef::Unqualified(reference));
+    }
+    let digest = fingerprint(&(
+        "rsia.budget_call_ref.v1",
+        expected_namespace,
+        &reference.billing_scope,
+        &reference.call_id,
+    ))?;
+    let canonical_id = format!("budget-ref-{}", &digest[..32]);
+    if reference.id != canonical_id || expected_id.is_some_and(|id| id != canonical_id) {
+        return Ok(ParsedBudgetCallRef::Unqualified(reference));
+    }
+    Ok(ParsedBudgetCallRef::Verified(reference))
+}
+
 /// Outcome of validating a frontier `rsia.budget_call_ref.v1` object against
 /// `root_budget_calls` (`plan2:D-124`).
 pub(crate) enum VerifiedBudgetCallRef {
@@ -6702,11 +6766,15 @@ pub(crate) enum VerifiedBudgetCallRef {
         call: Box<BudgetCallRecord>,
         source_ids: Vec<String>,
     },
-    /// Invalid or tampered reference. `owned_by_live_unredacted_request_call`
-    /// is `true` iff `node.id` is the canonical `budget-ref-<32hex>` id of a
-    /// `root_budget_calls` row in `ctx.namespace()` carrying an unredacted
-    /// `request_artifact`, which `__budget_scan` / `redact_late_budget_calls`
-    /// is guaranteed to visit and isolate as `unreadable_budget_call_ref:<schema>`.
+    /// Stored reference body exceeded `MAX_BUDGET_CALL_REF_BYTES`; always fails
+    /// closed via `mark_unknown_scope`.
+    Oversized,
+    /// Invalid or tampered reference (within size limit).
+    /// `owned_by_live_unredacted_request_call` is `true` iff `node.id` is the
+    /// canonical `budget-ref-<32hex>` id of a `root_budget_calls` row in
+    /// `ctx.namespace()` carrying an unredacted `request_artifact`, which
+    /// `__budget_scan` / `redact_late_budget_calls` is guaranteed to visit and
+    /// isolate as `unreadable_budget_call_ref:<schema>`.
     Unverifiable {
         owned_by_live_unredacted_request_call: bool,
     },
@@ -6768,57 +6836,41 @@ async fn node_owned_by_live_unredacted_request_call_in_tx(
     Ok(false)
 }
 
-/// Verifies that a frontier `rsia.budget_call_ref.v1` object strictly decodes,
-/// matches its canonical `budget-ref-<32hex>` identity for `ctx.namespace()`,
-/// and binds an existing `root_budget_calls` row in the same namespace
-/// (`plan2:D-124`).
+/// Verifies that a frontier `rsia.budget_call_ref.v1` object strictly decodes
+/// within `MAX_BUDGET_CALL_REF_BYTES`, matches its canonical
+/// `budget-ref-<32hex>` identity for `ctx.namespace()`, and binds an existing
+/// `root_budget_calls` row in the same namespace (`plan2:D-124`).
 pub(crate) async fn verified_call_for_budget_ref_in_tx(
     tx: &mut Transaction<'_, Sqlite>,
     ctx: &Context,
     node: &crate::lifecycle::TypedObjectRef,
     body: &str,
 ) -> Result<VerifiedBudgetCallRef> {
-    if node.kind != "artifact" || body.len() > 256 * 1024 {
-        let owned = node_owned_by_live_unredacted_request_call_in_tx(tx, ctx, node, None).await?;
+    if node.kind != "artifact" {
         return Ok(VerifiedBudgetCallRef::Unverifiable {
-            owned_by_live_unredacted_request_call: owned,
+            owned_by_live_unredacted_request_call: false,
         });
     }
-    let Some(reference) = crate::lifecycle::parse_strict_json(body)
-        .ok()
-        .and_then(|value| serde_json::from_value::<BudgetCallRef>(value).ok())
-    else {
-        let owned = node_owned_by_live_unredacted_request_call_in_tx(tx, ctx, node, None).await?;
-        return Ok(VerifiedBudgetCallRef::Unverifiable {
-            owned_by_live_unredacted_request_call: owned,
-        });
+    let reference = match parse_budget_call_ref_body(body, ctx.namespace(), None, Some(&node.id))? {
+        ParsedBudgetCallRef::Verified(reference) => reference,
+        ParsedBudgetCallRef::Oversized => return Ok(VerifiedBudgetCallRef::Oversized),
+        ParsedBudgetCallRef::Unqualified(reference) => {
+            let hinted = Some((reference.billing_scope.as_str(), reference.call_id.as_str()));
+            let owned =
+                node_owned_by_live_unredacted_request_call_in_tx(tx, ctx, node, hinted).await?;
+            return Ok(VerifiedBudgetCallRef::Unverifiable {
+                owned_by_live_unredacted_request_call: owned,
+            });
+        }
+        ParsedBudgetCallRef::Undecodable => {
+            let owned =
+                node_owned_by_live_unredacted_request_call_in_tx(tx, ctx, node, None).await?;
+            return Ok(VerifiedBudgetCallRef::Unverifiable {
+                owned_by_live_unredacted_request_call: owned,
+            });
+        }
     };
     let hinted = Some((reference.billing_scope.as_str(), reference.call_id.as_str()));
-    if reference.schema_version != "rsia.budget_call_ref.v1"
-        || reference.namespace != ctx.namespace()
-        || identifier(&reference.billing_scope).is_err()
-        || identifier(&reference.call_id).is_err()
-        || !canonical_source_ids(&reference.source_ids)
-            .is_ok_and(|canonical| canonical == reference.source_ids)
-    {
-        let owned = node_owned_by_live_unredacted_request_call_in_tx(tx, ctx, node, hinted).await?;
-        return Ok(VerifiedBudgetCallRef::Unverifiable {
-            owned_by_live_unredacted_request_call: owned,
-        });
-    }
-    let digest = fingerprint(&(
-        "rsia.budget_call_ref.v1",
-        ctx.namespace(),
-        &reference.billing_scope,
-        &reference.call_id,
-    ))?;
-    let expected_id = format!("budget-ref-{}", &digest[..32]);
-    if reference.id != node.id || node.id != expected_id {
-        let owned = node_owned_by_live_unredacted_request_call_in_tx(tx, ctx, node, hinted).await?;
-        return Ok(VerifiedBudgetCallRef::Unverifiable {
-            owned_by_live_unredacted_request_call: owned,
-        });
-    }
     let Some(call) = load_call(tx, &reference.billing_scope, &reference.call_id).await? else {
         let owned = node_owned_by_live_unredacted_request_call_in_tx(tx, ctx, node, hinted).await?;
         return Ok(VerifiedBudgetCallRef::Unverifiable {
@@ -6844,38 +6896,43 @@ pub(crate) async fn registered_call_source_ids(
     call_id: &str,
 ) -> Result<RegisteredCallSources> {
     let digest = fingerprint(&("rsia.budget_call_ref.v1", namespace, billing_scope, call_id))?;
+    let expected_id = format!("budget-ref-{}", &digest[..32]);
     let body: Option<String> = sqlx::query_scalar(
         "SELECT body FROM objects WHERE namespace=? AND kind='artifact' AND id=?",
     )
     .bind(namespace)
-    .bind(format!("budget-ref-{}", &digest[..32]))
+    .bind(&expected_id)
     .fetch_optional(&mut **tx)
     .await
     .map_err(internal)?;
     let Some(body) = body else {
         return Ok(RegisteredCallSources::Missing);
     };
-    Ok(match serde_json::from_str::<BudgetCallRef>(&body) {
-        Ok(reference)
-            if reference.schema_version == "rsia.budget_call_ref.v1"
-                && reference.namespace == namespace
-                && reference.billing_scope == billing_scope
-                && reference.call_id == call_id
-                && canonical_source_ids(&reference.source_ids)
-                    .is_ok_and(|canonical| canonical == reference.source_ids) =>
-        {
-            RegisteredCallSources::Named(reference.source_ids)
-        }
-        Ok(reference) => RegisteredCallSources::Unqualified(reference.source_ids),
-        Err(error) => RegisteredCallSources::Undecodable(error),
-    })
+    Ok(
+        match parse_budget_call_ref_body(
+            &body,
+            namespace,
+            Some((billing_scope, call_id)),
+            Some(&expected_id),
+        )? {
+            ParsedBudgetCallRef::Verified(reference) => {
+                RegisteredCallSources::Named(reference.source_ids)
+            }
+            ParsedBudgetCallRef::Unqualified(reference) => {
+                RegisteredCallSources::Unqualified(reference.source_ids)
+            }
+            ParsedBudgetCallRef::Oversized => RegisteredCallSources::Oversized,
+            ParsedBudgetCallRef::Undecodable => RegisteredCallSources::Undecodable,
+        },
+    )
 }
 
 /// The source closure registered for `call` when it was reserved
 /// (`registered_call_source_ids`), or `None` when there is no reference
 /// (`legacy_call_sources` reads the request of such a call). A reference that does
-/// not decode fails the dispatch and the settlement with `Internal`, as it does in
-/// `ensure_budget_call_ref`: it is neither trusted nor guessed at.
+/// not decode or exceeds `MAX_BUDGET_CALL_REF_BYTES` fails the dispatch and the
+/// settlement with `Internal`, as it does in `ensure_budget_call_ref`: it is
+/// neither trusted nor guessed at.
 async fn registered_source_ids(
     tx: &mut Transaction<'_, Sqlite>,
     call: &BudgetCallRecord,
@@ -6886,7 +6943,9 @@ async fn registered_source_ids(
         RegisteredCallSources::Missing => Ok(None),
         RegisteredCallSources::Named(source_ids)
         | RegisteredCallSources::Unqualified(source_ids) => Ok(Some(source_ids)),
-        RegisteredCallSources::Undecodable(error) => Err(internal(error)),
+        RegisteredCallSources::Oversized | RegisteredCallSources::Undecodable => {
+            Err(Error::Internal)
+        }
     }
 }
 
