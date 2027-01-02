@@ -904,6 +904,7 @@ pattern = '''grader_(uid|code_digest|workspace|pid|executable_digest|credential_
 "crates/evo-engine/src/formal_authority.rs::verify_issue_authority_principal_and_pids" = 3
 "crates/evo-engine/src/formal_authority.rs::verify_per_target_grader_pid_independence" = 4
 "crates/evo-engine/src/formal_authority.rs::verify_stored_independent_grade_capture_in_session" = 5
+"crates/evo-engine/src/formal_authority.rs::verify_v3_admin_operator_peer" = 6
 "crates/evo-engine/src/formal_authority.rs::verify_v3_grader_operator_peer" = 9
 "crates/evo-engine/src/formal_authority.rs::verify_v3_host_operator_peer" = 6
 "crates/evo-engine/src/formal_authority.rs::verify_v3_worker_stage_credential" = 6
