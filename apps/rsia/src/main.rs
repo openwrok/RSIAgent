@@ -753,6 +753,17 @@ async fn restore_scrub(
     let report = result?;
     if gate.posture() == evo_engine::startup_gate::RecoveryPosture::RestoredVerified {
         evo_engine::startup_gate::write_restore_scrub_receipt(&data)?;
+        // Post-scrub full StartupGate verification enforces strict equality on
+        // the backfilled 0009 projection immutable columns as well as routing
+        // tables, watermarks, tombstones, and scrub invariants.
+        if let Err(error) =
+            evo_engine::startup_gate::StartupGate::new(&data, trusted_revocations_db)
+                .evaluate()
+                .await
+        {
+            let _ = evo_engine::startup_gate::clear_restore_scrub_receipt(&data);
+            return Err(anyhow::anyhow!("{error}"));
+        }
     }
     Ok(report)
 }

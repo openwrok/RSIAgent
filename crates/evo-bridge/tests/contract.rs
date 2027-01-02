@@ -596,7 +596,7 @@ async fn send_oversized_http1(
     extra_headers: &[(&str, &str)],
     body: &str,
 ) -> RawObserved {
-    // When a server immediately rejects an oversized (>2 MiB) Content-Length
+    // When a server immediately rejects an oversized Content-Length
     // with 413 without buffering the request body (RFC 9112 §9.6), hyper closes
     // the connection while unread body bytes are still in flight. Reading the
     // response concurrently while streaming the body avoids HTTP/1.1 write-side
@@ -732,8 +732,10 @@ async fn send_raw(
     extra_headers: &[(&str, &str)],
     raw_body: Option<&str>,
 ) -> RawObserved {
+    // The tool routes refuse bodies over 64 KiB and the ingest route over 2 MiB;
+    // both close the connection while the body is still being sent.
     if let Some(body) = raw_body
-        && body.len() > MAX_INGEST_BODY_BYTES
+        && body.len() > MAX_HTTP_BODY_BYTES
     {
         return send_oversized_http1(base_url, &method, path, token, extra_headers, body).await;
     }

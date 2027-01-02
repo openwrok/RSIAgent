@@ -123,6 +123,16 @@ including the warning not to freeze the old `profile_id`.
 To check a provider record, compare its `transport_code_digest` with the SHA-256 of
 `crates/evo-engine/src/bounded_chat.rs` in the source your programs were built from.
 
+Model services registered through `service.register` also record the SHA-256 of
+`crates/evo-engine/src/bounded_chat.rs` as their `transport_code_digest`
+(`plan2:RV-134`, `plan2:H2-09`). After upgrading to a build that changes
+`bounded_chat.rs`, dispatching through or binding a service registered by an
+earlier build fails with `routing_service_code_changed`. Existing `service_id`
+values cannot be reused, even after retiring the old record (`service.register`
+with `retire: true`): register each affected service again under a new
+`service_id` (non-loopback services run one paid registration smoke call
+again), then bind the updated routing policy with `service.routing.bind`.
+
 ## What a revocation leaves behind
 
 This is about memory (plan2:D-77, plan2:K-19). For candidates, packages and evaluations see

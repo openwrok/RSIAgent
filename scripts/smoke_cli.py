@@ -184,6 +184,9 @@ def free_port() -> int:
     return 30000 + (os.getpid() % 20000)
 
 
+_LOOPBACK_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
 def http_post(
     base: str,
     path: str,
@@ -202,7 +205,7 @@ def http_post(
         method="POST",
     )
     try:
-        with urllib.request.urlopen(request, timeout=3) as response:
+        with _LOOPBACK_OPENER.open(request, timeout=3) as response:
             return response.status, json.loads(response.read())
     except urllib.error.HTTPError as error:
         return error.code, json.loads(error.read())
@@ -221,7 +224,7 @@ def http_post_raw(
         method="POST",
     )
     try:
-        with urllib.request.urlopen(request, timeout=3) as response:
+        with _LOOPBACK_OPENER.open(request, timeout=3) as response:
             return response.status, json.loads(response.read())
     except urllib.error.HTTPError as error:
         return error.code, json.loads(error.read())
@@ -845,7 +848,7 @@ def restore_inputs(base: Path, source: Path) -> tuple[Path, Path, Path]:
         ]
     manifest = json.dumps(
         {
-            "schema_version": "rsia.backup.v2",
+            "schema_version": "rsia.backup.v3",
             "complete": True,
             "database": {
                 "path": "rsia.sqlite3",
