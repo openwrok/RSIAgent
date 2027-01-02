@@ -212,6 +212,31 @@ def _hard_stop_dispatch_ledger_classes() -> tuple[type, ...]:
     return tuple(classes)
 
 
+def _dispatch_ledger_error_classes() -> tuple[type[BaseException], ...]:
+    """Return all loaded LedgerError classes from sibling dispatch_ledger.py."""
+    target = (Path(__file__).resolve().parent / "dispatch_ledger.py").resolve()
+    classes: list[type[BaseException]] = []
+    base_cls = getattr(dispatch_ledger, "LedgerError", None)
+    if isinstance(base_cls, type) and issubclass(base_cls, BaseException):
+        classes.append(base_cls)
+    for mod in list(sys.modules.values()):
+        mod_file = getattr(mod, "__file__", None)
+        if not mod_file:
+            continue
+        try:
+            if Path(mod_file).resolve() == target:
+                cls = getattr(mod, "LedgerError", None)
+                if (
+                    isinstance(cls, type)
+                    and issubclass(cls, BaseException)
+                    and cls not in classes
+                ):
+                    classes.append(cls)
+        except OSError:
+            continue
+    return tuple(classes)
+
+
 def make_guarded_dispatch_gate(
     ledger: Any,
     *,
@@ -224,6 +249,24 @@ def make_guarded_dispatch_gate(
             "ledger must be a HardStopDispatchLedger instance; "
             f"got {type(ledger).__name__}"
         )
+    lcfg = getattr(ledger, "config", None)
+    l_root = getattr(lcfg, "ledger_root", None)
+    if isinstance(l_root, Path):
+        fixed_ledger_root = dispatch_ledger.FIXED_LEDGER_ROOT
+        try:
+            l_resolved = l_root.resolve()
+            f_resolved = fixed_ledger_root.resolve()
+        except (OSError, RuntimeError):
+            l_resolved = l_root
+            f_resolved = fixed_ledger_root
+        if any(
+            l_resolved == cand or cand in l_resolved.parents or l_resolved in cand.parents
+            for cand in (f_resolved, fixed_ledger_root)
+        ):
+            try:
+                dispatch_ledger.verify_local_init_marker_for_ledger(ledger)
+            except (*_dispatch_ledger_error_classes(), ValueError) as exc:
+                raise PreDispatchCheckError(str(exc)) from exc
     return main_dispatch_verify_mod.GuardedDispatchGate(
         ledger,
         repo_root=Path(repo_root),
@@ -271,6 +314,10 @@ def _validate_ledger_root_for_endpoint(*, model_endpoint: str, ledger: Any) -> N
         try:
             dispatch_ledger._validate_config_ledger_paths(lcfg)
         except ValueError as exc:
+            raise PreDispatchCheckError(str(exc)) from exc
+        try:
+            dispatch_ledger.verify_local_init_marker_for_ledger(ledger)
+        except _dispatch_ledger_error_classes() as exc:
             raise PreDispatchCheckError(str(exc)) from exc
     else:
         try:

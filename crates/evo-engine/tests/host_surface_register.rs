@@ -402,6 +402,14 @@ async fn uncertified_claude_code_and_malformed_requests_refuse_at_submit_with_ze
             "source": ref_source,
             "registration": reg,
         }),
+        // The id of the instance kind record (plan2:D-36).
+        json!({
+            "schema": "rsia.host_surface_register.v1",
+            "request_key": "req-reserved-id",
+            "surface_id": "rsia-instance-kind",
+            "source": ref_source,
+            "registration": reg,
+        }),
     ] {
         let err = dispatcher
             .submit(&admin, "host_surface.register", bad.clone())
