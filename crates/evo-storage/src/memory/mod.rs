@@ -3,10 +3,13 @@
 pub mod banks;
 pub mod cleanup;
 pub mod error;
+#[cfg(test)]
+mod host_fixture;
 pub mod ids;
 pub mod ingest;
 mod revoke;
 pub mod run_archive;
 pub mod scrub;
 pub mod signal;
+pub mod snapshots;
 pub mod tokens;

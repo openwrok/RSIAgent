@@ -29,6 +29,7 @@ pub mod import;
 pub mod instance_kind;
 pub mod lifecycle;
 pub mod memory_extract;
+pub mod memory_host;
 pub mod memory_ingest;
 #[cfg(test)]
 #[path = "../tests/support/memory_record.rs"]

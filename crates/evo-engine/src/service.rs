@@ -235,6 +235,34 @@ impl HostService {
         .await
     }
 
+    /// `POST /v1/host/memory/snapshot` (plan2:A2-16).
+    pub async fn memory_snapshot(
+        &self,
+        caller: &Context,
+        attribution: &crate::memory_ingest::HostAttribution,
+        request: crate::memory_host::ParsedSnapshotRequest,
+    ) -> std::result::Result<
+        evo_storage::memory::snapshots::SnapshotResponse,
+        crate::memory_host::MemoryHostError,
+    > {
+        self.authorize_host_caller(caller)?;
+        crate::memory_host::create_snapshot(&self.store, caller, attribution, request).await
+    }
+
+    /// `POST /v1/host/memory/snapshot/renew` (plan2:A2-16).
+    pub async fn memory_snapshot_renew(
+        &self,
+        caller: &Context,
+        attribution: &crate::memory_ingest::HostAttribution,
+        request: crate::memory_host::ParsedRenewRequest,
+    ) -> std::result::Result<
+        evo_storage::memory::snapshots::RenewResponse,
+        crate::memory_host::MemoryHostError,
+    > {
+        self.authorize_host_caller(caller)?;
+        crate::memory_host::renew_snapshot(&self.store, caller, attribution, request).await
+    }
+
     fn authorize_model_caller(&self, caller: &Context) -> Result<()> {
         caller.require(&[Role::Agent])?;
         if caller.namespace() != self.trusted_host.namespace() {
