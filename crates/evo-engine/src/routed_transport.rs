@@ -400,4 +400,44 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn loopback_url_classification_matches_literal_loopback_ips_only() {
+        for loopback in [
+            "http://127.0.0.1:8080/v1/chat/completions",
+            "http://127.1:8080/v1/chat/completions",
+            "http://2130706433:8080/v1/chat/completions",
+            "http://0177.0.0.1:8080/v1/chat/completions",
+            "http://127.255.255.254:8080/v1/chat/completions",
+            "https://127.0.0.1:8443/v1/chat/completions",
+            "http://[::1]:8080/v1/chat/completions",
+            "http://[::ffff:127.0.0.1]:8080/v1/chat/completions",
+        ] {
+            let parsed = reqwest::Url::parse(loopback).unwrap();
+            assert!(
+                crate::bounded_chat::is_loopback_url(&parsed),
+                "expected loopback for {loopback}"
+            );
+        }
+        for external in [
+            "http://0.0.0.0:1/",
+            "http://[::]:1/",
+            "http://[::ffff:0.0.0.0]:1/",
+            "http://localhost:8080/v1/chat/completions",
+            "http://LOCALHOST.:8080/v1/chat/completions",
+            "http://model.localhost:8080/v1/chat/completions",
+            "http://198.51.100.1:8080/v1/chat/completions",
+            "https://provider.example.invalid/v1/chat/completions",
+            "http://[2001:db8::1]:8080/v1/chat/completions",
+            "http://[::ffff:198.51.100.1]:8080/v1/chat/completions",
+            "https://notlocalhost:8443/v1/chat/completions",
+            "https://localhost.example.invalid/v1/chat/completions",
+        ] {
+            let parsed = reqwest::Url::parse(external).unwrap();
+            assert!(
+                !crate::bounded_chat::is_loopback_url(&parsed),
+                "expected non-loopback for {external}"
+            );
+        }
+    }
 }

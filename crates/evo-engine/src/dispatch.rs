@@ -12946,6 +12946,9 @@ fn error_code(error: &Error) -> &'static str {
         Error::Invalid(_) => "invalid_input",
         Error::Forbidden => "forbidden",
         Error::NotFound => "not_found",
+        Error::Conflict(reason) if reason == "formal_episode_root_mismatch" => {
+            "formal_episode_root_mismatch"
+        }
         Error::Conflict(reason)
             if reason == crate::delivery_surface::DELIVERY_SURFACE_CHANGED_CODE =>
         {
