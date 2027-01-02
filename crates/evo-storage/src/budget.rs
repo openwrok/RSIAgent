@@ -1980,9 +1980,18 @@ impl Store {
                     let status =
                         crate::revocation::status_in_tx(&mut tx, &call.namespace, &roots, false)
                             .await?;
+                    let ticket_status = e05_ticket_closure_status(
+                        &mut tx,
+                        &call.namespace,
+                        call.stage,
+                        &call.dispatch_group_id,
+                    )
+                    .await?;
                     (
-                        status == crate::revocation::RevocationStatus::Blocked,
-                        status == crate::revocation::RevocationStatus::Unverifiable,
+                        status == crate::revocation::RevocationStatus::Blocked
+                            || ticket_status == crate::revocation::RevocationStatus::Blocked,
+                        status == crate::revocation::RevocationStatus::Unverifiable
+                            || ticket_status == crate::revocation::RevocationStatus::Unverifiable,
                         false,
                     )
                 }
@@ -4099,7 +4108,16 @@ async fn reserve_budget_call_with_sources_in_tx_typed(
     // The revocation tombstone is committed before its cleanup runs, so it is
     // read here, in the transaction that would write the reservation and its
     // request body: nothing below has run when a source is refused.
-    if source_closure_blocked(tx, ctx.namespace(), &source_ids).await? {
+    if source_closure_blocked(tx, ctx.namespace(), &source_ids).await?
+        || e05_ticket_closure_status(
+            tx,
+            ctx.namespace(),
+            request.stage,
+            &request.dispatch_group_id,
+        )
+        .await?
+            != crate::revocation::RevocationStatus::Live
+    {
         return Ok(Err(BudgetPreDispatchRefusal::SourceRevoked));
     }
     let row = sqlx::query("SELECT * FROM root_budgets WHERE billing_scope=?")
@@ -4614,7 +4632,11 @@ async fn begin_budget_dispatch_in_tx_typed(
             registered_source_ids(tx, &call).await?.unwrap_or_default()
         }
     };
-    if source_closure_blocked(tx, &call.namespace, &source_ids).await? {
+    if source_closure_blocked(tx, &call.namespace, &source_ids).await?
+        || e05_ticket_closure_status(tx, &call.namespace, call.stage, &call.dispatch_group_id)
+            .await?
+            != crate::revocation::RevocationStatus::Live
+    {
         return Ok(Err(BudgetPreDispatchRefusal::SourceRevoked));
     }
     if let Err(refusal) = stage_plan_dispatch_admission_in_tx(tx, &call).await? {
@@ -5188,6 +5210,17 @@ async fn stage_plan_admission_in_tx(
                 stage: request.stage,
                 kind: StagePlanRefusalKind::E05Required,
             }));
+        }
+        if crate::revocation::status_in_tx(
+            tx,
+            ctx.namespace(),
+            &[("artifact", witness.ticket_storage_id.as_str())],
+            false,
+        )
+        .await?
+            != crate::revocation::RevocationStatus::Live
+        {
+            return Ok(Err(BudgetPreDispatchRefusal::SourceRevoked));
         }
         return Ok(Ok(None));
     }
@@ -6557,6 +6590,31 @@ async fn source_closure_blocked(
         crate::revocation::status_in_tx(tx, namespace, &roots, false).await?
             != crate::revocation::RevocationStatus::Live,
     )
+}
+
+async fn e05_ticket_closure_status(
+    tx: &mut Transaction<'_, Sqlite>,
+    namespace: &str,
+    stage: BudgetStage,
+    dispatch_group_id: &str,
+) -> Result<crate::revocation::RevocationStatus> {
+    if !matches!(
+        stage,
+        BudgetStage::TaskExecution | BudgetStage::FormalEvaluation
+    ) {
+        return Ok(crate::revocation::RevocationStatus::Live);
+    }
+    let ticket_storage_id = format!(
+        "e05-{}",
+        fingerprint(&(FORMAL_EVALUATION_TICKET_RECORD_KIND, dispatch_group_id))?
+    );
+    crate::revocation::status_in_tx(
+        tx,
+        namespace,
+        &[("artifact", ticket_storage_id.as_str())],
+        false,
+    )
+    .await
 }
 
 /// What the budget call reference of a legacy call registers as its source

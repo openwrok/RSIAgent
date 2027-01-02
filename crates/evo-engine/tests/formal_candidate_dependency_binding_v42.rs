@@ -3091,12 +3091,28 @@ async fn a_shared_compiled_bundle_survives_until_its_last_candidate_is_cleaned()
     }
 }
 
-/// plan2:A1-19: the record leads to the service run it was extracted from, which
-/// no formal dependency can pin, so the ticket is refused and nothing is written.
+/// plan2:A1-19: a memory record leading to a service run without its physical
+/// snapshot edge is refused with zero writes.
 #[tokio::test]
 async fn issue_refuses_a_candidate_that_depends_on_an_extracted_record() {
+    use evo_storage::sqlx::Connection as _;
     let fx = prepared(2, true).await;
     let record = memory_record::memory_record(&fx.store, "n").await;
+    {
+        let mut conn = evo_storage::sqlx::SqliteConnection::connect(&format!(
+            "sqlite://{}",
+            fx.db_path.display()
+        ))
+        .await
+        .unwrap();
+        evo_storage::sqlx::query(
+            "DELETE FROM dependencies WHERE namespace='n' AND src_kind='artifact' AND src_id='memory-run' AND dst_kind='artifact' AND dst_id='snapshot'",
+        )
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        conn.close().await.unwrap();
+    }
     add_edge(
         &fx,
         "artifact",
@@ -3117,7 +3133,7 @@ async fn issue_refuses_a_candidate_that_depends_on_an_extracted_record() {
     let before = catalog(&fx).await;
     let refused = issue(&fx).await;
     assert!(
-        matches!(&refused, Err(Error::Invalid(reason)) if reason == "formal dependency has no schema"),
+        matches!(&refused, Err(Error::Conflict(reason)) if reason == "service run missing snapshot dependency edge"),
         "{refused:?}"
     );
     assert_eq!(catalog(&fx).await, before);
@@ -3127,14 +3143,29 @@ async fn issue_refuses_a_candidate_that_depends_on_an_extracted_record() {
     ));
 }
 
-/// plan2:AM-50: archiving the run changes nothing for a candidate that leads to
-/// it. The run is still no formal dependency, so the ticket is refused and
-/// nothing is written; the reason names the form that was found.
+/// plan2:AM-50: when the service run's application snapshot object does not
+/// exist, both the present form and archived form are refused with zero writes.
 #[tokio::test]
 async fn issue_refuses_a_candidate_that_leads_to_an_archived_service_run() {
+    use evo_storage::sqlx::Connection as _;
     let fx = prepared(2, true).await;
     let admin = Context::new("n", "admin", Role::Admin).unwrap();
     let record = memory_record::memory_record(&fx.store, "n").await;
+    {
+        let mut conn = evo_storage::sqlx::SqliteConnection::connect(&format!(
+            "sqlite://{}",
+            fx.db_path.display()
+        ))
+        .await
+        .unwrap();
+        evo_storage::sqlx::query(
+            "DELETE FROM objects WHERE namespace='n' AND kind='artifact' AND id='snapshot'",
+        )
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        conn.close().await.unwrap();
+    }
     add_edge(&fx, "artifact", "memory-run", "artifact", "snapshot").await;
     add_edge(
         &fx,
@@ -3144,10 +3175,7 @@ async fn issue_refuses_a_candidate_that_leads_to_an_archived_service_run() {
         &record,
     )
     .await;
-    for (archive, reason) in [
-        (false, "formal dependency has no schema"),
-        (true, "unsupported formal dependency schema"),
-    ] {
+    for archive in [false, true] {
         if archive {
             let mut session = fx.store.session().await.unwrap();
             let page = session
@@ -3159,10 +3187,1267 @@ async fn issue_refuses_a_candidate_that_leads_to_an_archived_service_run() {
         }
         let before = catalog(&fx).await;
         let refused = issue(&fx).await;
+        assert!(matches!(&refused, Err(Error::NotFound)), "{refused:?}");
+        assert_eq!(catalog(&fx).await, before);
+    }
+}
+
+struct AttestedMemoryChain {
+    bank_id: String,
+    run_id: String,
+    snapshot_id: String,
+    parent_record_id: String,
+    child_record_id: String,
+}
+
+async fn install_attested_memory_chain(fx: &Fixture, run_id: &str) -> AttestedMemoryChain {
+    use evo_core::contract::{
+        CapabilityLevel, HostSurfaceClassificationV2, HostSurfaceRegistrationV2,
+        ReviewedHostSourceEnvelopeV1, SurfaceCoverage, SystemSnapshotV3, ToolSourceV1,
+    };
+    use evo_engine::release_store::CompletePrepareRunRequest;
+    use evo_storage::memory::banks::{
+        ConfigureBankRequest, CreateBankRequest, DataUse, InstanceKind,
+    };
+    use evo_storage::memory::ingest::{IngestCandidate, IngestInput};
+
+    let admin = Context::new("n", "admin", Role::Admin).unwrap();
+    let host = Context::new("n", "host-1", Role::Host).unwrap();
+    let source = ReviewedHostSourceEnvelopeV1 {
+        schema_version: "rsia.host_source_envelope.v1".into(),
+        source_kind: "reviewed_fixture".into(),
+        source_schema: "rsia.host_reviewed_declarations.v1".into(),
+        extractor_version: "rsia.host_reviewed_declarations.extractor.v1".into(),
+        original_utf8: concat!(
+            "{\"schema_version\":\"rsia.host_reviewed_declarations.v1\",",
+            "\"host\":\"reference-host\",\"host_version\":\"1.0.0\",\"declarations\":[",
+            "{\"name\":\"model\",\"value_type\":\"string\",\"enum_values\":[],",
+            "\"default\":{\"kind\":\"none\"}}]}"
+        )
+        .into(),
+    };
+    let registration = HostSurfaceRegistrationV2 {
+        adapter_version: "1.0.0".into(),
+        classifications: vec![HostSurfaceClassificationV2 {
+            name: "model".into(),
+            coverage: SurfaceCoverage::RuntimeOwned,
+            mapped_field: None,
+            consumer: None,
+            reason: "model identity remains host-owned in fixture".into(),
+            renamed_from: None,
+            test_ref: None,
+            capability: None,
+        }],
+        retired: vec![],
+    };
+    let surface_id = format!("memory-surface-{run_id}");
+    ReleaseStore::register_host_surface_from_source(
+        &admin,
+        &fx.store,
+        &surface_id,
+        source,
+        registration,
+        None,
+    )
+    .await
+    .unwrap();
+    let tool_source = ToolSourceV1 {
+        schema_version: evo_core::contract::TOOL_SOURCE_SCHEMA.into(),
+        domain: "mcp_protocol".into(),
+        producer_id: "rmcp.ToolRouter.list_all".into(),
+        producer_version: "rmcp-3.3.0".into(),
+        definitions: serde_json::from_str(include_str!(
+            "fixtures/ag168-actual-mcp-descriptors.json"
+        ))
+        .unwrap(),
+    };
+    let snapshot = ReleaseStore::prepare_complete_run(
+        &host,
+        &fx.store,
+        CompletePrepareRunRequest {
+            run_id: run_id.into(),
+            profile_id: format!("memory-profile-{run_id}"),
+            system_snapshot: SystemSnapshotV3 {
+                schema_version: "rsia.system_snapshot.v3".into(),
+                profile_id: format!("memory-profile-{run_id}"),
+                host_id: "reference-host".into(),
+                host_version: "1.0.0".into(),
+                model_id: "disabled".into(),
+                tools: tool_source.names().unwrap(),
+                tool_source,
+                mandatory_context_digest: d("memory-mandatory"),
+            },
+            host_surface_id: surface_id,
+            host_capabilities: HostCapabilities {
+                available: ["fs_read".into()].into(),
+                granted: ["fs_read".into()].into(),
+            },
+            task_input_digest: d("memory-goal"),
+            evolution_enabled: true,
+            capability_level: CapabilityLevel::ToolOnly,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(snapshot.release_id.is_none());
+
+    let mut session = fx.store.session().await.unwrap();
+    let bank = session
+        .create_memory_bank(
+            &admin,
+            InstanceKind::PersistentDev,
+            &CreateBankRequest {
+                request_key: format!("bank-{run_id}"),
+                repo_id: format!("repo-{run_id}"),
+                bank_label: "main".into(),
+                data_use: DataUse::Development,
+            },
+        )
+        .await
+        .unwrap();
+    session
+        .configure_memory_bank(
+            &admin,
+            &ConfigureBankRequest {
+                request_key: format!("bank-on-{run_id}"),
+                bank_id: bank.bank_id.clone(),
+                allow_host_scope_promotion: None,
+                extraction_enabled: Some(true),
+            },
+        )
+        .await
+        .unwrap();
+    session
+        .put(
+            &admin,
+            "artifact",
+            run_id,
+            "admin",
+            &json!({
+                "id": run_id,
+                "owner": "agent",
+                "goal": "diagnose formal dependency",
+                "snapshot_id": snapshot.id,
+                "improver_version": "unavailable",
+                "capabilities": ["fs_read"],
+                "status": "prepared",
+                "source": "trusted_host_snapshot",
+                "created_at": 1,
+                "host_class": "claude",
+                "ingress": "http",
+                "host_registration": "registered",
+                "session_id": "sess-1",
+                "host_model": "model-a",
+                "eval_arm_sha256": d("arm-a")
+            }),
+        )
+        .await
+        .unwrap();
+    session
+        .put_edge(&admin, "artifact", run_id, "artifact", &snapshot.id)
+        .await
+        .unwrap();
+    let sig = d("shared-lineage-signal");
+    let first = session
+        .ingest_memory_trace(
+            evo_core::extraction_permit::ExtractionPermit::test_only_bypass_kill_switch(),
+            &host,
+            &IngestInput {
+                bank_id: bank.bank_id.clone(),
+                bank_epoch_id: bank.bank_epoch_id.clone(),
+                ingest_id: format!("ingest-1-{run_id}"),
+                run_id: run_id.into(),
+                scope_id: "project".into(),
+                role_tag: "coder".into(),
+                payload_sha256: d("payload-1"),
+                actor_host: "host-1".into(),
+                actor_host_class: "claude".into(),
+                echo_spans_json: "[]".into(),
+                echo_spans_truncated: false,
+                redactions: Default::default(),
+                gap_reasons: Vec::new(),
+                candidates: vec![IngestCandidate {
+                    signal_sha256: sig.clone(),
+                    narrative_summary: "parent memory fact".into(),
+                    own_details: Some("parent detail".into()),
+                }],
+                code_round: None,
+            },
+        )
+        .await
+        .unwrap();
+    let bank_id = bank.bank_id.clone();
+    let second = session
+        .ingest_memory_trace(
+            evo_core::extraction_permit::ExtractionPermit::test_only_bypass_kill_switch(),
+            &host,
+            &IngestInput {
+                bank_id: bank.bank_id,
+                bank_epoch_id: bank.bank_epoch_id,
+                ingest_id: format!("ingest-2-{run_id}"),
+                run_id: run_id.into(),
+                scope_id: "project".into(),
+                role_tag: "coder".into(),
+                payload_sha256: d("payload-2"),
+                actor_host: "host-1".into(),
+                actor_host_class: "claude".into(),
+                echo_spans_json: "[]".into(),
+                echo_spans_truncated: false,
+                redactions: Default::default(),
+                gap_reasons: Vec::new(),
+                candidates: vec![IngestCandidate {
+                    signal_sha256: sig,
+                    narrative_summary: "child memory fact".into(),
+                    own_details: Some("child detail".into()),
+                }],
+                code_round: None,
+            },
+        )
+        .await
+        .unwrap();
+    session.commit().await.unwrap();
+    AttestedMemoryChain {
+        bank_id,
+        run_id: run_id.into(),
+        snapshot_id: snapshot.id.clone(),
+        parent_record_id: first.records[0].record_id.clone(),
+        child_record_id: second.records[0].record_id.clone(),
+    }
+}
+
+/// Real archive before/after identity parity across ticket verification,
+/// compile closure binding, and GA-18 cyclic rebuild (plan2:A1-17, plan2:AM-50).
+#[tokio::test]
+async fn real_archive_preserves_formal_identity_across_ticket_compile_and_ga18() {
+    let fx = prepared(20, true).await;
+    let admin = Context::new("n", "admin", Role::Admin).unwrap();
+    let chain = install_attested_memory_chain(&fx, "svc-run-archive-parity").await;
+    add_edge(
+        &fx,
+        "artifact",
+        &fx.holdout.pair.candidate_digest,
+        "memory_record",
+        &chain.child_record_id,
+    )
+    .await;
+
+    // 1) Pre-archive compile closure (`read_typed_closure`).
+    let candidate_root = vec![("artifact".into(), fx.holdout.pair.candidate_digest.clone())];
+    let before_closure = {
+        let mut session = fx.store.session().await.unwrap();
+        let closure = evo_engine::formal_authority::read_typed_closure(
+            &mut session,
+            &fx.evaluator,
+            &candidate_root,
+        )
+        .await
+        .unwrap();
+        session.commit().await.unwrap();
+        closure
+    };
+    let closure_mem = before_closure
+        .nodes
+        .iter()
+        .find(|n| n.kind == "memory_record" && n.id == chain.child_record_id)
+        .expect("child memory_record in compile closure");
+    let closure_parent_mem = before_closure
+        .nodes
+        .iter()
+        .find(|n| n.kind == "memory_record" && n.id == chain.parent_record_id)
+        .expect("parent memory_record in compile closure");
+    let closure_run = before_closure
+        .nodes
+        .iter()
+        .find(|n| n.kind == "artifact" && n.id == chain.run_id)
+        .expect("service run in compile closure");
+    assert_eq!(
+        closure_mem.schema_version,
+        evo_engine::formal_authority::MEMORY_RECORD_FORMAL_IDENTITY_SCHEMA
+    );
+    assert_eq!(
+        closure_parent_mem.schema_version,
+        evo_engine::formal_authority::MEMORY_RECORD_FORMAL_IDENTITY_SCHEMA
+    );
+    assert_eq!(
+        closure_run.schema_version,
+        evo_engine::formal_authority::SERVICE_RUN_FORMAL_IDENTITY_SCHEMA
+    );
+
+    // 2) Pre-archive ticket issuance (`collect_dependency_nodes` / `dependency_node_identity`),
+    //    complete evaluation, and finalize.
+    let ticket = issue(&fx).await.unwrap();
+    let binding = ticket
+        .candidate_dependency_binding
+        .as_ref()
+        .expect("candidate binding");
+    let ticket_mem = binding
+        .nodes
+        .iter()
+        .find(|n| n.kind == "memory_record" && n.id == chain.child_record_id)
+        .expect("child memory_record in ticket binding");
+    let ticket_run = binding
+        .nodes
+        .iter()
+        .find(|n| n.kind == "artifact" && n.id == chain.run_id)
+        .expect("service run in ticket binding");
+    assert_eq!(ticket_mem.schema_version, closure_mem.schema_version);
+    assert_eq!(ticket_mem.content_digest, closure_mem.content_digest);
+    assert_eq!(ticket_run.schema_version, closure_run.schema_version);
+    assert_eq!(ticket_run.content_digest, closure_run.content_digest);
+
+    for index in 0..20 {
+        grade_target(&fx, &format!("r{index}"), "ok", "wrong", index + 1).await;
+    }
+    grade_target(&fx, "a0", "ok", "ok", 21).await;
+    let _formal = finalize(&fx).await;
+
+    // 3) Pre-archive GA-18 cyclic rebuild (`read_typed_closure` over finalized ticket).
+    let ticket_root = vec![(
+        "artifact".into(),
+        sid("evaluation_ticket_v2", fx.ticket_id()),
+    )];
+    let before_ga18 = {
+        let mut session = fx.store.session().await.unwrap();
+        let closure = evo_engine::formal_authority::read_typed_closure(
+            &mut session,
+            &fx.evaluator,
+            &ticket_root,
+        )
+        .await
+        .unwrap();
+        session.commit().await.unwrap();
+        closure
+    };
+
+    // 4) Run real `archive_service_runs` on the service run.
+    {
+        let mut session = fx.store.session().await.unwrap();
+        let page = session
+            .archive_service_runs(&admin, 31 * 86_400_000, 30, 10)
+            .await
+            .unwrap();
+        assert_eq!(page.archived, 1);
+        session.commit().await.unwrap();
+    }
+    let archived_raw = raw(&fx, "artifact", &chain.run_id).await;
+    assert_eq!(
+        archived_raw["schema_version"],
+        json!(evo_storage::memory::run_archive::SERVICE_RUN_ARCHIVE_SCHEMA)
+    );
+    assert!(archived_raw.get("goal").is_none());
+    assert!(archived_raw.get("capabilities").is_none());
+
+    // 5) Post-archive: compile binding (`verify_typed_closure` & `read_typed_closure`),
+    //    ticket verification (`status` & `verified_report_view_in_session`), and
+    //    GA-18 cyclic rebuild MUST all pass and produce byte-identical `(schema, digest)`.
+    {
+        let mut session = fx.store.session().await.unwrap();
+        evo_engine::formal_authority::verify_typed_closure(
+            &mut session,
+            &fx.evaluator,
+            &candidate_root,
+            &before_closure,
+        )
+        .await
+        .unwrap();
+        let after_closure = evo_engine::formal_authority::read_typed_closure(
+            &mut session,
+            &fx.evaluator,
+            &candidate_root,
+        )
+        .await
+        .unwrap();
+        assert_eq!(after_closure.digest, before_closure.digest);
+        assert_eq!(after_closure.nodes, before_closure.nodes);
+        assert_eq!(after_closure.edges, before_closure.edges);
+
+        let after_ga18 = evo_engine::formal_authority::read_typed_closure(
+            &mut session,
+            &fx.evaluator,
+            &ticket_root,
+        )
+        .await
+        .unwrap();
+        assert_eq!(after_ga18.digest, before_ga18.digest);
+        assert_eq!(after_ga18.nodes, before_ga18.nodes);
+
+        let view = verified_report_view_in_session(&fx.evaluator, &mut session, fx.ticket_id())
+            .await
+            .unwrap();
+        assert_eq!(view.ticket_id, fx.ticket_id());
+        session.commit().await.unwrap();
+    }
+    let status = IndependentEvaluationControl::status(&fx.evaluator, &fx.store, fx.ticket_id())
+        .await
+        .unwrap();
+    let after_ticket_run = status
+        .ticket
+        .candidate_dependency_binding
+        .as_ref()
+        .unwrap()
+        .nodes
+        .iter()
+        .find(|n| n.kind == "artifact" && n.id == chain.run_id)
+        .unwrap();
+    assert_eq!(after_ticket_run.schema_version, closure_run.schema_version);
+    assert_eq!(after_ticket_run.content_digest, closure_run.content_digest);
+}
+
+/// Real `memory.cleanup.run` management entrypoint archiving preserves exact
+/// pre/post formal identity across compile binding, ticket verification, and
+/// independent evaluation (plan2:A1-17, plan2:AM-50).
+#[tokio::test]
+async fn real_memory_cleanup_run_archive_preserves_formal_identity_across_ticket_compile_and_ga18()
+{
+    use evo_engine::dispatch::{ManagementDispatcher, ManagementOutcome};
+    use evo_storage::ManagementJobState;
+
+    let fx = prepared(20, true).await;
+    let admin = Context::new("n", "admin", Role::Admin).unwrap();
+    let chain = install_attested_memory_chain(&fx, "svc-run-cleanup-cmd-parity").await;
+    add_edge(
+        &fx,
+        "artifact",
+        &fx.holdout.pair.candidate_digest,
+        "memory_record",
+        &chain.child_record_id,
+    )
+    .await;
+
+    // 1) Pre-archive compile closure (`read_typed_closure`).
+    let candidate_root = vec![("artifact".into(), fx.holdout.pair.candidate_digest.clone())];
+    let before_closure = {
+        let mut session = fx.store.session().await.unwrap();
+        let closure = evo_engine::formal_authority::read_typed_closure(
+            &mut session,
+            &fx.evaluator,
+            &candidate_root,
+        )
+        .await
+        .unwrap();
+        session.commit().await.unwrap();
+        closure
+    };
+    let closure_run = before_closure
+        .nodes
+        .iter()
+        .find(|n| n.kind == "artifact" && n.id == chain.run_id)
+        .expect("service run in compile closure");
+
+    // 2) Pre-archive ticket issuance, grading, and finalization.
+    let ticket = issue(&fx).await.unwrap();
+    let before_ticket_run = ticket
+        .candidate_dependency_binding
+        .as_ref()
+        .expect("candidate binding")
+        .nodes
+        .iter()
+        .find(|n| n.kind == "artifact" && n.id == chain.run_id)
+        .expect("service run in ticket binding")
+        .clone();
+    assert_eq!(before_ticket_run.schema_version, closure_run.schema_version);
+    assert_eq!(before_ticket_run.content_digest, closure_run.content_digest);
+
+    for index in 0..20 {
+        grade_target(&fx, &format!("r{index}"), "ok", "wrong", index + 1).await;
+    }
+    grade_target(&fx, "a0", "ok", "ok", 21).await;
+    let _formal = finalize(&fx).await;
+
+    let ticket_root = vec![(
+        "artifact".into(),
+        sid("evaluation_ticket_v2", fx.ticket_id()),
+    )];
+    let before_ga18 = {
+        let mut session = fx.store.session().await.unwrap();
+        let closure = evo_engine::formal_authority::read_typed_closure(
+            &mut session,
+            &fx.evaluator,
+            &ticket_root,
+        )
+        .await
+        .unwrap();
+        session.commit().await.unwrap();
+        closure
+    };
+
+    // 3) Archive through the real `memory.cleanup.run` management entrypoint.
+    let dispatcher = ManagementDispatcher::new(fx.store.clone(), vec![admin.clone()]).unwrap();
+    let ManagementOutcome::Job(job) = dispatcher
+        .execute(
+            &admin,
+            "memory.cleanup.run",
+            json!({
+                "request_key": "fdm-real-cleanup-archive-1",
+                "bank_id": chain.bank_id,
+                "receipt_retention_days": 30,
+                "run_archive_after_days": 30,
+            }),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected async management job for memory.cleanup.run");
+    };
+    let done = {
+        let mut terminal = None;
+        for _ in 0..400 {
+            let current = dispatcher.status(&admin, &job.id).await.unwrap();
+            if matches!(
+                current.identity().state,
+                ManagementJobState::Succeeded
+                    | ManagementJobState::Failed
+                    | ManagementJobState::Blocked
+                    | ManagementJobState::Cancelled
+            ) {
+                terminal = Some(match current {
+                    evo_engine::dispatch::VersionedManagementJob::V2(j) => j,
+                    _ => panic!("expected V2 management job"),
+                });
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        terminal.expect("memory.cleanup.run job did not reach terminal state")
+    };
+    assert_eq!(done.state, ManagementJobState::Succeeded, "{done:?}");
+    let res_val = serde_json::to_value(done.result.as_ref().unwrap()).unwrap();
+    assert_eq!(res_val["runs_archived"], 1);
+
+    let archived_raw = raw(&fx, "artifact", &chain.run_id).await;
+    assert_eq!(
+        archived_raw["schema_version"],
+        json!(evo_storage::memory::run_archive::SERVICE_RUN_ARCHIVE_SCHEMA)
+    );
+    assert!(archived_raw.get("goal").is_none());
+    assert!(archived_raw.get("capabilities").is_none());
+
+    // 4) Post-archive: compile binding, GA-18 cyclic rebuild, verified report
+    //    view, and ticket status must all pass and match pre-archive byte-for-byte.
+    {
+        let mut session = fx.store.session().await.unwrap();
+        evo_engine::formal_authority::verify_typed_closure(
+            &mut session,
+            &fx.evaluator,
+            &candidate_root,
+            &before_closure,
+        )
+        .await
+        .unwrap();
+        let after_closure = evo_engine::formal_authority::read_typed_closure(
+            &mut session,
+            &fx.evaluator,
+            &candidate_root,
+        )
+        .await
+        .unwrap();
+        assert_eq!(after_closure.digest, before_closure.digest);
+        assert_eq!(after_closure.nodes, before_closure.nodes);
+        assert_eq!(after_closure.edges, before_closure.edges);
+
+        let after_ga18 = evo_engine::formal_authority::read_typed_closure(
+            &mut session,
+            &fx.evaluator,
+            &ticket_root,
+        )
+        .await
+        .unwrap();
+        assert_eq!(after_ga18.digest, before_ga18.digest);
+        assert_eq!(after_ga18.nodes, before_ga18.nodes);
+
+        let view = verified_report_view_in_session(&fx.evaluator, &mut session, fx.ticket_id())
+            .await
+            .unwrap();
+        assert_eq!(view.ticket_id, fx.ticket_id());
+        session.commit().await.unwrap();
+    }
+    let status = IndependentEvaluationControl::status(&fx.evaluator, &fx.store, fx.ticket_id())
+        .await
+        .unwrap();
+    let after_ticket_run = status
+        .ticket
+        .candidate_dependency_binding
+        .as_ref()
+        .unwrap()
+        .nodes
+        .iter()
+        .find(|n| n.kind == "artifact" && n.id == chain.run_id)
+        .unwrap();
+    assert_eq!(after_ticket_run.schema_version, closure_run.schema_version);
+    assert_eq!(after_ticket_run.content_digest, closure_run.content_digest);
+}
+
+/// Snapshot missing edge, mismatched `run_id`, unreadable snapshot, missing
+/// host witness, and release-bearing snapshot (named refusal code) are each
+/// refused with zero writes (plan2:A1-17, plan2:D-104).
+#[tokio::test]
+async fn service_run_snapshot_refusals_and_named_release_code_leave_zero_writes() {
+    let admin = Context::new("n", "admin", Role::Admin).unwrap();
+    let host = Context::new("n", "host-1", Role::Host).unwrap();
+
+    // (a) Missing physical edge from service run to snapshot.
+    {
+        let fx = prepared(2, true).await;
+        let chain = install_attested_memory_chain(&fx, "snap-missing-edge").await;
+        add_edge(
+            &fx,
+            "artifact",
+            &fx.holdout.pair.candidate_digest,
+            "memory_record",
+            &chain.child_record_id,
+        )
+        .await;
+        remove_edge(&fx, &chain.run_id, &chain.snapshot_id).await;
+        let before = catalog(&fx).await;
+        let err = issue(&fx).await;
         assert!(
-            matches!(&refused, Err(Error::Invalid(found)) if found == reason),
-            "{refused:?}"
+            matches!(&err, Err(Error::Conflict(msg)) if msg == "service run missing snapshot dependency edge"),
+            "{err:?}"
         );
         assert_eq!(catalog(&fx).await, before);
+    }
+
+    // (b) Snapshot `run_id` differs from service run `id` (pointing at another
+    //     valid, host-attested snapshot whose `run_id` belongs to a different run).
+    {
+        let fx = prepared(2, true).await;
+        let chain = install_attested_memory_chain(&fx, "snap-wrong-run").await;
+        let other = install_attested_memory_chain(&fx, "different-run-id").await;
+        add_edge(
+            &fx,
+            "artifact",
+            &fx.holdout.pair.candidate_digest,
+            "memory_record",
+            &chain.child_record_id,
+        )
+        .await;
+        let mut run_body = raw(&fx, "artifact", &chain.run_id).await;
+        run_body["snapshot_id"] = json!(other.snapshot_id);
+        {
+            use evo_storage::sqlx::Connection as _;
+            let mut conn = evo_storage::sqlx::SqliteConnection::connect(&format!(
+                "sqlite://{}",
+                fx.db_path.display()
+            ))
+            .await
+            .unwrap();
+            evo_storage::sqlx::query(
+                "UPDATE objects SET body=? WHERE namespace='n' AND kind='artifact' AND id=?",
+            )
+            .bind(run_body.to_string())
+            .bind(&chain.run_id)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        }
+        add_edge(
+            &fx,
+            "artifact",
+            &chain.run_id,
+            "artifact",
+            &other.snapshot_id,
+        )
+        .await;
+        let before = catalog(&fx).await;
+        let err = issue(&fx).await;
+        assert!(
+            matches!(&err, Err(Error::Conflict(msg)) if msg == "service run snapshot run_id differs"),
+            "{err:?}"
+        );
+        assert_eq!(catalog(&fx).await, before);
+    }
+
+    // (c) Unreadable / corrupted snapshot JSON.
+    {
+        let fx = prepared(2, true).await;
+        let chain = install_attested_memory_chain(&fx, "snap-unreadable").await;
+        add_edge(
+            &fx,
+            "artifact",
+            &fx.holdout.pair.candidate_digest,
+            "memory_record",
+            &chain.child_record_id,
+        )
+        .await;
+        use evo_storage::sqlx::Connection as _;
+        let mut conn = evo_storage::sqlx::SqliteConnection::connect(&format!(
+            "sqlite://{}",
+            fx.db_path.display()
+        ))
+        .await
+        .unwrap();
+        evo_storage::sqlx::query(
+            "UPDATE objects SET body=? WHERE namespace='n' AND kind='artifact' AND id=?",
+        )
+        .bind(format!(
+            "{{\"id\":\"{}\",\"id\":\"{}\"}}",
+            chain.snapshot_id, chain.snapshot_id
+        ))
+        .bind(&chain.snapshot_id)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        let before = catalog(&fx).await;
+        let err = issue(&fx).await;
+        assert!(matches!(&err, Err(Error::Conflict(_))), "{err:?}");
+        assert_eq!(catalog(&fx).await, before);
+    }
+
+    // (d) Missing Role::Host content witness on snapshot.
+    {
+        let fx2 = prepared(2, true).await;
+        let chain2 = install_attested_memory_chain(&fx2, "snap-unattested").await;
+        add_edge(
+            &fx2,
+            "artifact",
+            &fx2.holdout.pair.candidate_digest,
+            "memory_record",
+            &chain2.child_record_id,
+        )
+        .await;
+        // Mutate a non-binding field (`evolution_enabled`) without writing a new Role::Host witness.
+        let mut snap2 = raw(&fx2, "artifact", &chain2.snapshot_id).await;
+        snap2["evolution_enabled"] = json!(false);
+        write_raw(&fx2, "artifact", &chain2.snapshot_id, &snap2).await;
+        let before = catalog(&fx2).await;
+        let err = issue(&fx2).await;
+        assert!(
+            matches!(
+                &err,
+                Err(Error::Conflict(msg))
+                    if msg == "missing authenticated content authorization; quarantine"
+            ),
+            "{err:?}"
+        );
+        assert_eq!(catalog(&fx2).await, before);
+    }
+
+    // (e) Snapshot with `release_id: Some(...)` (even with valid Role::Host witness)
+    //     is refused with named refusal code `service_run_release_snapshot_unsupported` and zero writes.
+    {
+        let fx = prepared(2, true).await;
+        let chain = install_attested_memory_chain(&fx, "snap-with-release-field").await;
+        add_edge(
+            &fx,
+            "artifact",
+            &fx.holdout.pair.candidate_digest,
+            "memory_record",
+            &chain.child_record_id,
+        )
+        .await;
+        let mut snap = raw(&fx, "artifact", &chain.snapshot_id).await;
+        snap["release_id"] = json!("rel-approved-1");
+        snap["bundle_digest"] = json!(d("bundle-1"));
+        write_raw(&fx, "artifact", &chain.snapshot_id, &snap).await;
+        {
+            let mut session = fx.store.session().await.unwrap();
+            let digest = evo_core::canonical_fingerprint(&snap).unwrap();
+            let operation = format!(
+                "formal.host.content.v1.{}",
+                evo_core::fingerprint(&("n", "artifact", &chain.snapshot_id)).unwrap()
+            );
+            let entity =
+                evo_core::fingerprint(&("n", "artifact", &chain.snapshot_id, &digest)).unwrap();
+            session.audit(&host, &operation, &entity).await.unwrap();
+            session.commit().await.unwrap();
+        }
+        let before = catalog(&fx).await;
+        let err = issue(&fx).await;
+        assert!(
+            matches!(
+                &err,
+                Err(Error::Conflict(code))
+                    if code == evo_engine::formal_authority::SERVICE_RUN_RELEASE_SNAPSHOT_UNSUPPORTED
+            ),
+            "{err:?}"
+        );
+        assert_eq!(catalog(&fx).await, before);
+    }
+
+    // (f) Snapshot with `release_id: None` but an outgoing edge to `("release", ...)`
+    //     is also refused with `service_run_release_snapshot_unsupported` and zero writes.
+    {
+        let fx = prepared(2, true).await;
+        let chain = install_attested_memory_chain(&fx, "snap-with-release-edge").await;
+        add_edge(
+            &fx,
+            "artifact",
+            &fx.holdout.pair.candidate_digest,
+            "memory_record",
+            &chain.child_record_id,
+        )
+        .await;
+        add_edge(&fx, "artifact", &chain.snapshot_id, "release", "rel-edge-1").await;
+        let _ = &admin;
+        let before = catalog(&fx).await;
+        let err = issue(&fx).await;
+        assert!(
+            matches!(
+                &err,
+                Err(Error::Conflict(code))
+                    if code == evo_engine::formal_authority::SERVICE_RUN_RELEASE_SNAPSHOT_UNSUPPORTED
+            ),
+            "{err:?}"
+        );
+        assert_eq!(catalog(&fx).await, before);
+    }
+
+    // (g) Snapshot with `release_id: None` and `bundle_digest: Some(...)` (no
+    //     outgoing `"release"` edge, valid Role::Host witness) is NOT a zero-skill
+    //     baseline and MUST also be refused with `service_run_release_snapshot_unsupported`
+    //     and zero writes (aligned with `step_control.rs` and `docs/known-limits.md`).
+    {
+        let fx = prepared(2, true).await;
+        let chain = install_attested_memory_chain(&fx, "snap-with-bundle-digest-only").await;
+        add_edge(
+            &fx,
+            "artifact",
+            &fx.holdout.pair.candidate_digest,
+            "memory_record",
+            &chain.child_record_id,
+        )
+        .await;
+        let mut snap = raw(&fx, "artifact", &chain.snapshot_id).await;
+        snap["release_id"] = Value::Null;
+        snap["bundle_digest"] = json!(d("bundle-only-1"));
+        write_raw(&fx, "artifact", &chain.snapshot_id, &snap).await;
+        {
+            let mut session = fx.store.session().await.unwrap();
+            let digest = evo_core::canonical_fingerprint(&snap).unwrap();
+            let operation = format!(
+                "formal.host.content.v1.{}",
+                evo_core::fingerprint(&("n", "artifact", &chain.snapshot_id)).unwrap()
+            );
+            let entity =
+                evo_core::fingerprint(&("n", "artifact", &chain.snapshot_id, &digest)).unwrap();
+            session.audit(&host, &operation, &entity).await.unwrap();
+            session.commit().await.unwrap();
+        }
+        let before = catalog(&fx).await;
+        let err = issue(&fx).await;
+        assert!(
+            matches!(
+                &err,
+                Err(Error::Conflict(code))
+                    if code == evo_engine::formal_authority::SERVICE_RUN_RELEASE_SNAPSHOT_UNSUPPORTED
+            ),
+            "{err:?}"
+        );
+        assert_eq!(catalog(&fx).await, before);
+    }
+}
+
+/// Present and archived (`rsia.service_run_archive.v1`) service runs both refuse
+/// snapshot `run_id` mismatch, storage-key `id` alias, missing `Role::Host`
+/// witness, and wrong-role (`Role::Admin`) witness during ticket issuance with
+/// zero writes (plan2:A1-17, plan2:AM-50, plan2:D-104).
+#[tokio::test]
+async fn service_run_snapshot_run_id_alias_and_witness_refuse_both_present_and_archived_ticket() {
+    use evo_storage::sqlx::Connection as _;
+    let admin = Context::new("n", "admin", Role::Admin).unwrap();
+    let host = Context::new("n", "host-1", Role::Host).unwrap();
+
+    for archive in [false, true] {
+        // 1) Snapshot `run_id` differs (present + archived).
+        {
+            let fx = prepared(2, true).await;
+            let chain = install_attested_memory_chain(&fx, &format!("snap-runid-{archive}")).await;
+            let other = install_attested_memory_chain(&fx, &format!("snap-other-{archive}")).await;
+            add_edge(
+                &fx,
+                "artifact",
+                &fx.holdout.pair.candidate_digest,
+                "memory_record",
+                &chain.child_record_id,
+            )
+            .await;
+            let mut run_body = raw(&fx, "artifact", &chain.run_id).await;
+            run_body["snapshot_id"] = json!(other.snapshot_id);
+            {
+                let mut conn = evo_storage::sqlx::SqliteConnection::connect(&format!(
+                    "sqlite://{}",
+                    fx.db_path.display()
+                ))
+                .await
+                .unwrap();
+                evo_storage::sqlx::query(
+                    "UPDATE objects SET body=? WHERE namespace='n' AND kind='artifact' AND id=?",
+                )
+                .bind(run_body.to_string())
+                .bind(&chain.run_id)
+                .execute(&mut conn)
+                .await
+                .unwrap();
+                conn.close().await.unwrap();
+            }
+            add_edge(
+                &fx,
+                "artifact",
+                &chain.run_id,
+                "artifact",
+                &other.snapshot_id,
+            )
+            .await;
+            if archive {
+                let mut session = fx.store.session().await.unwrap();
+                let page = session
+                    .archive_service_runs(&admin, 31 * 86_400_000, 30, 10)
+                    .await
+                    .unwrap();
+                assert_eq!(page.archived, 2);
+                session.commit().await.unwrap();
+            }
+            let before = catalog(&fx).await;
+            let err = issue(&fx).await;
+            assert!(
+                matches!(&err, Err(Error::Conflict(msg)) if msg == "service run snapshot run_id differs"),
+                "archive={archive}: {err:?}"
+            );
+            assert_eq!(catalog(&fx).await, before);
+        }
+
+        // 2) Snapshot `id` alias: valid V3 snapshot body stored and Host-witnessed
+        //    under a different storage key `aliased_key != snap.id` (present + archived).
+        {
+            let fx = prepared(2, true).await;
+            let chain = install_attested_memory_chain(&fx, &format!("snap-alias-{archive}")).await;
+            add_edge(
+                &fx,
+                "artifact",
+                &fx.holdout.pair.candidate_digest,
+                "memory_record",
+                &chain.child_record_id,
+            )
+            .await;
+            let snap_body = raw(&fx, "artifact", &chain.snapshot_id).await;
+            let aliased_key = format!("aliased-snapshot-key-{archive}");
+            {
+                let mut conn = evo_storage::sqlx::SqliteConnection::connect(&format!(
+                    "sqlite://{}",
+                    fx.db_path.display()
+                ))
+                .await
+                .unwrap();
+                evo_storage::sqlx::query("PRAGMA ignore_check_constraints = ON")
+                    .execute(&mut conn)
+                    .await
+                    .unwrap();
+                evo_storage::sqlx::query(
+                    "INSERT INTO objects(namespace,kind,id,owner,body) VALUES('n','artifact',?,'host-1',?)",
+                )
+                .bind(&aliased_key)
+                .bind(snap_body.to_string())
+                .execute(&mut conn)
+                .await
+                .unwrap();
+                evo_storage::sqlx::query("PRAGMA ignore_check_constraints = OFF")
+                    .execute(&mut conn)
+                    .await
+                    .unwrap();
+                conn.close().await.unwrap();
+            }
+            {
+                let mut session = fx.store.session().await.unwrap();
+                let digest = evo_core::canonical_fingerprint(&snap_body).unwrap();
+                let operation = format!(
+                    "formal.host.content.v1.{}",
+                    evo_core::fingerprint(&("n", "artifact", &aliased_key)).unwrap()
+                );
+                let entity =
+                    evo_core::fingerprint(&("n", "artifact", &aliased_key, &digest)).unwrap();
+                session.audit(&host, &operation, &entity).await.unwrap();
+                session.commit().await.unwrap();
+            }
+            let mut run_body = raw(&fx, "artifact", &chain.run_id).await;
+            run_body["snapshot_id"] = json!(aliased_key);
+            {
+                let mut conn = evo_storage::sqlx::SqliteConnection::connect(&format!(
+                    "sqlite://{}",
+                    fx.db_path.display()
+                ))
+                .await
+                .unwrap();
+                evo_storage::sqlx::query(
+                    "UPDATE objects SET body=? WHERE namespace='n' AND kind='artifact' AND id=?",
+                )
+                .bind(run_body.to_string())
+                .bind(&chain.run_id)
+                .execute(&mut conn)
+                .await
+                .unwrap();
+                conn.close().await.unwrap();
+            }
+            add_edge(&fx, "artifact", &chain.run_id, "artifact", &aliased_key).await;
+            if archive {
+                let mut session = fx.store.session().await.unwrap();
+                let page = session
+                    .archive_service_runs(&admin, 31 * 86_400_000, 30, 10)
+                    .await
+                    .unwrap();
+                assert_eq!(page.archived, 1);
+                session.commit().await.unwrap();
+            }
+            let before = catalog(&fx).await;
+            let err = issue(&fx).await;
+            assert!(
+                matches!(&err, Err(Error::Conflict(msg)) if msg == "service run snapshot id alias"),
+                "archive={archive}: {err:?}"
+            );
+            assert_eq!(catalog(&fx).await, before);
+        }
+
+        // 3) Missing `Role::Host` witness and wrong-role (`Role::Admin`) witness (present + archived).
+        for write_admin_witness in [false, true] {
+            let fx = prepared(2, true).await;
+            let chain = install_attested_memory_chain(
+                &fx,
+                &format!("snap-wit-{archive}-{write_admin_witness}"),
+            )
+            .await;
+            add_edge(
+                &fx,
+                "artifact",
+                &fx.holdout.pair.candidate_digest,
+                "memory_record",
+                &chain.child_record_id,
+            )
+            .await;
+            let mut snap = raw(&fx, "artifact", &chain.snapshot_id).await;
+            snap["evolution_enabled"] = json!(false);
+            write_raw(&fx, "artifact", &chain.snapshot_id, &snap).await;
+            if write_admin_witness {
+                let mut session = fx.store.session().await.unwrap();
+                let digest = evo_core::canonical_fingerprint(&snap).unwrap();
+                let operation = format!(
+                    "formal.admin.content.v1.{}",
+                    evo_core::fingerprint(&("n", "artifact", &chain.snapshot_id)).unwrap()
+                );
+                let entity =
+                    evo_core::fingerprint(&("n", "artifact", &chain.snapshot_id, &digest)).unwrap();
+                session.audit(&admin, &operation, &entity).await.unwrap();
+                session.commit().await.unwrap();
+            }
+            if archive {
+                let mut session = fx.store.session().await.unwrap();
+                let page = session
+                    .archive_service_runs(&admin, 31 * 86_400_000, 30, 10)
+                    .await
+                    .unwrap();
+                assert_eq!(page.archived, 1);
+                session.commit().await.unwrap();
+            }
+            let before = catalog(&fx).await;
+            let err = issue(&fx).await;
+            assert!(
+                matches!(
+                    &err,
+                    Err(Error::Conflict(msg))
+                        if msg == "missing authenticated content authorization; quarantine"
+                ),
+                "archive={archive}, admin_witness={write_admin_witness}: {err:?}"
+            );
+            assert_eq!(catalog(&fx).await, before);
+        }
+    }
+}
+
+/// Directly revoking a memory record, its parent version, or its source service
+/// run blocks ticketing, compile closure verification, budget reservation, and
+/// task dispatch (plan2:A1-19, plan2:AM-50).
+#[tokio::test]
+async fn direct_revoke_of_record_parent_or_service_run_blocks_ticket_compile_reserve_dispatch() {
+    let admin = Context::new("n", "admin", Role::Admin).unwrap();
+    for target_label in ["child_memory_record", "parent_memory_record", "service_run"] {
+        // Phase A: revoke BEFORE ticketing & compile.
+        {
+            let fx = prepared(2, true).await;
+            let chain = install_attested_memory_chain(&fx, &format!("rev-a-{target_label}")).await;
+            add_edge(
+                &fx,
+                "artifact",
+                &fx.holdout.pair.candidate_digest,
+                "memory_record",
+                &chain.child_record_id,
+            )
+            .await;
+            let source_ref = match target_label {
+                "child_memory_record" => TypedObjectRef {
+                    kind: "memory_record".into(),
+                    id: chain.child_record_id.clone(),
+                },
+                "parent_memory_record" => TypedObjectRef {
+                    kind: "memory_record".into(),
+                    id: chain.parent_record_id.clone(),
+                },
+                "service_run" => TypedObjectRef {
+                    kind: "artifact".into(),
+                    id: chain.run_id.clone(),
+                },
+                _ => unreachable!(),
+            };
+            LifecycleStore::begin_revoke(&admin, &fx.store, source_ref, "revoked", 7)
+                .await
+                .unwrap();
+
+            // 1) Ticketing refused with zero writes.
+            let before = catalog(&fx).await;
+            let ticket_err = issue(&fx).await;
+            assert!(
+                matches!(ticket_err, Err(Error::Forbidden | Error::Conflict(_))),
+                "{target_label}: ticketing must refuse, got {ticket_err:?}"
+            );
+            assert_eq!(catalog(&fx).await, before);
+
+            // 2) Compile / closure resolution refused.
+            let mut session = fx.store.session().await.unwrap();
+            let compile_err = evo_engine::formal_authority::read_typed_closure(
+                &mut session,
+                &fx.evaluator,
+                &[("artifact".into(), fx.holdout.pair.candidate_digest.clone())],
+            )
+            .await;
+            assert!(
+                matches!(compile_err, Err(Error::Conflict(_) | Error::Forbidden)),
+                "{target_label}: compile closure must refuse, got {compile_err:?}"
+            );
+        }
+
+        // Phase B: issue ticket while live, pre-reserve one slot for dispatch check,
+        // then revoke target and verify BOTH new reserve AND dispatch are blocked.
+        {
+            let fx = prepared(2, true).await;
+            let chain = install_attested_memory_chain(&fx, &format!("rev-b-{target_label}")).await;
+            add_edge(
+                &fx,
+                "artifact",
+                &fx.holdout.pair.candidate_digest,
+                "memory_record",
+                &chain.child_record_id,
+            )
+            .await;
+            let _ticket = issue(&fx).await.unwrap();
+            let view0 = IndependentEvaluationControl::broker_task(
+                &fx.worker,
+                &fx.store,
+                fx.ticket_id(),
+                "r0",
+                ExecutionSide::Candidate,
+            )
+            .await
+            .unwrap();
+            let view1 = IndependentEvaluationControl::broker_task(
+                &fx.worker,
+                &fx.store,
+                fx.ticket_id(),
+                "r1",
+                ExecutionSide::Candidate,
+            )
+            .await
+            .unwrap();
+            let pre_reserved = fx
+                .store
+                .reserve_budget_call_with_e05_ticket(
+                    &fx.worker,
+                    &BudgetCallReservation {
+                        billing_scope: fx.control.billing_scope.clone(),
+                        call_id: format!("pre-call-{target_label}"),
+                        dispatch_group_id: fx.ticket_id().into(),
+                        stage: BudgetStage::TaskExecution,
+                        actual_input_digest: view0.request_digest.clone(),
+                        request_artifact: None,
+                        max_cost_micros: fx.candidate_cost,
+                        lease_token: format!("lease-0-{target_label}"),
+                        lease_until: 200,
+                        now: 100,
+                    },
+                )
+                .await
+                .unwrap();
+
+            // Revoke the target.
+            let source_ref = match target_label {
+                "child_memory_record" => TypedObjectRef {
+                    kind: "memory_record".into(),
+                    id: chain.child_record_id.clone(),
+                },
+                "parent_memory_record" => TypedObjectRef {
+                    kind: "memory_record".into(),
+                    id: chain.parent_record_id.clone(),
+                },
+                "service_run" => TypedObjectRef {
+                    kind: "artifact".into(),
+                    id: chain.run_id.clone(),
+                },
+                _ => unreachable!(),
+            };
+            LifecycleStore::begin_revoke(&admin, &fx.store, source_ref, "revoked", 8)
+                .await
+                .unwrap();
+
+            // 3) New budget reservation refused with zero new budget calls.
+            let calls_before = actual_calls(&fx).await.len();
+            let reserve_err = fx
+                .store
+                .reserve_budget_call_with_e05_ticket(
+                    &fx.worker,
+                    &BudgetCallReservation {
+                        billing_scope: fx.control.billing_scope.clone(),
+                        call_id: format!("post-call-{target_label}"),
+                        dispatch_group_id: fx.ticket_id().into(),
+                        stage: BudgetStage::TaskExecution,
+                        actual_input_digest: view1.request_digest.clone(),
+                        request_artifact: None,
+                        max_cost_micros: fx.candidate_cost,
+                        lease_token: format!("lease-1-{target_label}"),
+                        lease_until: 200,
+                        now: 101,
+                    },
+                )
+                .await;
+            assert!(
+                reserve_err.is_err(),
+                "{target_label}: reserve after revoke must refuse, got {reserve_err:?}"
+            );
+            assert_eq!(actual_calls(&fx).await.len(), calls_before);
+
+            // 4a) Engine dispatch (`start_execution`) refused.
+            let fence = BudgetCallFence {
+                billing_scope: fx.control.billing_scope.clone(),
+                call_id: pre_reserved.call_id.clone(),
+                lease_epoch: pre_reserved.lease_epoch,
+                lease_token: pre_reserved.lease_token.clone(),
+                actual_input_digest: view0.request_digest.clone(),
+                now: 102,
+            };
+            let dispatch_err = IndependentEvaluationControl::start_execution(
+                &fx.worker,
+                &fx.store,
+                StartExecutionRequest {
+                    ticket_id: fx.ticket_id().into(),
+                    target_id: "r0".into(),
+                    side: ExecutionSide::Candidate,
+                    fence: fence.clone(),
+                },
+            )
+            .await;
+            assert!(
+                matches!(dispatch_err, Err(Error::Forbidden | Error::Conflict(_))),
+                "{target_label}: engine dispatch must refuse, got {dispatch_err:?}"
+            );
+
+            // 4b) Direct storage dispatch (`begin_budget_dispatch_typed`) refused as `SourceRevoked`.
+            let mut session = fx.store.session().await.unwrap();
+            let decision = session
+                .begin_budget_dispatch_typed(&fx.worker, &fence)
+                .await
+                .unwrap();
+            assert!(
+                matches!(
+                    decision,
+                    Err(evo_storage::budget::BudgetPreDispatchRefusal::SourceRevoked)
+                ),
+                "{target_label}: storage dispatch must return SourceRevoked, got {decision:?}"
+            );
+        }
     }
 }

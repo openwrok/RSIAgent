@@ -929,6 +929,220 @@ pub struct TypedContentClosure {
     pub edges: Vec<TypedContentEdge>,
     pub digest: String,
 }
+pub use evo_storage::memory::run_archive::SERVICE_RUN_FORMAL_IDENTITY_SCHEMA;
+pub use evo_storage::revocation::MEMORY_RECORD_FORMAL_IDENTITY_SCHEMA;
+
+/// Named refusal code when a service run's application snapshot references a
+/// release (remains refused with zero writes until release-as-closure-boundary
+/// lands).
+pub const SERVICE_RUN_RELEASE_SNAPSHOT_UNSUPPORTED: &str =
+    "service_run_release_snapshot_unsupported";
+
+/// Normalized formal dependency identity returned by the single shared resolver
+/// for `memory_record` and service-run `artifact` nodes.
+#[derive(Debug, Clone)]
+pub(crate) struct ResolvedFormalIdentity {
+    pub schema_version: String,
+    pub content_digest: String,
+    pub body: Value,
+}
+
+fn snapshot_invalid(err: Error) -> CompilerInputsResolveError {
+    match err {
+        Error::Internal | Error::ClockRegressed => CompilerInputsResolveError::Other(err),
+        other => CompilerInputsResolveError::ServiceRunSnapshotInvalid(other),
+    }
+}
+
+async fn verify_service_run_application_snapshot_typed(
+    s: &mut Session,
+    ctx: &Context,
+    run_id: &str,
+    snapshot_id: &str,
+) -> std::result::Result<(), CompilerInputsResolveError> {
+    if !s
+        .has_service_run_snapshot_edge(ctx, run_id, snapshot_id)
+        .await?
+    {
+        return Err(CompilerInputsResolveError::ServiceRunSnapshotInvalid(
+            Error::Conflict("service run missing snapshot dependency edge".into()),
+        ));
+    }
+    let snapshot_row = s.object_row(ctx, "artifact", snapshot_id).await?.ok_or(
+        CompilerInputsResolveError::ServiceRunSnapshotInvalid(Error::NotFound),
+    )?;
+    let snapshot_body =
+        evo_storage::lifecycle::parse_strict_json(&snapshot_row.body).map_err(|_| {
+            CompilerInputsResolveError::ServiceRunSnapshotInvalid(Error::Conflict(
+                "service run snapshot body is unreadable".into(),
+            ))
+        })?;
+    let snapshot_schema = snapshot_body
+        .get("schema_version")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            CompilerInputsResolveError::ServiceRunSnapshotInvalid(Error::Conflict(
+                "service run snapshot missing schema_version".into(),
+            ))
+        })?;
+    let (release_id, bundle_digest) = match snapshot_schema {
+        "rsia.run_application.v1" => {
+            let snap: crate::release_store::RunApplicationSnapshot =
+                decode(snapshot_body.clone()).map_err(snapshot_invalid)?;
+            if snap.id != snapshot_id {
+                return Err(CompilerInputsResolveError::ServiceRunSnapshotInvalid(
+                    Error::Conflict("service run snapshot id alias".into()),
+                ));
+            }
+            if snap.run_id != run_id {
+                return Err(CompilerInputsResolveError::ServiceRunSnapshotInvalid(
+                    Error::Conflict("service run snapshot run_id differs".into()),
+                ));
+            }
+            (snap.release_id, snap.bundle_digest)
+        }
+        "rsia.run_application.v2" => {
+            let snap: crate::release_store::RunApplicationSnapshotV2 =
+                decode(snapshot_body.clone()).map_err(snapshot_invalid)?;
+            crate::release_store::validate_run_application_v2_binding(&snap)
+                .map_err(snapshot_invalid)?;
+            if snap.id != snapshot_id {
+                return Err(CompilerInputsResolveError::ServiceRunSnapshotInvalid(
+                    Error::Conflict("service run snapshot id alias".into()),
+                ));
+            }
+            if snap.run_id != run_id {
+                return Err(CompilerInputsResolveError::ServiceRunSnapshotInvalid(
+                    Error::Conflict("service run snapshot run_id differs".into()),
+                ));
+            }
+            (snap.release_id, snap.bundle_digest)
+        }
+        "rsia.run_application.v3" => {
+            let snap: crate::release_store::RunApplicationSnapshotV3 =
+                decode(snapshot_body.clone()).map_err(snapshot_invalid)?;
+            crate::release_store::validate_run_application_v3_binding(&snap)
+                .map_err(snapshot_invalid)?;
+            if snap.id != snapshot_id {
+                return Err(CompilerInputsResolveError::ServiceRunSnapshotInvalid(
+                    Error::Conflict("service run snapshot id alias".into()),
+                ));
+            }
+            if snap.run_id != run_id {
+                return Err(CompilerInputsResolveError::ServiceRunSnapshotInvalid(
+                    Error::Conflict("service run snapshot run_id differs".into()),
+                ));
+            }
+            (snap.release_id, snap.bundle_digest)
+        }
+        _ => {
+            return Err(CompilerInputsResolveError::ServiceRunSnapshotInvalid(
+                Error::Conflict("service run snapshot has unsupported schema".into()),
+            ));
+        }
+    };
+    crate::boxed(|| {
+        require_content_witness(s, ctx, "artifact", snapshot_id, &snapshot_body, Role::Host)
+    })
+    .await
+    .map_err(snapshot_invalid)?;
+    let snap_edges = crate::boxed(|| s.dependency_edges(ctx, "artifact", snapshot_id)).await?;
+    if release_id.is_some()
+        || bundle_digest.is_some()
+        || snap_edges.iter().any(|(to_kind, _)| to_kind == "release")
+    {
+        return Err(CompilerInputsResolveError::ServiceRunNotInFormalClosure {
+            message: SERVICE_RUN_RELEASE_SNAPSHOT_UNSUPPORTED,
+        });
+    }
+    Ok(())
+}
+
+/// Single shared formal identity resolver for `memory_record` and service-run
+/// (`artifact` present or `rsia.service_run_archive.v1`) nodes across
+/// `read_typed_closure`, `verify_refs`, `streaming_evaluator::dependency_node_identity`,
+/// and `streaming_evaluator::ga18_candidate_binding`.
+///
+/// Authorized witness relaxation: accepting `memory_record` and service-run
+/// `artifact` nodes relaxes the prior refusal of witness-free nodes for these
+/// two node kinds only. Service runs remain anchored to their `Role::Host`
+/// content-witnessed `rsia.run_application.v1/v2/v3` zero-skill baseline
+/// snapshot (requiring `release_id == None`, `bundle_digest == None`, and no
+/// outgoing `"release"` edge; refusing release- or bundle-bearing snapshots
+/// with `service_run_release_snapshot_unsupported`) and live revocation gates; memory records are verified against
+/// `memory_records` + `memory_banks`, recomputed `content_sha256`, same-bank
+/// `memory_record` edges, and live revocation gates.
+///
+/// Archived service-run trust boundary: for `rsia.service_run_archive.v1`,
+/// `goal` and `capabilities` were removed on archive so `original_sha256` is
+/// trusted only via equality with the already-pinned formal identity digest.
+pub(crate) async fn resolve_memory_or_service_run_identity(
+    s: &mut Session,
+    ctx: &Context,
+    kind: &str,
+    id: &str,
+) -> Result<Option<ResolvedFormalIdentity>> {
+    resolve_memory_or_service_run_identity_typed(s, ctx, kind, id)
+        .await
+        .map_err(CompilerInputsResolveError::into_error)
+}
+
+pub(crate) async fn resolve_memory_or_service_run_identity_typed(
+    s: &mut Session,
+    ctx: &Context,
+    kind: &str,
+    id: &str,
+) -> std::result::Result<Option<ResolvedFormalIdentity>, CompilerInputsResolveError> {
+    if kind == "memory_record" {
+        let record = s
+            .memory_record_formal_identity(ctx, id)
+            .await?
+            .ok_or(Error::NotFound)?;
+        let outgoing = crate::boxed(|| s.dependency_edges(ctx, "memory_record", id)).await?;
+        for (to_kind, to_id) in outgoing {
+            if to_kind == "memory_record" {
+                let target_bank = s
+                    .memory_record_bank_id(ctx, &to_id)
+                    .await?
+                    .ok_or(Error::NotFound)?;
+                if target_bank != record.bank_id {
+                    return Err(Error::Conflict(
+                        "cross-bank memory record dependency is forbidden".into(),
+                    )
+                    .into());
+                }
+            }
+        }
+        return Ok(Some(ResolvedFormalIdentity {
+            schema_version: record.schema_version,
+            content_digest: record.content_digest,
+            body: record.canonical_body,
+        }));
+    }
+    if kind == "artifact" {
+        let Some(row) = s.object_row(ctx, "artifact", id).await? else {
+            return Ok(None);
+        };
+        if row.body.len() > 4 * 1024 * 1024 {
+            return Err(Error::Conflict("typed dependency exceeds byte bound".into()).into());
+        }
+        let value = evo_storage::lifecycle::parse_strict_json(&row.body)?;
+        let Some(sr) = evo_storage::memory::run_archive::service_run_formal_identity_from_raw(
+            id, &row.body, &value,
+        )?
+        else {
+            return Ok(None);
+        };
+        verify_service_run_application_snapshot_typed(s, ctx, id, &sr.snapshot_id).await?;
+        return Ok(Some(ResolvedFormalIdentity {
+            schema_version: sr.schema_version,
+            content_digest: sr.content_digest,
+            body: sr.canonical_body,
+        }));
+    }
+    Ok(None)
+}
+
 /// An explicit wire registry. A namespace prefix is never a version or kind
 /// check: the same id stored under another kind has a different identity.
 pub(crate) fn compiler_dependency_schema(kind: &str, schema: &str) -> bool {
@@ -937,6 +1151,7 @@ pub(crate) fn compiler_dependency_schema(kind: &str, schema: &str) -> bool {
         "release" => schema == "rsia.persistent_release.v1",
         "pointer" => schema == "rsia.profile_pointer.v1",
         "receipt" => schema == "rsia.host_application.v1",
+        "memory_record" => schema == MEMORY_RECORD_FORMAL_IDENTITY_SCHEMA,
         "artifact" => matches!(
             schema,
             PROFILE_SCHEMA
@@ -991,8 +1206,34 @@ pub(crate) fn compiler_dependency_schema(kind: &str, schema: &str) -> bool {
                 | "rsia.monitoring.consolidation_run.v1"
                 | "rsia.monitoring.environment_drift.v1"
                 | "rsia.legacy_source_selection.v1"
+                | SERVICE_RUN_FORMAL_IDENTITY_SCHEMA
         ),
         _ => false,
+    }
+}
+
+/// Typed failure from compiler-input / typed-closure resolution so callers can
+/// distinguish service-run closure boundaries (present or archived form) from
+/// unrelated conflicts without string matching (`plan2:D-123`, `plan2:A1-17`).
+#[derive(Debug)]
+pub enum CompilerInputsResolveError {
+    ServiceRunNotInFormalClosure { message: &'static str },
+    ServiceRunSnapshotInvalid(Error),
+    Other(Error),
+}
+
+impl CompilerInputsResolveError {
+    pub fn into_error(self) -> Error {
+        match self {
+            Self::ServiceRunNotInFormalClosure { message } => Error::Conflict(message.into()),
+            Self::ServiceRunSnapshotInvalid(err) | Self::Other(err) => err,
+        }
+    }
+}
+
+impl From<Error> for CompilerInputsResolveError {
+    fn from(err: Error) -> Self {
+        Self::Other(err)
     }
 }
 
@@ -1356,6 +1597,29 @@ fn supported_node_schema(kind: &str, id: &str, body: &Value) -> Result<String> {
     }
     Ok(schema.into())
 }
+
+fn supported_node_schema_for_closure(
+    kind: &str,
+    id: &str,
+    body: &Value,
+) -> std::result::Result<String, CompilerInputsResolveError> {
+    if kind == "artifact" {
+        if evo_storage::revocation::service_run_body(body).is_some_and(|run| run.id == id) {
+            return Err(CompilerInputsResolveError::ServiceRunNotInFormalClosure {
+                message: "dependency missing typed schema",
+            });
+        }
+        if evo_storage::memory::run_archive::service_run_archive_body(body)
+            .is_some_and(|archived| archived.id == id)
+        {
+            return Err(CompilerInputsResolveError::ServiceRunNotInFormalClosure {
+                message: "unsupported typed dependency",
+            });
+        }
+    }
+    supported_node_schema(kind, id, body).map_err(CompilerInputsResolveError::Other)
+}
+
 /// Traverses every typed edge, retaining every node/edge in the digest.
 /// Only a cyclic SCC consisting entirely of same-ticket GA-18 fact relations
 /// may pass. Actual receipt/output/call/source bindings are rechecked in this
@@ -1365,10 +1629,18 @@ pub async fn read_typed_closure(
     ctx: &Context,
     roots: &[(String, String)],
 ) -> Result<TypedContentClosure> {
+    read_typed_closure_typed(s, ctx, roots)
+        .await
+        .map_err(CompilerInputsResolveError::into_error)
+}
+
+async fn read_typed_closure_typed(
+    s: &mut Session,
+    ctx: &Context,
+    roots: &[(String, String)],
+) -> std::result::Result<TypedContentClosure, CompilerInputsResolveError> {
     if roots.len() > 10_000 {
-        return Err(Error::Conflict(
-            "typed content root count exceeds bound".into(),
-        ));
+        return Err(Error::Conflict("typed content root count exceeds bound".into()).into());
     }
     crate::boxed(|| {
         crate::revocation_gate::ensure_dependencies_live(ctx, s, roots, "formal content")
@@ -1386,9 +1658,45 @@ pub async fn read_typed_closure(
             continue;
         }
         if nodes.len() >= 10_000 {
-            return Err(Error::Conflict(
-                "typed content closure exceeds bound".into(),
-            ));
+            return Err(Error::Conflict("typed content closure exceeds bound".into()).into());
+        }
+        if let Some(resolved) =
+            crate::boxed(|| resolve_memory_or_service_run_identity_typed(s, ctx, &kind, &id))
+                .await?
+        {
+            let body_bytes = serde_json::to_vec(&resolved.body)
+                .map_err(|_| Error::Internal)?
+                .len();
+            total_bytes = total_bytes
+                .checked_add(body_bytes)
+                .ok_or(Error::Forbidden)?;
+            if body_bytes > 4 * 1024 * 1024 || total_bytes > 64 * 1024 * 1024 {
+                return Err(Error::Conflict("typed dependency exceeds byte bound".into()).into());
+            }
+            let outgoing = crate::boxed(|| s.dependency_edges(ctx, &kind, &id)).await?;
+            for (to_kind, to_id) in outgoing {
+                edges.insert(TypedContentEdge {
+                    from_kind: kind.clone(),
+                    from_id: id.clone(),
+                    to_kind: to_kind.clone(),
+                    to_id: to_id.clone(),
+                });
+                if edges.len() > 100_000 {
+                    return Err(Error::Conflict("typed closure exceeds edge bound".into()).into());
+                }
+                pending.push((to_kind, to_id));
+            }
+            bodies.insert((kind.clone(), id.clone()), resolved.body);
+            nodes.insert(
+                (kind.clone(), id.clone()),
+                TypedContentRef {
+                    kind,
+                    id,
+                    schema_version: resolved.schema_version,
+                    content_digest: resolved.content_digest,
+                },
+            );
+            continue;
         }
         let body = crate::boxed(|| s.need::<evo_core::contract::StrictJsonValue>(ctx, &kind, &id))
             .await?
@@ -1400,11 +1708,9 @@ pub async fn read_typed_closure(
             .checked_add(body_bytes)
             .ok_or(Error::Forbidden)?;
         if body_bytes > 4 * 1024 * 1024 || total_bytes > 64 * 1024 * 1024 {
-            return Err(Error::Conflict(
-                "typed dependency exceeds byte bound".into(),
-            ));
+            return Err(Error::Conflict("typed dependency exceeds byte bound".into()).into());
         }
-        let schema = supported_node_schema(&kind, &id, &body)?;
+        let schema = supported_node_schema_for_closure(&kind, &id, &body)?;
         let authority_role = match schema.as_str() {
             PROFILE_SCHEMA
             | PROFILE_SCHEMA_V2
@@ -1454,9 +1760,7 @@ pub async fn read_typed_closure(
         if schema == "rsia.delivery_surface.v1"
             && body.get("namespace").and_then(Value::as_str) != Some(ctx.namespace())
         {
-            return Err(Error::Conflict(
-                "delivery surface namespace mismatch".into(),
-            ));
+            return Err(Error::Conflict("delivery surface namespace mismatch".into()).into());
         }
         if matches!(
             schema.as_str(),
@@ -1498,7 +1802,7 @@ pub async fn read_typed_closure(
                     || action.authority_executable_digest != serving.code_digest
                     || action.authority_pid == 0
                 {
-                    return Err(Error::Forbidden);
+                    return Err(Error::Forbidden.into());
                 }
                 crate::boxed(|| {
                     require_serving_content_witness(s, ctx, serving, &kind, &id, &body)
@@ -1538,7 +1842,7 @@ pub async fn read_typed_closure(
                 || observation.serving_workspace != serving.workspace
                 || observation.serving_pid == 0
             {
-                return Err(Error::Forbidden);
+                return Err(Error::Forbidden.into());
             }
             crate::boxed(|| require_content_witness(s, ctx, &kind, &id, &body, Role::Admin))
                 .await?;
@@ -1559,7 +1863,7 @@ pub async fn read_typed_closure(
                     .as_deref()
                     == Some(HOST_SCHEMA_V3);
             if points_to_v3 {
-                return Err(Error::Forbidden);
+                return Err(Error::Forbidden.into());
             }
             crate::boxed(|| require_content_witness(s, ctx, &kind, &id, &body, Role::Admin))
                 .await?;
@@ -1585,7 +1889,7 @@ pub async fn read_typed_closure(
                 to_id: to_id.clone(),
             });
             if edges.len() > 100_000 {
-                return Err(Error::Conflict("typed closure exceeds edge bound".into()));
+                return Err(Error::Conflict("typed closure exceeds edge bound".into()).into());
             }
             pending.push((to_kind, to_id));
         }
@@ -1614,7 +1918,7 @@ pub async fn read_typed_closure(
         })
         .await?;
         if cyclic_edges.iter().any(|edge| !qualified.contains(edge)) {
-            return Err(typed_cycle());
+            return Err(typed_cycle().into());
         }
     }
     let nodes: Vec<_> = nodes.into_values().collect();
@@ -15450,6 +15754,18 @@ async fn verify_refs(s: &mut Session, ctx: &Context, refs: &[TypedContentRef]) -
         if !keys.insert((&r.kind, &r.id)) {
             return Err(Error::Conflict("duplicate typed input".into()));
         }
+        if let Some(resolved) =
+            resolve_memory_or_service_run_identity(s, ctx, &r.kind, &r.id).await?
+        {
+            if resolved.schema_version != r.schema_version
+                || resolved.content_digest != r.content_digest
+            {
+                return Err(Error::Conflict(
+                    "typed input content/schema mismatch".into(),
+                ));
+            }
+            continue;
+        }
         let body = s
             .need::<evo_core::contract::StrictJsonValue>(ctx, &r.kind, &r.id)
             .await?
@@ -20982,7 +21298,17 @@ pub async fn resolve_current_compiler_inputs(
     ctx: &Context,
     request: &CompilerInputRequest,
 ) -> Result<CurrentVerifiedCompilerInputs> {
-    Box::pin(resolve_current_compiler_inputs_inner(
+    resolve_current_compiler_inputs_typed(s, ctx, request)
+        .await
+        .map_err(CompilerInputsResolveError::into_error)
+}
+
+pub(crate) async fn resolve_current_compiler_inputs_typed(
+    s: &mut Session,
+    ctx: &Context,
+    request: &CompilerInputRequest,
+) -> std::result::Result<CurrentVerifiedCompilerInputs, CompilerInputsResolveError> {
+    Box::pin(resolve_current_compiler_inputs_inner_typed(
         s,
         ctx,
         request,
@@ -20997,248 +21323,298 @@ pub(crate) async fn resolve_current_compiler_inputs_inner(
     request: &CompilerInputRequest,
     visiting: &mut BTreeSet<String>,
 ) -> Result<CurrentVerifiedCompilerInputs> {
+    resolve_current_compiler_inputs_inner_typed(s, ctx, request, visiting)
+        .await
+        .map_err(CompilerInputsResolveError::into_error)
+}
+
+async fn resolve_current_compiler_inputs_inner_typed(
+    s: &mut Session,
+    ctx: &Context,
+    request: &CompilerInputRequest,
+    visiting: &mut BTreeSet<String>,
+) -> std::result::Result<CurrentVerifiedCompilerInputs, CompilerInputsResolveError> {
     let key = request.profile.parent_digest.clone();
     if !visiting.insert(key.clone()) {
-        return Err(Error::Conflict("cyclic compiler parent lineage".into()));
+        return Err(Error::Conflict("cyclic compiler parent lineage".into()).into());
     }
-    let result = crate::boxed(|| async {
-        ctx.require(&[Role::Worker, Role::Host, Role::Admin, Role::Evaluator])?;
-        // Current labels are content commitments, including all-Set patches.
-        // Validate their format before a lookup or a full-original mismatch.
-        digest(&request.profile.parent_digest)?;
-        digest(&request.profile.baseline_digest)?;
-        request.search_parent.validate()?;
-        request.baseline.validate()?;
-        request.search_parent_strategy.validate()?;
-        request.baseline_strategy.validate()?;
-        let selection: ProfileSelection = attested_read(
-            s,
-            ctx,
-            "artifact",
-            &format!("formal-profile-{}", request.profile.id),
-            Role::Admin,
-        )
-        .await?;
-        let profile: LoadedFrozenCompilerProfile = crate::boxed(|| {
-            attested_read(s, ctx, "artifact", &selection.registration_id, Role::Admin)
-        })
-        .await?;
-        profile.validate(ctx)?;
-        crate::boxed(|| require_complete_profile_adapter(s, ctx, &profile)).await?;
-        let watermark = crate::boxed(|| s.watermark(ctx))
-            .await?
-            .ok_or_else(|| Error::Conflict("missing source revoke watermark".into()))?;
-        let sequence =
-            u64::try_from(watermark.0).map_err(|_| Error::Conflict("unknown watermark".into()))?;
-        if selection.schema_version != "rsia.formal_profile_selection.v1"
-            || selection.profile_id != request.profile.id
-            || selection.registration_digest != fingerprint(&profile)?
-            || profile.environment_digest != request.environment_digest
-            || profile.purpose != request.purpose
-            || request.revoke_watermark != sequence
-            || fingerprint(&profile.baseline_skill)? != fingerprint(&request.baseline)?
-            || fingerprint(&profile.baseline_strategy)? != fingerprint(&request.baseline_strategy)?
-            || fingerprint(&profile.capabilities)? != fingerprint(&request.capabilities)?
-            || profile.baseline_digest()? != request.profile.baseline_digest
-        {
-            return Err(Error::Conflict(
-                "full P/B profile/environment/version/capability binding mismatch".into(),
-            ));
-        }
-        let pointer_id = format!("profile-pointer-{}", request.profile.id);
-        let live_profile_pointer_digest =
-            match crate::boxed(|| s.get::<Value>(ctx, "pointer", &pointer_id)).await? {
-                Some(body) => {
-                    crate::boxed(|| {
-                        require_content_witness(s, ctx, "pointer", &pointer_id, &body, Role::Admin)
-                    })
-                    .await?;
-                    supported_node_schema("pointer", &pointer_id, &body)?;
-                    crate::boxed(|| {
-                        require_registered_body_authority(s, ctx, "pointer", &pointer_id, &body)
-                    })
-                    .await?;
-                    Some(content_digest(&body)?)
-                }
-                None => None,
-            };
-        let authority =
-            crate::boxed(|| parent_selection(s, ctx, &request.profile.parent_digest)).await?;
-        let (parent_skill, parent_strategy, parent_root, parent_body) = match authority {
-            ParentAuthority::EmptyRoot { id } => {
-                let root: EmptyRootAuthorization =
-                    crate::boxed(|| attested_read(s, ctx, "artifact", &id, Role::Admin)).await?;
-                root.validate(ctx, &profile)?;
-                if root.digest()? != request.profile.parent_digest {
-                    return Err(Error::Conflict("empty root digest mismatch".into()));
-                }
-                (
-                    root.skill.clone(),
-                    root.strategy.clone(),
-                    ("artifact".into(), id),
-                    CurrentParentBody::EmptyRoot(root),
+    let result: std::result::Result<CurrentVerifiedCompilerInputs, CompilerInputsResolveError> =
+        async {
+            let (
+                profile,
+                watermark,
+                live_profile_pointer_digest,
+                parent_skill,
+                parent_strategy_digest,
+                parent_body,
+                roots,
+            ) = crate::boxed(|| async {
+                ctx.require(&[Role::Worker, Role::Host, Role::Admin, Role::Evaluator])?;
+                // Current labels are content commitments, including all-Set patches.
+                // Validate their format before a lookup or a full-original mismatch.
+                digest(&request.profile.parent_digest)?;
+                digest(&request.profile.baseline_digest)?;
+                request.search_parent.validate()?;
+                request.baseline.validate()?;
+                request.search_parent_strategy.validate()?;
+                request.baseline_strategy.validate()?;
+                let selection: ProfileSelection = attested_read(
+                    s,
+                    ctx,
+                    "artifact",
+                    &format!("formal-profile-{}", request.profile.id),
+                    Role::Admin,
                 )
-            }
-            ParentAuthority::ApprovedRelease { release_id } => {
-                let release: crate::release_store::PersistentRelease =
-                    crate::boxed(|| attested_read(s, ctx, "release", &release_id, Role::Admin))
-                        .await?;
-                if !matches!(
-                    release.state,
-                    crate::release_store::PersistentReleaseState::Approved
-                        | crate::release_store::PersistentReleaseState::Canary
-                        | crate::release_store::PersistentReleaseState::Active
-                        | crate::release_store::PersistentReleaseState::Superseded
-                ) {
-                    return Err(Error::Forbidden);
-                }
-                let wire: crate::release_store::ReadCandidate =
-                    crate::boxed(|| s.need(ctx, "artifact", &release.candidate_id)).await?;
-                let candidate = wire.current()?;
-                crate::boxed(|| verify_current_release_principal(s, ctx, &release, candidate))
-                    .await?;
-                crate::boxed(|| {
-                    verify_current_issued_authority(s, ctx, &release.report_id, candidate)
+                .await?;
+                let profile: LoadedFrozenCompilerProfile = crate::boxed(|| {
+                    attested_read(s, ctx, "artifact", &selection.registration_id, Role::Admin)
                 })
                 .await?;
-                if release.profile_id != profile.profile_id
-                    || release.environment_digest != profile.environment_digest
-                    || release.bundle_digest != candidate.bundle.digest
-                    || release.report_digest.is_empty()
-                    || candidate.bundle.digest != request.profile.parent_digest
+                profile.validate(ctx)?;
+                crate::boxed(|| require_complete_profile_adapter(s, ctx, &profile)).await?;
+                let watermark = crate::boxed(|| s.watermark(ctx))
+                    .await?
+                    .ok_or_else(|| Error::Conflict("missing source revoke watermark".into()))?;
+                let sequence = u64::try_from(watermark.0)
+                    .map_err(|_| Error::Conflict("unknown watermark".into()))?;
+                if selection.schema_version != "rsia.formal_profile_selection.v1"
+                    || selection.profile_id != request.profile.id
+                    || selection.registration_digest != fingerprint(&profile)?
+                    || profile.environment_digest != request.environment_digest
+                    || profile.purpose != request.purpose
+                    || request.revoke_watermark != sequence
+                    || fingerprint(&profile.baseline_skill)? != fingerprint(&request.baseline)?
+                    || fingerprint(&profile.baseline_strategy)?
+                        != fingerprint(&request.baseline_strategy)?
+                    || fingerprint(&profile.capabilities)? != fingerprint(&request.capabilities)?
+                    || profile.baseline_digest()? != request.profile.baseline_digest
                 {
-                    return Err(Error::Conflict("approved P lineage mismatch".into()));
+                    return Err(Error::Conflict(
+                        "full P/B profile/environment/version/capability binding mismatch".into(),
+                    ));
                 }
-                let original = crate::boxed(|| {
-                    crate::compiler::read_current_parent_bundle_in_session(
+                let pointer_id = format!("profile-pointer-{}", request.profile.id);
+                let live_profile_pointer_digest = match crate::boxed(|| {
+                    s.get::<Value>(ctx, "pointer", &pointer_id)
+                })
+                .await?
+                {
+                    Some(body) => {
+                        crate::boxed(|| {
+                            require_content_witness(
+                                s,
+                                ctx,
+                                "pointer",
+                                &pointer_id,
+                                &body,
+                                Role::Admin,
+                            )
+                        })
+                        .await?;
+                        supported_node_schema("pointer", &pointer_id, &body)?;
+                        crate::boxed(|| {
+                            require_registered_body_authority(s, ctx, "pointer", &pointer_id, &body)
+                        })
+                        .await?;
+                        Some(content_digest(&body)?)
+                    }
+                    None => None,
+                };
+                let authority =
+                    crate::boxed(|| parent_selection(s, ctx, &request.profile.parent_digest))
+                        .await?;
+                let (parent_skill, parent_strategy, parent_root, parent_body) = match authority {
+                    ParentAuthority::EmptyRoot { id } => {
+                        let root: EmptyRootAuthorization =
+                            crate::boxed(|| attested_read(s, ctx, "artifact", &id, Role::Admin))
+                                .await?;
+                        root.validate(ctx, &profile)?;
+                        if root.digest()? != request.profile.parent_digest {
+                            return Err(Error::Conflict("empty root digest mismatch".into()));
+                        }
+                        (
+                            root.skill.clone(),
+                            root.strategy.clone(),
+                            ("artifact".into(), id),
+                            CurrentParentBody::EmptyRoot(root),
+                        )
+                    }
+                    ParentAuthority::ApprovedRelease { release_id } => {
+                        let release: crate::release_store::PersistentRelease = crate::boxed(|| {
+                            attested_read(s, ctx, "release", &release_id, Role::Admin)
+                        })
+                        .await?;
+                        if !matches!(
+                            release.state,
+                            crate::release_store::PersistentReleaseState::Approved
+                                | crate::release_store::PersistentReleaseState::Canary
+                                | crate::release_store::PersistentReleaseState::Active
+                                | crate::release_store::PersistentReleaseState::Superseded
+                        ) {
+                            return Err(Error::Forbidden);
+                        }
+                        let wire: crate::release_store::ReadCandidate =
+                            crate::boxed(|| s.need(ctx, "artifact", &release.candidate_id)).await?;
+                        let candidate = wire.current()?;
+                        crate::boxed(|| {
+                            verify_current_release_principal(s, ctx, &release, candidate)
+                        })
+                        .await?;
+                        crate::boxed(|| {
+                            verify_current_issued_authority(s, ctx, &release.report_id, candidate)
+                        })
+                        .await?;
+                        if release.profile_id != profile.profile_id
+                            || release.environment_digest != profile.environment_digest
+                            || release.bundle_digest != candidate.bundle.digest
+                            || release.report_digest.is_empty()
+                            || candidate.bundle.digest != request.profile.parent_digest
+                        {
+                            return Err(Error::Conflict("approved P lineage mismatch".into()));
+                        }
+                        let original = crate::boxed(|| {
+                            crate::compiler::read_current_parent_bundle_in_session(
+                                s,
+                                ctx,
+                                &candidate.bundle.digest,
+                                &candidate.environment_digest,
+                                candidate.revoke_watermark,
+                                visiting,
+                            )
+                        })
+                        .await?;
+                        if serde_json::to_vec(&original.bundle).map_err(|_| Error::Internal)?
+                            != serde_json::to_vec(&candidate.bundle).map_err(|_| Error::Internal)?
+                        {
+                            return Err(Error::Conflict(
+                                "approved P original bundle differs".into(),
+                            ));
+                        }
+                        (
+                            candidate.bundle.skill.clone(),
+                            candidate.bundle.improver.clone(),
+                            ("release".into(), release.id.clone()),
+                            CurrentParentBody::Bundle {
+                                release_id: release.id.clone(),
+                                bundle: candidate.bundle.clone(),
+                            },
+                        )
+                    }
+                };
+                require_builtin_parent_strategy(&parent_strategy)?;
+                require_resolved_strategy(&request.search_parent_strategy, &parent_strategy)?;
+                let parent_strategy_digest = fingerprint(&parent_strategy)?;
+                if request
+                    .expected_parent_strategy_digest
+                    .as_ref()
+                    .is_some_and(|expected| expected != &parent_strategy_digest)
+                {
+                    return Err(Error::Conflict("P strategy body substitution".into()));
+                }
+                let profile_host: LoadedRegisteredFormalHost = crate::boxed(|| {
+                    attested_read(
                         s,
                         ctx,
-                        &candidate.bundle.digest,
-                        &candidate.environment_digest,
-                        candidate.revoke_watermark,
-                        visiting,
+                        "artifact",
+                        &profile.host_registration_id,
+                        Role::Admin,
                     )
                 })
                 .await?;
-                if serde_json::to_vec(&original.bundle).map_err(|_| Error::Internal)?
-                    != serde_json::to_vec(&candidate.bundle).map_err(|_| Error::Internal)?
+                let pinned_ver = match crate::boxed(|| {
+                    verify_pinned_version_self_consistent(s, ctx, &profile, &profile_host)
+                })
+                .await
                 {
-                    return Err(Error::Conflict("approved P original bundle differs".into()));
+                    Ok(ver) => ver,
+                    Err(RegistrationChainError::Broken { .. }) => {
+                        return Err(Error::Conflict(
+                            "registration version record is inconsistent or broken".into(),
+                        ));
+                    }
+                    Err(RegistrationChainError::Other(err)) => return Err(err),
+                };
+                let profile_anchor_root = match pinned_ver {
+                    // Pin the immutable registration version record for versioned profiles so
+                    // historical closures remain valid after newer profile versions are appended
+                    // (plan2:UV-38). Pre-mechanism Phase 1 profiles keep their selection root.
+                    Some(ver) => ("artifact".into(), ver.version_record.id),
+                    None => ("artifact".into(), selection.id),
+                };
+                let mut roots = vec![
+                    parent_root,
+                    ("artifact".into(), profile.id.clone()),
+                    profile_anchor_root,
+                    (
+                        "formal_parent".into(),
+                        request.profile.parent_digest.clone(),
+                    ),
+                ];
+                // Both original P and B dependencies are resolved before any Reset/Set.
+                for dep in parent_skill
+                    .dependencies
+                    .iter()
+                    .chain(&profile.baseline_skill.dependencies)
+                    .chain(&request.search_parent.dependencies)
+                {
+                    let run = crate::boxed(|| s.get::<Value>(ctx, "run", dep))
+                        .await?
+                        .is_some();
+                    let artifact = crate::boxed(|| s.get::<Value>(ctx, "artifact", dep))
+                        .await?
+                        .is_some();
+                    if run == artifact {
+                        return Err(Error::Conflict(
+                            "missing or ambiguous untyped Skill dependency".into(),
+                        ));
+                    }
+                    roots.push((if run { "run" } else { "artifact" }.into(), dep.clone()));
                 }
-                (
-                    candidate.bundle.skill.clone(),
-                    candidate.bundle.improver.clone(),
-                    ("release".into(), release.id.clone()),
-                    CurrentParentBody::Bundle {
-                        release_id: release.id.clone(),
-                        bundle: candidate.bundle.clone(),
-                    },
-                )
-            }
-        };
-        require_builtin_parent_strategy(&parent_strategy)?;
-        require_resolved_strategy(&request.search_parent_strategy, &parent_strategy)?;
-        let parent_strategy_digest = fingerprint(&parent_strategy)?;
-        if request
-            .expected_parent_strategy_digest
-            .as_ref()
-            .is_some_and(|expected| expected != &parent_strategy_digest)
-        {
-            return Err(Error::Conflict("P strategy body substitution".into()));
+                Ok::<_, Error>((
+                    profile,
+                    watermark,
+                    live_profile_pointer_digest,
+                    parent_skill,
+                    parent_strategy_digest,
+                    parent_body,
+                    roots,
+                ))
+            })
+            .await?;
+            let closure = crate::boxed(|| read_typed_closure_typed(s, ctx, &roots)).await?;
+            let mut binding = CurrentFormalCompilerInputBinding {
+                schema_version: CURRENT_BINDING_SCHEMA.into(),
+                namespace: ctx.namespace().into(),
+                profile_registration_id: profile.id.clone(),
+                profile_digest: fingerprint(&profile)?,
+                parent_digest: request.profile.parent_digest.clone(),
+                baseline_digest: request.profile.baseline_digest.clone(),
+                parent_skill_digest: fingerprint(&parent_skill)?,
+                parent_strategy_digest,
+                search_parent_skill_digest: fingerprint(&request.search_parent)?,
+                search_parent_strategy_digest: fingerprint(&request.search_parent_strategy)?,
+                baseline_skill_digest: fingerprint(&profile.baseline_skill)?,
+                baseline_strategy_digest: fingerprint(&profile.baseline_strategy)?,
+                environment_digest: profile.environment_digest.clone(),
+                capabilities_digest: fingerprint(&profile.capabilities)?,
+                purpose: request.purpose,
+                application_order: profile.application_order.clone(),
+                watermark: Some(watermark),
+                live_profile_pointer_digest,
+                closure,
+                binding_digest: String::new(),
+            };
+            binding.binding_digest = fingerprint(&binding)?;
+            let verified = CurrentVerifiedCompilerInputs {
+                profile,
+                parent: parent_body,
+                search_parent_strategy: request.search_parent_strategy.clone(),
+                binding,
+            };
+            verified.content()?;
+            Ok(verified)
         }
-        let profile_host: LoadedRegisteredFormalHost = crate::boxed(|| {
-            attested_read(
-                s,
-                ctx,
-                "artifact",
-                &profile.host_registration_id,
-                Role::Admin,
-            )
-        })
-        .await?;
-        let pinned_ver = match crate::boxed(|| {
-            verify_pinned_version_self_consistent(s, ctx, &profile, &profile_host)
-        })
-        .await
-        {
-            Ok(ver) => ver,
-            Err(RegistrationChainError::Broken { .. }) => {
-                return Err(Error::Conflict(
-                    "registration version record is inconsistent or broken".into(),
-                ));
-            }
-            Err(RegistrationChainError::Other(err)) => return Err(err),
-        };
-        let profile_anchor_root = match pinned_ver {
-            // Pin the immutable registration version record for versioned profiles so
-            // historical closures remain valid after newer profile versions are appended
-            // (plan2:UV-38). Pre-mechanism Phase 1 profiles keep their selection root.
-            Some(ver) => ("artifact".into(), ver.version_record.id),
-            None => ("artifact".into(), selection.id),
-        };
-        let mut roots = vec![
-            parent_root,
-            ("artifact".into(), profile.id.clone()),
-            profile_anchor_root,
-            (
-                "formal_parent".into(),
-                request.profile.parent_digest.clone(),
-            ),
-        ];
-        // Both original P and B dependencies are resolved before any Reset/Set.
-        for dep in parent_skill
-            .dependencies
-            .iter()
-            .chain(&profile.baseline_skill.dependencies)
-            .chain(&request.search_parent.dependencies)
-        {
-            let run = crate::boxed(|| s.get::<Value>(ctx, "run", dep))
-                .await?
-                .is_some();
-            let artifact = crate::boxed(|| s.get::<Value>(ctx, "artifact", dep))
-                .await?
-                .is_some();
-            if run == artifact {
-                return Err(Error::Conflict(
-                    "missing or ambiguous untyped Skill dependency".into(),
-                ));
-            }
-            roots.push((if run { "run" } else { "artifact" }.into(), dep.clone()));
-        }
-        let closure = crate::boxed(|| read_typed_closure(s, ctx, &roots)).await?;
-        let mut binding = CurrentFormalCompilerInputBinding {
-            schema_version: CURRENT_BINDING_SCHEMA.into(),
-            namespace: ctx.namespace().into(),
-            profile_registration_id: profile.id.clone(),
-            profile_digest: fingerprint(&profile)?,
-            parent_digest: request.profile.parent_digest.clone(),
-            baseline_digest: request.profile.baseline_digest.clone(),
-            parent_skill_digest: fingerprint(&parent_skill)?,
-            parent_strategy_digest,
-            search_parent_skill_digest: fingerprint(&request.search_parent)?,
-            search_parent_strategy_digest: fingerprint(&request.search_parent_strategy)?,
-            baseline_skill_digest: fingerprint(&profile.baseline_skill)?,
-            baseline_strategy_digest: fingerprint(&profile.baseline_strategy)?,
-            environment_digest: profile.environment_digest.clone(),
-            capabilities_digest: fingerprint(&profile.capabilities)?,
-            purpose: request.purpose,
-            application_order: profile.application_order.clone(),
-            watermark: Some(watermark),
-            live_profile_pointer_digest,
-            closure,
-            binding_digest: String::new(),
-        };
-        binding.binding_digest = fingerprint(&binding)?;
-        let verified = CurrentVerifiedCompilerInputs {
-            profile,
-            parent: parent_body,
-            search_parent_strategy: request.search_parent_strategy.clone(),
-            binding,
-        };
-        verified.content()?;
-        Ok(verified)
-    })
-    .await;
+        .await;
     visiting.remove(&key);
     result
 }
@@ -79819,6 +80195,174 @@ mod socket_ancestor_validation_tests {
         std::fs::set_permissions(&v2_gp, std::fs::Permissions::from_mode(0o700)).unwrap();
 
         println!("{DONE}");
+    }
+
+    #[tokio::test]
+    async fn resolve_memory_or_service_run_identity_typed_enforces_host_witness_and_typed_errors() {
+        let admin = Context::new("n", "admin", Role::Admin).unwrap();
+        let host = Context::new("n", "host-1", Role::Host).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("resolver-typed.sqlite3");
+        let store = Store::open(&db_path).await.unwrap();
+
+        let run_id = "svc-run-typed-unit";
+        let snap_id = "snap-v1-typed-unit";
+        let request_material = crate::release_store::AppliedRequestMaterial {
+            mandatory_context_digest: hash(b"mandatory"),
+            task_input_digest: hash(b"task"),
+            instructions: vec![],
+            tools: vec![],
+        };
+        let request_digest = fingerprint(&request_material).unwrap();
+        let snap = crate::release_store::RunApplicationSnapshot {
+            id: snap_id.into(),
+            schema_version: "rsia.run_application.v1".into(),
+            run_id: run_id.into(),
+            profile_id: "prof-typed".into(),
+            pointer_epoch: 0,
+            release_id: None,
+            bundle_digest: None,
+            environment_digest: hash(b"env"),
+            system_snapshot: evo_core::contract::SystemSnapshot {
+                schema_version: "rsia.system_snapshot.v1".into(),
+                profile_id: "prof-typed".into(),
+                host_id: "reference-host".into(),
+                host_version: "1.0.0".into(),
+                model_id: "disabled".into(),
+                tools: vec![],
+                mandatory_context_digest: hash(b"mandatory"),
+            },
+            host_surface_id: "surface-typed".into(),
+            host_surface_digest: hash(b"surface"),
+            host_capabilities_digest: hash(b"caps"),
+            projection: evo_core::contract::RunProjection {
+                bundle_digest: hash(b"zero-bundle"),
+                instructions: vec![],
+                tools: vec![],
+            },
+            request_material,
+            request_digest,
+            capability_level: evo_core::contract::CapabilityLevel::ToolOnly,
+            evolution_enabled: true,
+        };
+        let snap_val = serde_json::to_value(&snap).unwrap();
+
+        {
+            let mut s = store.session().await.unwrap();
+            s.put(&admin, "artifact", snap_id, "host-1", &snap_val)
+                .await
+                .unwrap();
+            s.put(
+                &admin,
+                "artifact",
+                run_id,
+                "agent-1",
+                &json!({
+                    "id": run_id,
+                    "owner": "agent-1",
+                    "goal": "unit goal",
+                    "snapshot_id": snap_id,
+                    "improver_version": "unavailable",
+                    "capabilities": ["fs_read"],
+                    "status": "prepared",
+                    "source": "trusted_host_snapshot",
+                    "created_at": 100,
+                    "host_class": "claude",
+                    "ingress": "http",
+                }),
+            )
+            .await
+            .unwrap();
+            s.put_edge(&admin, "artifact", run_id, "artifact", snap_id)
+                .await
+                .unwrap();
+            s.commit().await.unwrap();
+        }
+
+        // 1) Missing Role::Host witness -> ServiceRunSnapshotInvalid.
+        {
+            let mut s = store.session().await.unwrap();
+            let err =
+                resolve_memory_or_service_run_identity_typed(&mut s, &admin, "artifact", run_id)
+                    .await
+                    .expect_err("missing host witness must fail");
+            assert!(
+                matches!(
+                    err,
+                    CompilerInputsResolveError::ServiceRunSnapshotInvalid(Error::Conflict(ref msg))
+                        if msg == "missing authenticated content authorization; quarantine"
+                ),
+                "expected ServiceRunSnapshotInvalid(missing witness), got {err:?}"
+            );
+        }
+
+        // 2) Wrong-role (Role::Admin) witness -> still ServiceRunSnapshotInvalid.
+        {
+            let mut s = store.session().await.unwrap();
+            attest_content(&mut s, &admin, "artifact", snap_id, &snap_val)
+                .await
+                .unwrap();
+            let err =
+                resolve_memory_or_service_run_identity_typed(&mut s, &admin, "artifact", run_id)
+                    .await
+                    .expect_err("admin witness must not satisfy host witness");
+            assert!(
+                matches!(
+                    err,
+                    CompilerInputsResolveError::ServiceRunSnapshotInvalid(Error::Conflict(ref msg))
+                        if msg == "missing authenticated content authorization; quarantine"
+                ),
+                "expected ServiceRunSnapshotInvalid(admin witness), got {err:?}"
+            );
+            s.commit().await.unwrap();
+        }
+
+        // 3) Valid Role::Host witness -> Ok(Some(...)) with identical digest before and after archiving.
+        let digest_present = {
+            let mut s = store.session().await.unwrap();
+            attest_content(&mut s, &host, "artifact", snap_id, &snap_val)
+                .await
+                .unwrap();
+            let resolved =
+                resolve_memory_or_service_run_identity_typed(&mut s, &admin, "artifact", run_id)
+                    .await
+                    .unwrap()
+                    .expect("service run must resolve");
+            s.commit().await.unwrap();
+            resolved.content_digest
+        };
+        {
+            let mut s = store.session().await.unwrap();
+            let page = s
+                .archive_service_runs(&admin, 31 * 86_400_000, 30, 10)
+                .await
+                .unwrap();
+            assert_eq!(page.archived, 1);
+            let resolved_arch =
+                resolve_memory_or_service_run_identity_typed(&mut s, &admin, "artifact", run_id)
+                    .await
+                    .unwrap()
+                    .expect("archived service run must resolve");
+            assert_eq!(resolved_arch.content_digest, digest_present);
+
+            // 4) Release edge on archived run's snapshot -> typed ServiceRunNotInFormalClosure.
+            s.put_edge(&admin, "artifact", snap_id, "release", "rel-1")
+                .await
+                .unwrap();
+            let rel_err =
+                resolve_memory_or_service_run_identity_typed(&mut s, &admin, "artifact", run_id)
+                    .await
+                    .expect_err("release-bearing snapshot must fail");
+            assert!(
+                matches!(
+                    rel_err,
+                    CompilerInputsResolveError::ServiceRunNotInFormalClosure {
+                        message: SERVICE_RUN_RELEASE_SNAPSHOT_UNSUPPORTED
+                    }
+                ),
+                "expected ServiceRunNotInFormalClosure, got {rel_err:?}"
+            );
+        }
     }
 }
 

@@ -1399,3 +1399,268 @@ async fn slow_body_delivery_does_not_consume_d38_deadline_for_fresh_or_replayed_
     assert_eq!(count_rows(&f.db_path, "memory_ingests").await, 1);
     assert_eq!(count_rows(&f.db_path, "root_budget_calls").await, 0);
 }
+
+/// Real HTTP end-to-end verification on an archived service run across
+/// `POST /v1/host/memory/ingest_trace`, session `POST /v1/host/trace`, and
+/// scoped `POST /v1/tools/inspect` (`plan2:A1-17`, `plan2:AM-50`, `plan2:RV-61`).
+#[tokio::test]
+async fn ingest_trace_and_host_routes_on_archived_service_run_enforce_410_replay_and_host_scoping()
+{
+    let f = build_multi_identity_fixture().await;
+    let first = sample_ingest_payload(&f, "ing-pre-arch", "run-claude-session", "@session");
+    let parsed_first = evo_engine::memory_ingest::parse_ingest_request(&first).unwrap();
+    let want_scope = session_scope_id(NS, "agent-a", "00000000000000000000000000000000").unwrap();
+    let seeded_response = serde_json::to_string(&evo_storage::memory::ingest::IngestResponse {
+        status: evo_storage::memory::ingest::IngestStatus::Committed,
+        ingest_id: "ing-pre-arch".into(),
+        bank_epoch_id: f.bank_epoch_id.clone(),
+        commit_seq_range: Some([1, 1]),
+        records: Vec::new(),
+        thread_id: None,
+        round_seq: None,
+        redactions: Default::default(),
+        echo_spans_truncated: false,
+        gap_reasons: Vec::new(),
+        replayed: false,
+    })
+    .unwrap();
+    {
+        let mut conn = SqliteConnection::connect(&format!("sqlite://{}", f.db_path.display()))
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO memory_ingests(\
+             bank_id,bank_epoch_id,ingest_id,actor_host,actor_host_class,source_ingress,\
+             run_id,scope_id,role_tag,payload_sha256,candidate_ids_json,echo_spans_json,\
+             echo_spans_truncated,status,first_response_json,recorded_at_ms\
+             ) VALUES(?,?,?,?,?,'mcp_bridge',?,?,?,?,'[]','[]',0,'committed',?,1)",
+        )
+        .bind(&f.bank_id)
+        .bind(&f.bank_epoch_id)
+        .bind("ing-pre-arch")
+        .bind("claude-code-host")
+        .bind("claude-code")
+        .bind("run-claude-session")
+        .bind(&want_scope)
+        .bind("main")
+        .bind(&parsed_first.payload_sha256)
+        .bind(&seeded_response)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    }
+
+    // Archive `run-claude-session` (seeded with created_at=1) via HTTP `memory.cleanup.run`.
+    let (s, _, accepted) = send_raw(
+        &f.app,
+        "POST",
+        "/v1/manage/memory.cleanup.run",
+        Some(ADMIN_TOKEN),
+        &[],
+        json!({
+            "request_key": "http-arch-ingest-run",
+            "bank_id": f.bank_id,
+            "receipt_retention_days": 30,
+            "run_archive_after_days": 30,
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "accepted={accepted}");
+    let job_id = accepted["id"].as_str().unwrap().to_owned();
+    let status_uri = format!("/v1/manage/jobs/{job_id}");
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+    let done = loop {
+        let (st, _, view) = send_raw(
+            &f.app,
+            "GET",
+            &status_uri,
+            Some(ADMIN_TOKEN),
+            &[],
+            String::new(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "view={view}");
+        if view["state"] == "succeeded" {
+            break view;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "cleanup timed out: {view}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    };
+    assert!(
+        done["result"]["runs_archived"].as_u64().unwrap() >= 1,
+        "done={done}"
+    );
+
+    let mut watcher = SqliteConnection::connect(&format!("sqlite://{}", f.db_path.display()))
+        .await
+        .unwrap();
+    let ver_before: i64 = sqlx::query_scalar("PRAGMA data_version")
+        .fetch_one(&mut watcher)
+        .await
+        .unwrap();
+
+    // 1. Pre-archive same-key same-payload replay -> HTTP 200 with replayed=true.
+    let (s, _, b) = send_raw(
+        &f.app,
+        "POST",
+        "/v1/host/memory/ingest_trace",
+        Some(HOST_CLAUDE_TOKEN),
+        &[],
+        first.to_string(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "body={b}");
+    assert_eq!(b["replayed"], true);
+    assert_eq!(b["status"], "committed");
+
+    // 2. Pre-archive same-key mismatched payload -> HTTP 409 ingest_payload_mismatch.
+    let mut mismatch = first.clone();
+    mismatch["role_tag"] = json!("subagent");
+    let (s, _, b) = send_raw(
+        &f.app,
+        "POST",
+        "/v1/host/memory/ingest_trace",
+        Some(HOST_CLAUDE_TOKEN),
+        &[],
+        mismatch.to_string(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT, "body={b}");
+    assert_eq!(b, json!({"error": {"code": "ingest_payload_mismatch"}}));
+
+    // 3. New ingest_id on archived run -> HTTP 410 run_archived with zero writes.
+    let fresh = sample_ingest_payload(&f, "ing-post-arch", "run-claude-session", "@session");
+    let (s, _, b) = send_raw(
+        &f.app,
+        "POST",
+        "/v1/host/memory/ingest_trace",
+        Some(HOST_CLAUDE_TOKEN),
+        &[],
+        fresh.to_string(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::GONE, "body={b}");
+    assert_eq!(b, json!({"error": {"code": "run_archived"}}));
+
+    // 4. Stale bank_epoch_id -> HTTP 409 epoch_mismatch.
+    let mut stale_ep = fresh.clone();
+    stale_ep["bank_epoch_id"] = json!("bep_stale_arch");
+    let (s, _, b) = send_raw(
+        &f.app,
+        "POST",
+        "/v1/host/memory/ingest_trace",
+        Some(HOST_CLAUDE_TOKEN),
+        &[],
+        stale_ep.to_string(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT, "body={b}");
+    assert_eq!(b, json!({"error": {"code": "epoch_mismatch"}}));
+
+    // 5. Cross-host caller -> HTTP 404 not_found (never 410).
+    let (s, _, b) = send_raw(
+        &f.app,
+        "POST",
+        "/v1/host/memory/ingest_trace",
+        Some(HOST_CODEX_TOKEN),
+        &[],
+        fresh.to_string(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "body={b}");
+    assert_eq!(b, json!({"error": {"code": "not_found"}}));
+
+    // 6. Session POST /v1/host/trace targeting the archived run:
+    //    matching host_class -> 410 run_archived, cross-host -> 404 not_found.
+    let header = "{\"batch\":1,\"project_scope\":\"proj:3d6616fc5184f154f01ace6a707c2465\",\"run_id\":\"run-claude-session\",\"schema\":\"rsia.capture_source_header.v1\",\"session_id\":\"00000000000000000000000000000000\",\"tool\":\"claude-code\"}\n";
+    let excerpt = "session excerpt after archive";
+    let mut body_bytes = Vec::new();
+    body_bytes.extend_from_slice(header.as_bytes());
+    let excerpt_start = body_bytes.len();
+    body_bytes.extend_from_slice(excerpt.as_bytes());
+    let excerpt_end = body_bytes.len();
+    let session_trace = json!({
+        "schema_version": "rsia.optimization.source.v1",
+        "record": {
+            "id": "trace-http-arch-1",
+            "body": body_bytes,
+            "parent_family": "rsia-capture-sessions",
+            "task_origin": "trusted_run",
+            "execution_attestation": "trusted_host",
+            "purpose": "development"
+        },
+        "trace": {
+            "run_id": "trace-http-arch-1",
+            "parent_family": "rsia-capture-sessions",
+            "source_digest": hash(&body_bytes),
+            "purpose": "development",
+            "outcome": "success",
+            "diagnosis": null,
+            "excerpt": excerpt,
+            "seed": 1
+        },
+        "excerpt_start": excerpt_start,
+        "excerpt_end": excerpt_end
+    });
+    let (s, _, b) = send_raw(
+        &f.app,
+        "POST",
+        "/v1/host/trace",
+        Some(HOST_CLAUDE_TOKEN),
+        &[],
+        session_trace.to_string(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::GONE, "body={b}");
+    assert_eq!(b, json!({"error": {"code": "run_archived"}}));
+    let (s, _, b) = send_raw(
+        &f.app,
+        "POST",
+        "/v1/host/trace",
+        Some(HOST_CODEX_TOKEN),
+        &[],
+        session_trace.to_string(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "body={b}");
+    assert_eq!(b, json!({"error": {"code": "not_found"}}));
+
+    // 7. Scoped POST /v1/tools/inspect on archived Run: matching host_class -> 200 without `goal`;
+    //    cross-host -> 404 not_found.
+    let inspect_req = json!({"kind": "run", "id": "run-claude-session"}).to_string();
+    let (s, _, b) = send_raw(
+        &f.app,
+        "POST",
+        "/v1/tools/inspect",
+        Some(HOST_CLAUDE_TOKEN),
+        &[],
+        inspect_req.clone(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "body={b}");
+    assert_eq!(b["kind"], "run");
+    assert_eq!(b["id"], "run-claude-session");
+    assert_eq!(b["status"], "archived");
+    assert!(b.get("goal").is_none(), "inspect must omit goal: {b}");
+    let (s, _, b) = send_raw(
+        &f.app,
+        "POST",
+        "/v1/tools/inspect",
+        Some(HOST_CODEX_TOKEN),
+        &[],
+        inspect_req,
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "body={b}");
+    assert_eq!(b, json!({"error": {"code": "not_found"}}));
+
+    let ver_after: i64 = sqlx::query_scalar("PRAGMA data_version")
+        .fetch_one(&mut watcher)
+        .await
+        .unwrap();
+    assert_eq!(ver_after, ver_before, "zero writes across all checks");
+}

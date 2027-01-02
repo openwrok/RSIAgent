@@ -7006,6 +7006,24 @@ impl Session {
                     .await?;
             }
         }
+        if kind == "artifact" && !trace_class {
+            let previous_artifact: Option<String> = sqlx::query_scalar(
+                "SELECT body FROM objects WHERE namespace=? AND kind='artifact' AND id=?",
+            )
+            .bind(ctx.namespace())
+            .bind(id)
+            .fetch_optional(&mut *self.tx)
+            .await
+            .map_err(internal)?;
+            if let Some(previous_raw) = previous_artifact
+                && let Ok(previous_val) = lifecycle::parse_strict_json(&previous_raw)
+                && revocation::service_run_body(&previous_val).is_some()
+            {
+                return Err(Error::Conflict(
+                    "service run current form is immutable in place".into(),
+                ));
+            }
+        }
         ensure_level0_revoke_watermark_for_write(&mut self.tx, ctx.namespace()).await?;
         let changed = sqlx::query(
             "INSERT INTO objects(namespace,kind,id,owner,body) VALUES(?,?,?,?,?)

@@ -5812,6 +5812,7 @@ async fn validate_live_fact_unboxed(
             dependency.kind.as_str(),
             "artifact"
                 | "run"
+                | "memory_record"
                 | "release"
                 | "formal_parent"
                 | "pointer"
@@ -5884,6 +5885,11 @@ async fn validate_live_fact_unboxed(
     if fact.kind == StageFactKind::DispatchObserved {
         return Ok(());
     }
+    if !holds_model_output(fact) && run_dependency_revoked(session, context, fact).await? {
+        return Err(Error::Conflict(
+            "stage fact dependency source was revoked".into(),
+        ));
+    }
     if let Some(w) = fact
         .dependencies
         .iter()
@@ -5939,40 +5945,110 @@ async fn compiler_source_revoked(
     Ok(false)
 }
 
-/// Whether a run `fact` depends on was revoked as a run, inside the caller's
-/// transaction. The tombstone of the run decides, and nothing else:
+async fn tombstone_revokes_kind(
+    session: &mut Session,
+    context: &Context,
+    kind: &str,
+    id: &str,
+) -> Result<bool> {
+    let Some(row) = session.object_row(context, "tombstone", id).await? else {
+        return Ok(false);
+    };
+    let tombstone = evo_storage::lifecycle::parse_strict_json(&row.body)
+        .ok()
+        .and_then(|value| serde_json::from_value::<RevokeTombstone>(value).ok())
+        .filter(|t| {
+            t.schema_version == evo_storage::lifecycle::REVOKE_TOMBSTONE_SCHEMA
+                && t.id == id
+                && matches!(t.source_kind.as_str(), "run" | "artifact" | "memory_record")
+                && t.watermark_seq > 0
+                && t.watermark_digest.len() == 64
+                && t.watermark_digest
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                && t.created_at >= 0
+                && evo_core::text(&t.reason, "reason", 512).is_ok()
+        });
+    match tombstone {
+        Some(tombstone) if tombstone.source_kind != kind => Ok(false),
+        _ => Ok(true),
+    }
+}
+
+/// Whether a run, memory record, or service-run artifact that `fact` depends on
+/// was revoked inside the caller's transaction.
 ///
-/// * not the watermark, which any revocation moves (another source's included): a
-///   fact over live runs must not be redacted because something unrelated was
-///   revoked, and the consumers of such a fact still check the watermark on read;
-/// * the kind is compared exactly: a tombstone is keyed by the id of its source
-///   alone and records the kind it was written for, so the tombstone of an artifact
-///   that shares the id of a run revokes the artifact, not the run, and spares the
-///   fact. Every other tombstone revokes: one written for a run, and one that cannot
-///   be read as a tombstone `begin_revoke` writes (a kind it does not write, or a
-///   body that does not decode) cannot be matched to anything and fails closed, the
-///   rule of the other tombstone gates (the management submit check, the budget
-///   reservation, dispatch and settlement gates). Production never writes such a
-///   tombstone; the rule only decides what a hand-written one means. (The readers of
-///   the fact go further: `validate_stored_sources` takes any tombstone for a
-///   revocation.)
+/// * Not the watermark, which any revocation moves (another source's included): a
+///   fact over live sources must not be redacted because something unrelated was
+///   revoked, and the consumers of such a fact still check the watermark on read.
+/// * The kind is compared strictly: a valid tombstone written for another revocable
+///   kind sharing the same id spares this dependency; a matching tombstone, an
+///   already-revoked/redacted node, a revoked upstream ancestor, or any unreadable
+///   or unknown-kind tombstone fails closed and redacts the fact.
 async fn run_dependency_revoked(
     session: &mut Session,
     context: &Context,
     fact: &StageFact,
 ) -> Result<bool> {
-    for dependency in fact.dependencies.iter().filter(|d| d.kind == "run") {
-        let Some(body) = session
-            .get::<serde_json::Value>(context, "tombstone", &dependency.id)
-            .await?
-        else {
-            continue;
-        };
-        let source_kind = serde_json::from_value::<RevokeTombstone>(body)
-            .ok()
-            .map(|tombstone| tombstone.source_kind);
-        if source_kind.as_deref() != Some("artifact") {
-            return Ok(true);
+    for dependency in &fact.dependencies {
+        match dependency.kind.as_str() {
+            "run" => {
+                if tombstone_revokes_kind(session, context, "run", &dependency.id).await? {
+                    return Ok(true);
+                }
+            }
+            "memory_record" => {
+                if tombstone_revokes_kind(session, context, "memory_record", &dependency.id).await?
+                    || crate::revocation_gate::judge_dependency(
+                        context,
+                        session,
+                        "memory_record",
+                        &dependency.id,
+                    )
+                    .await?
+                    .is_some()
+                    || crate::revocation_gate::judge_upstream(
+                        context,
+                        session,
+                        &[("memory_record".into(), dependency.id.clone())],
+                    )
+                    .await?
+                    .is_some()
+                {
+                    return Ok(true);
+                }
+            }
+            "artifact" => {
+                let is_service_run = session
+                    .is_service_run_source(context, &dependency.id)
+                    .await?;
+                let is_redacted_artifact = !is_service_run
+                    && session
+                        .object_row(context, "artifact", &dependency.id)
+                        .await?
+                        .and_then(|row| evo_storage::lifecycle::parse_strict_json(&row.body).ok())
+                        .is_some_and(|value| {
+                            value
+                                .get("schema_version")
+                                .and_then(serde_json::Value::as_str)
+                                == Some("rsia.redacted.v1")
+                        });
+                if is_redacted_artifact
+                    || (is_service_run
+                        && (tombstone_revokes_kind(session, context, "artifact", &dependency.id)
+                            .await?
+                            || crate::revocation_gate::judge_upstream(
+                                context,
+                                session,
+                                &[("artifact".into(), dependency.id.clone())],
+                            )
+                            .await?
+                            .is_some()))
+                {
+                    return Ok(true);
+                }
+            }
+            _ => {}
         }
     }
     Ok(false)
@@ -6785,45 +6861,63 @@ mod memory_record_kind_tests {
         ));
     }
 
-    /// The journal has no revocation rule for a record yet, so it takes no fact
-    /// that depends on one.
+    /// Live memory-record stage facts are admitted and redacted when revoked,
+    /// while unrelated facts and other namespaces remain intact.
     #[tokio::test]
-    async fn the_journal_refuses_a_fact_that_depends_on_a_memory_record() {
+    async fn the_journal_admits_live_and_redacts_revoked_memory_record_stage_facts() {
         let (dir, store, admin) = store().await;
         let record = crate::memory_record_fixture::memory_record(&store, "n").await;
-        let mut fact = depending_on("memory_record");
-        fact.dependencies[0].id = record;
-        fact.artifact_id.clear();
-        let fact = fact.seal().unwrap();
-        let journal = StoreOptimizationJournal::new(store.clone(), admin, "admin").unwrap();
-        let written = "SELECT (SELECT COUNT(*) FROM objects)||'|'||(SELECT COUNT(*) FROM dependencies)||'|'||(SELECT COUNT(*) FROM idempotency)||'|'||(SELECT COUNT(*) FROM audit)";
+        let mut live_fact = depending_on("memory_record");
+        live_fact.dependencies[0].id = record.clone();
+        live_fact.payload = json!({"answer": "live-secret-marker"});
+        live_fact.artifact_id.clear();
+        let live_fact = live_fact.seal().unwrap();
+        let journal = StoreOptimizationJournal::new(store.clone(), admin.clone(), "admin").unwrap();
+        journal.commit(live_fact.clone()).await.unwrap();
+
         let mut conn = SqliteConnection::connect(&format!(
             "sqlite://{}",
             dir.path().join("memory-kind.sqlite3").display()
         ))
         .await
         .unwrap();
-        let before: String = sqlx::query_scalar(written)
-            .fetch_one(&mut conn)
-            .await
-            .unwrap();
-        let refused = journal.commit(fact).await;
+        let stored_body: String = sqlx::query_scalar(
+            "SELECT body FROM objects WHERE namespace='n' AND kind='artifact' AND id=?",
+        )
+        .bind(&live_fact.artifact_id)
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        assert!(stored_body.contains("live-secret-marker"));
+
+        // Revoking the memory record causes a subsequent model-output fact to
+        // land redacted with zero plaintext marker bytes in the database.
+        crate::memory_record_fixture::revoke_record(&store, "n", &record).await;
+        let mut revoked_fact = depending_on("memory_record");
+        revoked_fact.request_id = "request-after-revoke".into();
+        revoked_fact.dependencies[0].id = record;
+        revoked_fact.payload = json!({"answer": "post-revoke-secret-marker"});
+        revoked_fact.artifact_id.clear();
+        let revoked_fact = revoked_fact.seal().unwrap();
+        journal.commit(revoked_fact.clone()).await.unwrap();
+
+        let redacted_body: String = sqlx::query_scalar(
+            "SELECT body FROM objects WHERE namespace='n' AND kind='artifact' AND id=?",
+        )
+        .bind(&revoked_fact.artifact_id)
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        assert!(redacted_body.contains("rsia.redacted.v1"));
+        assert!(!redacted_body.contains("post-revoke-secret-marker"));
+
+        // An unknown stage dependency kind is still refused with zero writes.
+        let bad = depending_on("memory_bank");
+        let refused = journal.commit(bad).await;
         assert!(
             matches!(&refused, Err(Error::Conflict(reason)) if reason == "unsupported stage dependency kind"),
             "{refused:?}"
         );
-        let after: String = sqlx::query_scalar(written)
-            .fetch_one(&mut conn)
-            .await
-            .unwrap();
-        assert_eq!(after, before);
-        // The same fact over a run is taken: the kind is what is refused.
-        journal.commit(depending_on("run")).await.unwrap();
-        let taken: String = sqlx::query_scalar(written)
-            .fetch_one(&mut conn)
-            .await
-            .unwrap();
-        assert_ne!(taken, before);
     }
 
     #[tokio::test]

@@ -45,7 +45,8 @@ const GRADER_RECEIPT_KIND: &str = "independent_grader_receipt_v2";
 const FORMAL_KIND: &str = "formal_evaluation_v2";
 const OUTPUT_KIND: &str = "evaluation_execution_output_v1";
 const RESOURCE_KIND: &str = "evaluation_resource_evidence_v1";
-const MEMORY_RECORD_SCHEMA: &str = "rsia.memory_record_content.v1";
+const MEMORY_RECORD_SCHEMA: &str = crate::formal_authority::MEMORY_RECORD_FORMAL_IDENTITY_SCHEMA;
+const SERVICE_RUN_SCHEMA: &str = crate::formal_authority::SERVICE_RUN_FORMAL_IDENTITY_SCHEMA;
 const ENVELOPE_SCHEMA: &str = "rsia.typed_artifact_envelope.v1";
 const STATISTICS_CHANGED: &str = "formal_complete_batch_statistics_changed";
 
@@ -6176,6 +6177,7 @@ fn validate_node_shape(nodes: &[FormalDependencyNode]) -> Result<()> {
         match (&node.record_kind, node.schema_version.as_str()) {
             (None, "rsia.optimization.source.v1") if node.kind == "run" => {}
             (None, MEMORY_RECORD_SCHEMA) if node.kind == "memory_record" => {}
+            (None, SERVICE_RUN_SCHEMA) if node.kind == "artifact" => {}
             (
                 None,
                 RELEASE_CANDIDATE_SCHEMA | crate::release_store::RELEASE_CANDIDATE_SCHEMA_V2,
@@ -6493,16 +6495,15 @@ async fn dependency_node_identity(
             fingerprint(&authority)?,
         ));
     }
-    if kind == "memory_record" {
-        let record = session
-            .memory_record_witness(ctx, id)
+    if let Some(resolved) =
+        crate::formal_authority::resolve_memory_or_service_run_identity(session, ctx, kind, id)
             .await?
-            .ok_or(Error::NotFound)?;
+    {
         return Ok((
-            MEMORY_RECORD_SCHEMA.into(),
+            resolved.schema_version,
             None,
             id.into(),
-            record.content_sha256,
+            resolved.content_digest,
         ));
     }
     if !matches!(
@@ -9227,8 +9228,21 @@ async fn ga18_candidate_binding(
         }
         let body = bodies.get(&key).ok_or_else(ga18_cycle_error)?;
         let edges = outgoing.get(&key).cloned().unwrap_or_default();
-        let (schema_version, record_kind, logical_id, content_digest) =
-            ga18_node_identity(&key.0, &key.1, body)?;
+        let (schema_version, record_kind, logical_id, content_digest) = if let Some(resolved) =
+            crate::formal_authority::resolve_memory_or_service_run_identity(
+                session, ctx, &key.0, &key.1,
+            )
+            .await?
+        {
+            (
+                resolved.schema_version,
+                None,
+                key.1.clone(),
+                resolved.content_digest,
+            )
+        } else {
+            ga18_node_identity(&key.0, &key.1, body)?
+        };
         nodes.push(FormalDependencyNode {
             kind: key.0,
             id: key.1,
@@ -11549,10 +11563,16 @@ mod memory_record_dependency_tests {
             outgoing_edge_digest: empty.clone(),
             outgoing_edge_count: 0,
         };
-        let content = "rsia.memory_record_content.v1";
+        let content = MEMORY_RECORD_SCHEMA;
         validate_node_shape(&[node("memory_record", content)]).unwrap();
+        assert!(
+            validate_node_shape(&[node("memory_record", "rsia.memory_record_content.v1")]).is_err()
+        );
         assert!(validate_node_shape(&[node("memory_record", "rsia.other.v1")]).is_err());
         assert!(validate_node_shape(&[node("artifact", content)]).is_err());
+        validate_node_shape(&[node("artifact", SERVICE_RUN_SCHEMA)]).unwrap();
+        assert!(validate_node_shape(&[node("memory_record", SERVICE_RUN_SCHEMA)]).is_err());
+        assert!(validate_node_shape(&[node("artifact", "rsia.service_run_archive.v1")]).is_err());
     }
 
     #[tokio::test]
@@ -11568,15 +11588,15 @@ mod memory_record_dependency_tests {
             dependency_node_identity(&mut session, &admin, "memory_record", &id)
                 .await
                 .unwrap();
-        assert_eq!(schema, "rsia.memory_record_content.v1");
+        assert_eq!(schema, MEMORY_RECORD_SCHEMA);
         assert_eq!(record_kind, None);
         assert_eq!(logical_id, id);
-        let witness = session
-            .memory_record_witness(&admin, &id)
+        let identity = session
+            .memory_record_formal_identity(&admin, &id)
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(content, witness.content_sha256);
+        assert_eq!(content, identity.content_digest);
         let missing = format!("memrec_{}", "0".repeat(32));
         assert!(matches!(
             dependency_node_identity(&mut session, &admin, "memory_record", &missing).await,

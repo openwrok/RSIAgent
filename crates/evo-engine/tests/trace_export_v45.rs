@@ -118,7 +118,8 @@ async fn setup() -> (
 
 #[tokio::test]
 async fn trace_export_loads_actual_authorized_run_and_preserves_event_identity() {
-    let (_dir, service, host, config) = setup().await;
+    let (dir, service, host, config) = setup().await;
+    let db_path = dir.path().join("service.sqlite3");
     let admin = context("admin", Role::Admin);
     let agent = context("agent-a", Role::Agent);
     let request = Prepare {
@@ -404,30 +405,55 @@ async fn trace_export_loads_actual_authorized_run_and_preserves_event_identity()
             "service run snapshot differs",
         ),
     ] {
+        use evo_storage::sqlx::Connection as _;
         let mut session = service.store().session().await.unwrap();
         let mut changed = serde_json::to_value(&prepared.run).unwrap();
         changed[field] = json!(value);
-        session
+        let put_err = session
             .put(&host, "artifact", &prepared.run.id, agent.actor(), &changed)
             .await
-            .unwrap();
-        session.commit().await.unwrap();
+            .expect_err("Session::put must refuse in-place service run mutation");
+        assert!(
+            matches!(put_err, Error::Conflict(ref msg) if msg == "service run current form is immutable in place"),
+            "{put_err:?}"
+        );
+        drop(session);
+        let mut conn = evo_storage::sqlx::SqliteConnection::connect(&format!(
+            "sqlite://{}",
+            db_path.display()
+        ))
+        .await
+        .unwrap();
+        evo_storage::sqlx::query(
+            "UPDATE objects SET body=? WHERE namespace=? AND kind='artifact' AND id=?",
+        )
+        .bind(changed.to_string())
+        .bind(host.namespace())
+        .bind(&prepared.run.id)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        conn.close().await.unwrap();
         assert!(
             matches!(service.record_service_facts(&host, &prepared.run.id).await,
             Err(Error::Conflict(message)) if message == expected)
         );
-        let mut session = service.store().session().await.unwrap();
-        session
-            .put(
-                &host,
-                "artifact",
-                &prepared.run.id,
-                agent.actor(),
-                &prepared.run,
-            )
-            .await
-            .unwrap();
-        session.commit().await.unwrap();
+        let mut conn = evo_storage::sqlx::SqliteConnection::connect(&format!(
+            "sqlite://{}",
+            db_path.display()
+        ))
+        .await
+        .unwrap();
+        evo_storage::sqlx::query(
+            "UPDATE objects SET body=? WHERE namespace=? AND kind='artifact' AND id=?",
+        )
+        .bind(serde_json::to_string(&prepared.run).unwrap())
+        .bind(host.namespace())
+        .bind(&prepared.run.id)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        conn.close().await.unwrap();
     }
     let opaque_body = b"opaque old conversation without authenticated events".to_vec();
     let opaque = StoredTraceAuthority {

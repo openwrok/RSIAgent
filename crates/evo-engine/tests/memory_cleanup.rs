@@ -1,19 +1,43 @@
 //! Memory cleanup async management job (`memory.cleanup.run`; plan2:AM-07,
-//! plan2:AM-16, plan2:A1-13, plan2:A1-14, plan2:A1-17, plan2:D-84).
+//! plan2:AM-16, plan2:AM-50, plan2:A1-13, plan2:A1-14, plan2:A1-17, plan2:D-84,
+//! plan2:RV-60, plan2:RV-61).
+use evo_core::capacity::{CapacityItem, MAX_ARCHIVED_SERVICE_RUNS, MAX_RUNS};
 use evo_core::clock::Clock;
-use evo_core::{Context, Error, Role};
+use evo_core::contract::{
+    CapabilityLevel, HostCapabilities, HostSurfaceClassificationV2, HostSurfaceRegistrationV2,
+    ReviewedHostSourceEnvelopeV1, SurfaceCoverage, SystemSnapshot,
+};
+use evo_core::evidence::{ExecutionAttestation, Purpose, TaskOrigin};
+use evo_core::extraction_permit::ExtractionPermit;
+use evo_core::optimization::{OptimizationTrace, TraceOutcome};
+use evo_core::{
+    Context, EntityKind, Error, Feedback, HostAttribution, Inspect, Outcome, Prepare, Proposal,
+    Role, ServiceRunIngress, hash,
+};
 use evo_engine::dispatch::{
     CommandConfig, CommandError, InstanceKind, ManagementDispatcher, ManagementJobStatusV1,
     ManagementOutcome,
 };
+use evo_engine::evidence::{StoredRunRecord, StoredTraceAuthority};
+use evo_engine::release_store::{ReleaseStore, TrustedHostExecutionEvidence};
+use evo_engine::service::{
+    CompleteHostPrepareConfig, HostPrepareConfig, HostService, RunHostScope,
+};
+use evo_storage::lifecycle::{BackupManifest, CleanupState, LifecycleStore, TypedObjectRef};
 use evo_storage::memory::banks::{
     ArchiveBankRequest, ConfigureBankRequest, CreateBankRequest, DataUse,
 };
 use evo_storage::memory::cleanup::DeletedReceipt;
+use evo_storage::memory::error::MemoryError;
+use evo_storage::memory::ingest::{
+    CodeRoundInput, IngestCandidate, IngestInput, IngestPreflight, IngestPreflightRequest,
+    IngestStatus,
+};
+use evo_storage::memory::run_archive::ServiceRunArchive;
 use evo_storage::sqlx::{self, Connection, Row, SqliteConnection};
 use evo_storage::{ManagementJobState, Store};
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -676,33 +700,6 @@ async fn memory_cleanup_run_refuses_with_zero_writes() {
             "expected invalid_input, got {err:?}"
         );
     }
-    assert_eq!(db_state(&f.path).await, before);
-
-    // Service-run archiving entry point stays explicitly unwired until its dedicated wiring lands:
-    // passing run_archive_after_days >= 30 refuses with management_operation_not_wired
-    // and writes nothing.
-    let err = f
-        .dispatcher
-        .execute(
-            &f.admin,
-            "memory.cleanup.run",
-            json!({
-                "request_key": "cl-run-arch-blocked",
-                "bank_id": f.bank_id,
-                "receipt_retention_days": 30,
-                "run_archive_after_days": 30,
-            }),
-        )
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(
-            err,
-            CommandError::Engine(Error::Invalid(ref code))
-                if code == "management_operation_not_wired"
-        ),
-        "expected management_operation_not_wired, got {err:?}"
-    );
     assert_eq!(db_state(&f.path).await, before);
 
     // Missing bank and cross-namespace bank -> NotFound, zero writes.
@@ -2709,5 +2706,2181 @@ async fn concurrent_writer_wait_during_full_page_receipt_export() {
     let max = waits_ms[n - 1];
     println!(
         "CLEANUP_EXPORT_WRITER_WAIT_STATS pages=10 total_cleanup_ms={total_cleanup_ms:.2} writer_ops={n} median_ms={median:.2} p95_ms={p95:.2} max_ms={max:.2}"
+    );
+}
+
+// ===========================================================================
+// Service-run archiving engine wiring (plan2:AM-50, plan2:A1-13, plan2:A1-14,
+// plan2:A1-17, plan2:D-84, plan2:RV-60, plan2:RV-61)
+// ===========================================================================
+
+async fn test_host_service(
+    admin: &Context,
+    store: Store,
+) -> (HostService, Context, Context, HostPrepareConfig) {
+    let source = ReviewedHostSourceEnvelopeV1 {
+        schema_version: "rsia.host_source_envelope.v1".into(),
+        source_kind: "reviewed_fixture".into(),
+        source_schema: "rsia.host_reviewed_declarations.v1".into(),
+        extractor_version: "rsia.host_reviewed_declarations.extractor.v1".into(),
+        original_utf8: concat!(
+            "{\"schema_version\":\"rsia.host_reviewed_declarations.v1\",",
+            "\"host\":\"reference-host\",\"host_version\":\"1.0.0\",\"declarations\":[",
+            "{\"name\":\"model\",\"value_type\":\"string\",\"enum_values\":[],",
+            "\"default\":{\"kind\":\"none\"}}]}"
+        )
+        .into(),
+    };
+    let registration = HostSurfaceRegistrationV2 {
+        adapter_version: "1.0.0".into(),
+        classifications: vec![HostSurfaceClassificationV2 {
+            name: "model".into(),
+            coverage: SurfaceCoverage::RuntimeOwned,
+            mapped_field: None,
+            consumer: None,
+            reason: "model identity remains host-owned in this ToolOnly fixture".into(),
+            renamed_from: None,
+            test_ref: None,
+            capability: None,
+        }],
+        retired: vec![],
+    };
+    ReleaseStore::register_host_surface_from_source(
+        admin,
+        &store,
+        "surface-1",
+        source,
+        registration,
+        None,
+    )
+    .await
+    .unwrap();
+    let host = Context::new("ns-a", "host-1", Role::Host).unwrap();
+    let agent = Context::new("ns-a", "agent-1", Role::Agent).unwrap();
+    let service = HostService::new(store, host.clone()).unwrap();
+    let config = HostPrepareConfig {
+        profile_id: "default".into(),
+        system_snapshot: SystemSnapshot {
+            schema_version: "rsia.system_snapshot.v2".into(),
+            profile_id: "default".into(),
+            host_id: "reference-host".into(),
+            host_version: "1.0.0".into(),
+            model_id: "disabled".into(),
+            mandatory_context_digest: hash(b"mandatory"),
+            tools: vec![],
+        },
+        host_surface_id: "surface-1".into(),
+        host_capabilities: HostCapabilities {
+            available: BTreeSet::from(["fs_read".into()]),
+            granted: BTreeSet::from(["fs_read".into()]),
+        },
+        evolution_enabled: false,
+        capability_level: CapabilityLevel::ToolOnly,
+    };
+    (service, host, agent, config)
+}
+
+async fn backdate_service_run(path: &Path, run_id: &str, created_at_secs: i64) {
+    let mut conn = raw(path).await;
+    let body: String = sqlx::query_scalar(
+        "SELECT body FROM objects WHERE namespace='ns-a' AND kind='artifact' AND id=?",
+    )
+    .bind(run_id)
+    .fetch_one(&mut conn)
+    .await
+    .unwrap();
+    let mut value: Value = serde_json::from_str(&body).unwrap();
+    value["created_at"] = json!(created_at_secs);
+    sqlx::query("UPDATE objects SET body=? WHERE namespace='ns-a' AND kind='artifact' AND id=?")
+        .bind(value.to_string())
+        .bind(run_id)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+}
+
+async fn set_run_host_meta(path: &Path, run_id: &str, host_class: &str, session_id: Option<&str>) {
+    let mut conn = raw(path).await;
+    let body: String = sqlx::query_scalar(
+        "SELECT body FROM objects WHERE namespace='ns-a' AND kind='artifact' AND id=?",
+    )
+    .bind(run_id)
+    .fetch_one(&mut conn)
+    .await
+    .unwrap();
+    let mut value: Value = serde_json::from_str(&body).unwrap();
+    value["host_class"] = json!(host_class);
+    value["ingress"] = json!("http");
+    if let Some(sid) = session_id {
+        value["session_id"] = json!(sid);
+    }
+    sqlx::query("UPDATE objects SET body=? WHERE namespace='ns-a' AND kind='artifact' AND id=?")
+        .bind(value.to_string())
+        .bind(run_id)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+}
+
+async fn seed_archived_service_runs(path: &Path, count: u64) {
+    if count == 0 {
+        return;
+    }
+    let d = digest();
+    execute_sql(
+        path,
+        &format!(
+            "BEGIN;
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<{count})
+             INSERT INTO objects(namespace,kind,id,owner,body)
+             SELECT 'seed-ns-'||(i%3),'artifact','seed-arch-'||i,'agent',
+                    json_object(
+                        'schema_version','rsia.service_run_archive.v1',
+                        'id','seed-arch-'||i,
+                        'owner','agent',
+                        'snapshot_id','snap-seed',
+                        'created_at',1,
+                        'original_sha256','{d}',
+                        'archived_at_ms',2000
+                    )
+             FROM n;
+             COMMIT;"
+        ),
+    )
+    .await;
+}
+
+async fn seed_old_service_run_direct(path: &Path, id: &str, created_at_secs: i64) {
+    let body = json!({
+        "id": id,
+        "owner": "agent-1",
+        "goal": format!("goal-marker-{id}"),
+        "snapshot_id": "snap-direct",
+        "improver_version": "unavailable",
+        "capabilities": ["fs_read"],
+        "status": "prepared",
+        "source": "trusted_host_snapshot",
+        "created_at": created_at_secs,
+        "host_class": "claude",
+        "ingress": "http",
+    });
+    let mut conn = raw(path).await;
+    sqlx::query(
+        "INSERT INTO objects(namespace,kind,id,owner,body) VALUES('ns-a','artifact',?,'agent-1',?)",
+    )
+    .bind(id)
+    .bind(body.to_string())
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO dependencies(namespace,src_kind,src_id,dst_kind,dst_id) VALUES('ns-a','artifact',?,'artifact','snap-direct')",
+    )
+    .bind(id)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+}
+
+async fn seed_many_old_service_runs(path: &Path, prefix: &str, count: usize, base_ts: i64) {
+    let mut sql = String::from("BEGIN;\n");
+    for i in 1..=count {
+        let id = format!("{prefix}-{i:04}");
+        let ts = base_ts + i as i64;
+        sql.push_str(&format!(
+            "INSERT INTO objects(namespace,kind,id,owner,body) VALUES('ns-a','artifact','{id}','agent-1',\
+             '{{\"id\":\"{id}\",\"owner\":\"agent-1\",\"goal\":\"goal-{id}\",\"snapshot_id\":\"snap-direct\",\
+             \"improver_version\":\"unavailable\",\"capabilities\":[\"fs_read\"],\"status\":\"prepared\",\
+             \"source\":\"trusted_host_snapshot\",\"created_at\":{ts},\"host_class\":\"claude\",\"ingress\":\"http\"}}');\n\
+             INSERT INTO dependencies(namespace,src_kind,src_id,dst_kind,dst_id) VALUES('ns-a','artifact','{id}','artifact','snap-direct');\n"
+        ));
+    }
+    sql.push_str("COMMIT;\n");
+    execute_sql(path, &sql).await;
+}
+
+async fn archived_service_run_count(path: &Path) -> i64 {
+    let mut conn = raw(path).await;
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM objects WHERE kind='artifact' AND json_extract(body,'$.schema_version')='rsia.service_run_archive.v1'",
+    )
+    .fetch_one(&mut conn)
+    .await
+    .unwrap()
+}
+
+fn session_capture_trace(
+    trace_id: &str,
+    run_id: &str,
+    session_id: &str,
+    excerpt: &str,
+) -> StoredTraceAuthority {
+    let header = format!(
+        "{{\"batch\":1,\"project_scope\":\"proj:3d6616fc5184f154f01ace6a707c2465\",\"run_id\":\"{run_id}\",\"schema\":\"rsia.capture_source_header.v1\",\"session_id\":\"{session_id}\",\"tool\":\"claude-code\"}}\n"
+    );
+    let mut body = Vec::new();
+    body.extend_from_slice(header.as_bytes());
+    let excerpt_start = body.len();
+    body.extend_from_slice(excerpt.as_bytes());
+    let excerpt_end = body.len();
+    StoredTraceAuthority {
+        schema_version: "rsia.optimization.source.v1".into(),
+        record: StoredRunRecord {
+            id: trace_id.into(),
+            body: body.clone(),
+            parent_family: "rsia-capture-sessions".into(),
+            task_origin: TaskOrigin::TrustedRun,
+            execution_attestation: ExecutionAttestation::TrustedHost,
+            purpose: Purpose::Development,
+        },
+        trace: OptimizationTrace {
+            run_id: trace_id.into(),
+            parent_family: "rsia-capture-sessions".into(),
+            source_digest: hash(&body),
+            purpose: Purpose::Development,
+            outcome: TraceOutcome::Success,
+            diagnosis: None,
+            excerpt: excerpt.into(),
+            seed: 1,
+        },
+        excerpt_start,
+        excerpt_end,
+    }
+}
+
+#[tokio::test]
+async fn archived_service_runs_is_accepted_just_below_the_limit() {
+    let f = fixture().await;
+    seed_archived_service_runs(&f.path, MAX_ARCHIVED_SERVICE_RUNS - 1).await;
+    let old_secs = f.now_ms / 1000 - 31 * 86_400;
+    seed_old_service_run_direct(&f.path, "run-200k", old_secs).await;
+
+    let (done, result) = run_cleanup(
+        &f,
+        json!({
+            "request_key": "arch-200k-ok",
+            "bank_id": f.bank_id,
+            "receipt_retention_days": 30,
+            "run_archive_after_days": 30,
+        }),
+    )
+    .await;
+    assert_eq!(done.state, ManagementJobState::Succeeded, "{done:?}");
+    assert_eq!(done.error_code, None);
+    assert_eq!(result["runs_archived"], 1);
+    assert_eq!(
+        archived_service_run_count(&f.path).await,
+        MAX_ARCHIVED_SERVICE_RUNS as i64
+    );
+}
+
+#[tokio::test]
+async fn archived_service_runs_is_refused_at_the_limit() {
+    // Part A: at 200,000 archived service runs, submit with run_archive_after_days
+    // refuses with 409 service_run_archive_capacity_exceeded and writes nothing.
+    let f = fixture().await;
+    let old_secs = f.now_ms / 1000 - 31 * 86_400;
+    seed_archived_service_runs(&f.path, MAX_ARCHIVED_SERVICE_RUNS - 1).await;
+    seed_old_service_run_direct(&f.path, "run-fill-last", old_secs).await;
+
+    let fill_req = json!({
+        "request_key": "arch-fill-200k",
+        "bank_id": f.bank_id,
+        "receipt_retention_days": 30,
+        "run_archive_after_days": 30,
+    });
+    let (filled, _) = run_cleanup(&f, fill_req.clone()).await;
+    assert_eq!(filled.state, ManagementJobState::Succeeded);
+    assert_eq!(
+        archived_service_run_count(&f.path).await,
+        MAX_ARCHIVED_SERVICE_RUNS as i64
+    );
+
+    seed_old_service_run_direct(&f.path, "run-over-cap", old_secs).await;
+    let before = db_state(&f.path).await;
+    let err = f
+        .dispatcher
+        .execute(
+            &f.admin,
+            "memory.cleanup.run",
+            json!({
+                "request_key": "arch-over-cap",
+                "bank_id": f.bank_id,
+                "receipt_retention_days": 30,
+                "run_archive_after_days": 30,
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            CommandError::Engine(Error::Conflict(ref code))
+                if code == "service_run_archive_capacity_exceeded"
+        ),
+        "expected service_run_archive_capacity_exceeded, got {err:?}"
+    );
+    assert_eq!(
+        db_state(&f.path).await,
+        before,
+        "submit refusal must write nothing"
+    );
+
+    // Same-key replay of the earlier job still succeeds at the bound with zero writes.
+    let replay = f
+        .dispatcher
+        .execute(&f.admin, "memory.cleanup.run", fill_req)
+        .await
+        .unwrap();
+    let ManagementOutcome::Job(replayed_job) = replay else {
+        panic!("expected Job outcome");
+    };
+    assert_eq!(replayed_job.id, filled.id);
+    assert_eq!(db_state(&f.path).await, before);
+
+    // Cleanup without run_archive_after_days still succeeds at the archive bound.
+    let (plain, plain_res) = run_cleanup(
+        &f,
+        json!({
+            "request_key": "cleanup-no-run-archive-at-cap",
+            "bank_id": f.bank_id,
+            "receipt_retention_days": 30,
+        }),
+    )
+    .await;
+    assert_eq!(plain.state, ManagementJobState::Succeeded);
+    assert_eq!(plain_res["runs_archived"], 0);
+
+    // Part B (plan2:A1-17): pre-seeded to 199,999 with 2 eligible runs and
+    // 1 eligible idle memory record -> archives 1 run, completes memory record
+    // archiving, and finishes `blocked` with `service_run_archive_capacity_exceeded`.
+    let f2 = fixture().await;
+    seed_archived_service_runs(&f2.path, MAX_ARCHIVED_SERVICE_RUNS - 1).await;
+    seed_old_service_run_direct(&f2.path, "run-older", f2.now_ms / 1000 - 40 * 86_400).await;
+    seed_old_service_run_direct(&f2.path, "run-newer", f2.now_ms / 1000 - 31 * 86_400).await;
+    seed_record(
+        &f2.path,
+        &f2.bank_id,
+        "rec-idle-still-archives",
+        "proj:p",
+        "extracted",
+        "active",
+        1,
+        None,
+        f2.now_ms - 20 * DAY_MS,
+    )
+    .await;
+    sync_counters(&f2.path, &f2.bank_id, 1).await;
+
+    let (blocked, blocked_res) = run_cleanup(
+        &f2,
+        json!({
+            "request_key": "arch-midway-blocked",
+            "bank_id": f2.bank_id,
+            "receipt_retention_days": 30,
+            "run_archive_after_days": 30,
+            "idle_archive_after_days": 14,
+        }),
+    )
+    .await;
+    assert_eq!(blocked.state, ManagementJobState::Blocked, "{blocked:?}");
+    assert_eq!(
+        blocked.error_code.as_deref(),
+        Some("service_run_archive_capacity_exceeded")
+    );
+    assert_eq!(blocked_res["runs_archived"], 1);
+    assert_eq!(blocked_res["records_archived"], 1);
+    assert_eq!(
+        archived_service_run_count(&f2.path).await,
+        MAX_ARCHIVED_SERVICE_RUNS as i64
+    );
+
+    let mut conn = raw(&f2.path).await;
+    let older_schema: Option<String> = sqlx::query_scalar(
+        "SELECT json_extract(body,'$.schema_version') FROM objects WHERE namespace='ns-a' AND kind='artifact' AND id='run-older'",
+    )
+    .fetch_one(&mut conn)
+    .await
+    .unwrap();
+    let newer_schema: Option<String> = sqlx::query_scalar(
+        "SELECT json_extract(body,'$.schema_version') FROM objects WHERE namespace='ns-a' AND kind='artifact' AND id='run-newer'",
+    )
+    .fetch_one(&mut conn)
+    .await
+    .unwrap();
+    let rec_state: String = sqlx::query_scalar(
+        "SELECT state FROM memory_records WHERE record_id='rec-idle-still-archives'",
+    )
+    .fetch_one(&mut conn)
+    .await
+    .unwrap();
+    assert_eq!(older_schema.as_deref(), Some("rsia.service_run_archive.v1"));
+    assert_eq!(newer_schema, None);
+    assert_eq!(rec_state, "archived");
+}
+
+#[tokio::test]
+async fn archived_run_leaves_the_run_count() {
+    let f = fixture().await;
+    let (service, _host, agent, config) = test_host_service(&f.admin, f.store.clone()).await;
+
+    let old_run = service
+        .prepare(
+            &agent,
+            Prepare {
+                request_key: "prep-old-31d".into(),
+                goal: "old-goal-count-test".into(),
+                capabilities: vec!["fs_read".into()],
+            },
+            &config,
+        )
+        .await
+        .unwrap();
+    let young_run = service
+        .prepare(
+            &agent,
+            Prepare {
+                request_key: "prep-young-29d".into(),
+                goal: "young-goal-count-test".into(),
+                capabilities: vec!["fs_read".into()],
+            },
+            &config,
+        )
+        .await
+        .unwrap();
+    backdate_service_run(&f.path, &old_run.run.id, f.now_ms / 1000 - 31 * 86_400).await;
+    backdate_service_run(&f.path, &young_run.run.id, f.now_ms / 1000 - 29 * 86_400).await;
+
+    let fill = MAX_RUNS - 2;
+    execute_sql(
+        &f.path,
+        &format!(
+            "BEGIN;
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<{fill})
+             INSERT INTO objects(namespace,kind,id,owner,body)
+             SELECT 'ns-a','run','filler-run-'||i,'agent-1',json_object('id','filler-run-'||i) FROM n;
+             COMMIT;"
+        ),
+    )
+    .await;
+
+    let refused = service
+        .prepare(
+            &agent,
+            Prepare {
+                request_key: "prep-after-archive".into(),
+                goal: "new-run-after-slot-freed".into(),
+                capabilities: vec!["fs_read".into()],
+            },
+            &config,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(refused, Error::Capacity(ref c) if c.item == CapacityItem::Run && c.used == MAX_RUNS),
+        "expected Run capacity conflict, got {refused:?}"
+    );
+
+    let (done, result) = run_cleanup(
+        &f,
+        json!({
+            "request_key": "cleanup-free-run-slot",
+            "bank_id": f.bank_id,
+            "receipt_retention_days": 30,
+            "run_archive_after_days": 30,
+        }),
+    )
+    .await;
+    assert_eq!(done.state, ManagementJobState::Succeeded);
+    assert_eq!(result["runs_archived"], 1);
+
+    let mut session = f.store.session().await.unwrap();
+    assert_eq!(
+        session.capacity_used(CapacityItem::Run).await.unwrap(),
+        MAX_RUNS - 1
+    );
+    drop(session);
+
+    let admitted = service
+        .prepare(
+            &agent,
+            Prepare {
+                request_key: "prep-after-archive".into(),
+                goal: "new-run-after-slot-freed".into(),
+                capabilities: vec!["fs_read".into()],
+            },
+            &config,
+        )
+        .await
+        .unwrap();
+    assert_eq!(admitted.run.owner, "agent-1");
+
+    let refused_again = service
+        .prepare(
+            &agent,
+            Prepare {
+                request_key: "prep-over-again".into(),
+                goal: "blocked-by-unarchived-run".into(),
+                capabilities: vec!["fs_read".into()],
+            },
+            &config,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        refused_again,
+        Error::Capacity(c) if c.item == CapacityItem::Run
+    ));
+}
+
+/// plan2:AM-50, plan2:A1-17: exact eligibility filtering (31d eligible,
+/// expired-snapshot-freed in the same cleanup job, 29d untouched, unexpired
+/// snapshot-anchored untouched, open-revocation-cleanup untouched), in-place
+/// rewrite without `goal` in `objects` or `idempotency`, and edges preserved.
+#[tokio::test]
+async fn service_run_archive_rewrites_only_eligible_runs() {
+    let f = fixture().await;
+    let (service, _host, agent, config) = test_host_service(&f.admin, f.store.clone()).await;
+
+    let secret_marker = "UNIQUE_ARCHIVED_GOAL_MARKER_9481";
+    let run_31d = service
+        .prepare(
+            &agent,
+            Prepare {
+                request_key: "k-31d-eligible".into(),
+                goal: secret_marker.into(),
+                capabilities: vec!["fs_read".into()],
+            },
+            &config,
+        )
+        .await
+        .unwrap();
+    let run_exp_snap = service
+        .prepare(
+            &agent,
+            Prepare {
+                request_key: "k-31d-exp-snap".into(),
+                goal: "freed-after-expired-snapshot".into(),
+                capabilities: vec!["fs_read".into()],
+            },
+            &config,
+        )
+        .await
+        .unwrap();
+    let run_29d = service
+        .prepare(
+            &agent,
+            Prepare {
+                request_key: "k-29d-young".into(),
+                goal: "keep-29d".into(),
+                capabilities: vec!["fs_read".into()],
+            },
+            &config,
+        )
+        .await
+        .unwrap();
+    let run_anchored = service
+        .prepare(
+            &agent,
+            Prepare {
+                request_key: "k-31d-anchored".into(),
+                goal: "keep-anchored".into(),
+                capabilities: vec!["fs_read".into()],
+            },
+            &config,
+        )
+        .await
+        .unwrap();
+    let run_revoking = service
+        .prepare(
+            &agent,
+            Prepare {
+                request_key: "k-31d-revoking".into(),
+                goal: "keep-revoking".into(),
+                capabilities: vec!["fs_read".into()],
+            },
+            &config,
+        )
+        .await
+        .unwrap();
+
+    let now_secs = f.now_ms / 1000;
+    backdate_service_run(&f.path, &run_31d.run.id, now_secs - 31 * 86_400).await;
+    backdate_service_run(&f.path, &run_exp_snap.run.id, now_secs - 31 * 86_400).await;
+    backdate_service_run(&f.path, &run_29d.run.id, now_secs - 29 * 86_400).await;
+    backdate_service_run(&f.path, &run_anchored.run.id, now_secs - 31 * 86_400).await;
+    backdate_service_run(&f.path, &run_revoking.run.id, now_secs - 31 * 86_400).await;
+
+    let d = digest();
+    // Expired snapshot anchoring run_exp_snap must be deleted in Step 1 so Step 1b
+    // archives run_exp_snap in the same cleanup job.
+    execute_sql(
+        &f.path,
+        &format!(
+            "INSERT INTO memory_snapshots(snapshot_id,bank_id,bank_epoch_id,freeze_request_id,anchor_run_id,allowed_scopes_json,read_watermark_seq,ns_revoke_seq,ns_revoke_digest,index_version,initial_lease_secs,request_digest,first_response_digest,created_at_ms,expires_at_ms)
+             VALUES('snap-anchor-exp','{bank}','{epoch}','fr-exp','{exp_run}','[\"project\"]',0,0,'{d}','v1',3600,'{d}','{d}',{exp_created},{exp_at});
+             INSERT INTO memory_snapshots(snapshot_id,bank_id,bank_epoch_id,freeze_request_id,anchor_run_id,allowed_scopes_json,read_watermark_seq,ns_revoke_seq,ns_revoke_digest,index_version,initial_lease_secs,request_digest,first_response_digest,created_at_ms,expires_at_ms)
+             VALUES('snap-anchor-live','{bank}','{epoch}','fr-live','{live_run}','[\"project\"]',0,0,'{d}','v1',3600,'{d}','{d}',{live_created},{live_exp});
+             INSERT INTO revoke_cleanup_jobs(namespace,job_id,source_kind,source_id,watermark_seq,watermark_digest,state,processed_nodes,created_at,updated_at)
+             VALUES('ns-a','rcj-open','artifact','{rev_run}',1,'{d}','running',0,1,1);",
+            bank = f.bank_id,
+            epoch = f.bank_epoch_id,
+            exp_run = run_exp_snap.run.id,
+            exp_created = f.now_ms - 2 * DAY_MS,
+            exp_at = f.now_ms - 5_000,
+            live_run = run_anchored.run.id,
+            live_created = f.now_ms - 1_000,
+            live_exp = f.now_ms + DAY_MS,
+            rev_run = run_revoking.run.id,
+        ),
+    )
+    .await;
+
+    let mut conn = raw(&f.path).await;
+    let edges_before: Vec<(String, String)> = sqlx::query_as(
+        "SELECT dst_kind, dst_id FROM dependencies WHERE namespace='ns-a' AND src_kind='artifact' AND src_id=? ORDER BY dst_kind, dst_id",
+    )
+    .bind(&run_31d.run.id)
+    .fetch_all(&mut conn)
+    .await
+    .unwrap();
+
+    let (done, result) = run_cleanup(
+        &f,
+        json!({
+            "request_key": "cleanup-eligible-runs",
+            "bank_id": f.bank_id,
+            "receipt_retention_days": 30,
+            "run_archive_after_days": 30,
+        }),
+    )
+    .await;
+    assert_eq!(done.state, ManagementJobState::Succeeded, "{done:?}");
+    assert_eq!(result["snapshots_deleted"], 1);
+    assert_eq!(result["runs_archived"], 2);
+
+    for archived_id in [&run_31d.run.id, &run_exp_snap.run.id] {
+        let body: String = sqlx::query_scalar(
+            "SELECT body FROM objects WHERE namespace='ns-a' AND kind='artifact' AND id=?",
+        )
+        .bind(archived_id)
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        let parsed: ServiceRunArchive = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed.id, *archived_id);
+        assert_eq!(parsed.owner, "agent-1");
+    }
+    for untouched in [&run_29d.run.id, &run_anchored.run.id, &run_revoking.run.id] {
+        let schema: Option<String> = sqlx::query_scalar(
+            "SELECT json_extract(body,'$.schema_version') FROM objects WHERE namespace='ns-a' AND kind='artifact' AND id=?",
+        )
+        .bind(untouched)
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        assert_eq!(schema, None, "run {untouched} must not be archived");
+    }
+    let obj_hits: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM objects WHERE instr(body, ?)>0")
+        .bind(secret_marker)
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    let idem_hits: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM idempotency WHERE instr(response, ?)>0")
+            .bind(secret_marker)
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+    assert_eq!((obj_hits, idem_hits), (0, 0));
+    let edges_after: Vec<(String, String)> = sqlx::query_as(
+        "SELECT dst_kind, dst_id FROM dependencies WHERE namespace='ns-a' AND src_kind='artifact' AND src_id=? ORDER BY dst_kind, dst_id",
+    )
+    .bind(&run_31d.run.id)
+    .fetch_all(&mut conn)
+    .await
+    .unwrap();
+    assert_eq!(edges_after, edges_before);
+}
+
+/// plan2:AM-50, plan2:A1-17, plan2:RV-60, plan2:RV-61: every write path on an
+/// archived service run (`prepare` replay, `feedback`, `propose`, session
+/// `record_trace_with_attribution`, `record_service_facts`, new `ingest_trace`)
+/// refuses with `run_archived` (410) and zero writes, cross-caller/scope checks
+/// stay 404, pre-archive `ingest_trace` replays with `replayed=true`, and
+/// read-only `run_host_scope` + scoped `inspect_with_host_class` (`Run` without
+/// `goal`, and `Receipt`) keep working.
+#[tokio::test]
+async fn archived_run_refuses_new_work_and_replays_old_ingest() {
+    let f = fixture().await;
+    let (service, host, agent, config) = test_host_service(&f.admin, f.store.clone()).await;
+    let other_agent = Context::new("ns-a", "agent-2", Role::Agent).unwrap();
+    let sid = "80e1389982d550e59904e270c13f226e";
+
+    {
+        let mut session = f.store.session().await.unwrap();
+        session
+            .configure_memory_bank(
+                &f.admin,
+                &ConfigureBankRequest {
+                    request_key: "enable-ext-410".into(),
+                    bank_id: f.bank_id.clone(),
+                    allow_host_scope_promotion: None,
+                    extraction_enabled: Some(true),
+                },
+            )
+            .await
+            .unwrap();
+        session.commit().await.unwrap();
+    }
+
+    let tool_source = evo_core::contract::ToolSourceV1 {
+        schema_version: evo_core::contract::TOOL_SOURCE_SCHEMA.into(),
+        domain: "mcp_protocol".into(),
+        producer_id: "rmcp.ToolRouter.list_all".into(),
+        producer_version: "rmcp-3.3.0".into(),
+        definitions: serde_json::from_str(include_str!(
+            "fixtures/ag168-actual-mcp-descriptors.json"
+        ))
+        .unwrap(),
+    };
+    let complete_cfg = CompleteHostPrepareConfig::from_producer(&config, tool_source).unwrap();
+    let p_archive = Prepare {
+        request_key: "k-arch-410".into(),
+        goal: "SECRET_GOAL_410_CHECK".into(),
+        capabilities: vec!["fs_read".into()],
+    };
+    let run_31d = service
+        .prepare_complete(&agent, p_archive.clone(), &complete_cfg)
+        .await
+        .unwrap();
+    set_run_host_meta(&f.path, &run_31d.run.id, "claude", Some(sid)).await;
+
+    // Record a real HostApplicationRecord receipt referencing run_31d before archiving
+    // so scoped inspect_with_host_class(EntityKind::Receipt) is verified post-archive.
+    let snap = service
+        .read_run_snapshot(&host, &run_31d.run.id)
+        .await
+        .unwrap();
+    let app_rec = service
+        .record_application(
+            &host,
+            &run_31d.run.id,
+            TrustedHostExecutionEvidence {
+                actual_request_material: snap.request_material.clone(),
+                environment_digest: snap.environment_digest.clone(),
+                host_surface_digest: snap.host_surface_digest.clone(),
+                host_capabilities_digest: snap.host_capabilities_digest.clone(),
+                offered: vec![],
+                attached: vec![],
+                used: vec![],
+                execution_receipt_id: None,
+                truncated: false,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Commit one pre-archive ingest on run_31d.
+    let d = digest();
+    let pre_ingest = IngestInput {
+        bank_id: f.bank_id.clone(),
+        bank_epoch_id: f.bank_epoch_id.clone(),
+        ingest_id: "ing-before-archive".into(),
+        run_id: run_31d.run.id.clone(),
+        scope_id: "project".into(),
+        role_tag: "coder".into(),
+        payload_sha256: d.clone(),
+        actor_host: "host-1".into(),
+        actor_host_class: "claude".into(),
+        echo_spans_json: "[]".into(),
+        echo_spans_truncated: false,
+        redactions: BTreeMap::new(),
+        gap_reasons: Vec::new(),
+        candidates: vec![IngestCandidate {
+            signal_sha256: format!("{:064x}", 77),
+            narrative_summary: "fact derived from run_31d".into(),
+            own_details: Some("derived detail".into()),
+        }],
+        code_round: None,
+    };
+    let pre_resp = {
+        let mut session = f.store.session().await.unwrap();
+        let out = session
+            .ingest_memory_trace(
+                ExtractionPermit::test_only_bypass_kill_switch(),
+                &host,
+                &pre_ingest,
+            )
+            .await
+            .unwrap();
+        session.commit().await.unwrap();
+        out
+    };
+
+    let now_secs = f.now_ms / 1000;
+    backdate_service_run(&f.path, &run_31d.run.id, now_secs - 31 * 86_400).await;
+    let (done, res) = run_cleanup(
+        &f,
+        json!({
+            "request_key": "cleanup-410-wiring",
+            "bank_id": f.bank_id,
+            "receipt_retention_days": 30,
+            "run_archive_after_days": 30,
+        }),
+    )
+    .await;
+    assert_eq!(done.state, ManagementJobState::Succeeded, "{done:?}");
+    assert_eq!(res["runs_archived"], 1);
+
+    let before_410 = db_state(&f.path).await;
+
+    // 1. prepare replay -> 410 run_archived; payload mismatch -> generic 409 (plan2:RV-60).
+    let err = service
+        .prepare_complete(&agent, p_archive.clone(), &complete_cfg)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::Conflict(ref c) if c == "run_archived"));
+    let mut diff_prepare = p_archive.clone();
+    diff_prepare.goal = "different-goal-same-key".into();
+    let err = service
+        .prepare_complete(&agent, diff_prepare, &complete_cfg)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::Conflict(ref c) if c != "run_archived"));
+
+    // 2. feedback & propose -> 410 run_archived for owner, 404 for cross-agent.
+    let err = service
+        .feedback(
+            &agent,
+            Feedback {
+                request_key: "fb-on-archived".into(),
+                run_id: run_31d.run.id.clone(),
+                outcome: Outcome::Success,
+                details: "late feedback".into(),
+                failure_class: Default::default(),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::Conflict(ref c) if c == "run_archived"));
+    let err = service
+        .feedback(
+            &other_agent,
+            Feedback {
+                request_key: "fb-cross-agent".into(),
+                run_id: run_31d.run.id.clone(),
+                outcome: Outcome::Success,
+                details: "cross agent".into(),
+                failure_class: Default::default(),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::NotFound));
+    let err = service
+        .propose(
+            &agent,
+            Proposal {
+                request_key: "prop-on-archived".into(),
+                run_id: run_31d.run.id.clone(),
+                kind: evo_core::ArtifactKind::Skill,
+                parent_snapshot: run_31d.run.snapshot_id.clone(),
+                hypothesis: "h".into(),
+                applicability: "a".into(),
+                counterexample: "c".into(),
+                content: "body".into(),
+                evidence_refs: vec![],
+                dependencies: vec![],
+                required_capabilities: vec![],
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::Conflict(ref c) if c == "run_archived"));
+    let err = service
+        .propose(
+            &other_agent,
+            Proposal {
+                request_key: "prop-cross-agent".into(),
+                run_id: run_31d.run.id.clone(),
+                kind: evo_core::ArtifactKind::Skill,
+                parent_snapshot: run_31d.run.snapshot_id.clone(),
+                hypothesis: "h".into(),
+                applicability: "a".into(),
+                counterexample: "c".into(),
+                content: "body".into(),
+                evidence_refs: vec![],
+                dependencies: vec![],
+                required_capabilities: vec![],
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::NotFound));
+
+    // 3. Session record_trace_with_attribution: matching host_class & session_id -> 410 run_archived;
+    //    wrong host_class or wrong session_id -> 404 NotFound (scope check precedes 410).
+    let matching_attr = HostAttribution {
+        actor_host: "host-claude".into(),
+        actor_host_class: "claude".into(),
+        source_ingress: Some(ServiceRunIngress::Http),
+    };
+    let wrong_host_attr = HostAttribution {
+        actor_host: "host-codex".into(),
+        actor_host_class: "codex".into(),
+        source_ingress: Some(ServiceRunIngress::Http),
+    };
+    let good_session_trace =
+        session_capture_trace("trace-sess-arch-1", &run_31d.run.id, sid, "session note");
+    let err = service
+        .record_trace_with_attribution(&host, &good_session_trace, Some(&matching_attr))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::Conflict(ref c) if c == "run_archived"),
+        "expected run_archived on matching session trace, got {err:?}"
+    );
+    let err = service
+        .record_trace_with_attribution(&host, &good_session_trace, Some(&wrong_host_attr))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::NotFound),
+        "cross-host session trace on archived run must return 404 NotFound, got {err:?}"
+    );
+    let bad_sid_trace = session_capture_trace(
+        "trace-sess-arch-2",
+        &run_31d.run.id,
+        "11111111111111111111111111111111",
+        "session note",
+    );
+    let err = service
+        .record_trace_with_attribution(&host, &bad_sid_trace, Some(&matching_attr))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::NotFound),
+        "wrong session_id on archived run must return 404 NotFound, got {err:?}"
+    );
+
+    // 4. record_service_facts -> 410 run_archived.
+    let err = service
+        .record_service_facts(&host, &run_31d.run.id)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::Conflict(ref c) if c == "run_archived"),
+        "expected run_archived on record_service_facts, got {err:?}"
+    );
+
+    // 5. Read-only run_host_scope & scoped inspect_with_host_class (Run without goal, Receipt).
+    assert_eq!(
+        service
+            .run_host_scope(&host, &run_31d.run.id)
+            .await
+            .unwrap(),
+        RunHostScope {
+            host_class: Some("claude".into()),
+            ingress: Some(ServiceRunIngress::Http),
+        }
+    );
+    let inspected_run = service
+        .inspect_with_host_class(
+            &host,
+            Inspect {
+                kind: EntityKind::Run,
+                id: run_31d.run.id.clone(),
+            },
+            Some("claude"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(inspected_run["kind"], "run");
+    assert_eq!(inspected_run["id"], run_31d.run.id);
+    assert_eq!(inspected_run["status"], "archived");
+    assert!(
+        inspected_run.get("goal").is_none(),
+        "archived run inspect must omit goal: {inspected_run}"
+    );
+    assert!(matches!(
+        service
+            .inspect_with_host_class(
+                &host,
+                Inspect {
+                    kind: EntityKind::Run,
+                    id: run_31d.run.id.clone(),
+                },
+                Some("codex"),
+            )
+            .await,
+        Err(Error::NotFound)
+    ));
+    let inspected_rcpt = service
+        .inspect_with_host_class(
+            &host,
+            Inspect {
+                kind: EntityKind::Receipt,
+                id: app_rec.id.clone(),
+            },
+            Some("claude"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(inspected_rcpt["run_id"], run_31d.run.id);
+    assert!(matches!(
+        service
+            .inspect_with_host_class(
+                &host,
+                Inspect {
+                    kind: EntityKind::Receipt,
+                    id: app_rec.id.clone(),
+                },
+                Some("codex"),
+            )
+            .await,
+        Err(Error::NotFound)
+    ));
+
+    // 6. ingest_memory_trace & preflight_memory_ingest on archived run (plan2:RV-61).
+    let make_preflight = |input: &IngestInput| IngestPreflightRequest {
+        bank_id: input.bank_id.clone(),
+        bank_epoch_id: input.bank_epoch_id.clone(),
+        ingest_id: input.ingest_id.clone(),
+        run_id: input.run_id.clone(),
+        scope_id: input.scope_id.clone(),
+        payload_sha256: input.payload_sha256.clone(),
+        actor_host_class: input.actor_host_class.clone(),
+    };
+    let mut new_ing = pre_ingest.clone();
+    new_ing.ingest_id = "ing-after-archive".into();
+    assert!(matches!(
+        f.store
+            .preflight_memory_ingest(&host, &make_preflight(&new_ing))
+            .await,
+        Err(MemoryError::Refused(ref r)) if r.code == "run_archived"
+    ));
+    let ing_err = {
+        let mut session = f.store.session().await.unwrap();
+        let out = session
+            .ingest_memory_trace(
+                ExtractionPermit::test_only_bypass_kill_switch(),
+                &host,
+                &new_ing,
+            )
+            .await;
+        session.commit().await.unwrap();
+        out.unwrap_err()
+    };
+    assert!(matches!(
+        ing_err,
+        MemoryError::Refused(ref r) if r.code == "run_archived"
+    ));
+
+    match f
+        .store
+        .preflight_memory_ingest(&host, &make_preflight(&pre_ingest))
+        .await
+    {
+        Ok(IngestPreflight::Replayed(resp)) => {
+            assert!(resp.replayed);
+            assert_eq!(resp.status, IngestStatus::Committed);
+            assert_eq!(resp.records, pre_resp.records);
+        }
+        other => panic!("expected Replayed from preflight, got {other:?}"),
+    }
+    let replay_ing = {
+        let mut session = f.store.session().await.unwrap();
+        let out = session
+            .ingest_memory_trace(
+                ExtractionPermit::test_only_bypass_kill_switch(),
+                &host,
+                &pre_ingest,
+            )
+            .await
+            .unwrap();
+        session.commit().await.unwrap();
+        out
+    };
+    assert!(replay_ing.replayed);
+    assert_eq!(replay_ing.records, pre_resp.records);
+
+    let mut wrong_epoch = new_ing.clone();
+    wrong_epoch.bank_epoch_id = "epoch_stale".into();
+    assert!(matches!(
+        f.store
+            .preflight_memory_ingest(&host, &make_preflight(&wrong_epoch))
+            .await,
+        Err(MemoryError::Refused(ref r)) if r.code == "epoch_mismatch"
+    ));
+    let mut wrong_host_ing = new_ing.clone();
+    wrong_host_ing.actor_host_class = "codex".into();
+    assert!(matches!(
+        f.store
+            .preflight_memory_ingest(&host, &make_preflight(&wrong_host_ing))
+            .await,
+        Err(MemoryError::Store(Error::NotFound))
+    ));
+    let mut bad_payload = pre_ingest.clone();
+    bad_payload.payload_sha256 = "b".repeat(64);
+    assert!(matches!(
+        f.store
+            .preflight_memory_ingest(&host, &make_preflight(&bad_payload))
+            .await,
+        Err(MemoryError::Refused(ref r)) if r.code == "ingest_payload_mismatch"
+    ));
+
+    // Zero writes across every refusal and read/replay check above.
+    assert_eq!(db_state(&f.path).await, before_410);
+
+    // 7. After revoking the archived run, prepare replay must report revoked conflict (not 410).
+    LifecycleStore::begin_revoke(
+        &f.admin,
+        &f.store,
+        TypedObjectRef {
+            kind: "artifact".into(),
+            id: run_31d.run.id.clone(),
+        },
+        "revoke after archive",
+        now_secs,
+    )
+    .await
+    .unwrap();
+    let err = service
+        .prepare_complete(&agent, p_archive, &complete_cfg)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::Conflict(ref c) if c != "run_archived"),
+        "revoked archived run prepare replay must stay generic 409, got {err:?}"
+    );
+}
+
+/// plan2:A1-17, plan2:AM-50, plan2:D-84, plan2:RV-61: a new `record_application`
+/// on an archived service run returns HTTP 410 `run_archived` with zero writes,
+/// and revoking the archived run takes 409 precedence over 410.
+#[tokio::test]
+async fn record_application_on_archived_service_run_returns_410_zero_writes_with_revocation_409_precedence()
+ {
+    let f = fixture().await;
+    let (service, host, agent, config) = test_host_service(&f.admin, f.store.clone()).await;
+    let sid = "80e1389982d550e59904e270c13f226e";
+    let tool_source = evo_core::contract::ToolSourceV1 {
+        schema_version: evo_core::contract::TOOL_SOURCE_SCHEMA.into(),
+        domain: "mcp_protocol".into(),
+        producer_id: "rmcp.ToolRouter.list_all".into(),
+        producer_version: "rmcp-3.3.0".into(),
+        definitions: serde_json::from_str(include_str!(
+            "fixtures/ag168-actual-mcp-descriptors.json"
+        ))
+        .unwrap(),
+    };
+    let complete_cfg = CompleteHostPrepareConfig::from_producer(&config, tool_source).unwrap();
+    let run_unapplied = service
+        .prepare_complete(
+            &agent,
+            Prepare {
+                request_key: "k-app-arch-410".into(),
+                goal: "SECRET_GOAL_APP_410".into(),
+                capabilities: vec!["fs_read".into()],
+            },
+            &complete_cfg,
+        )
+        .await
+        .unwrap();
+    set_run_host_meta(&f.path, &run_unapplied.run.id, "claude", Some(sid)).await;
+    let snap = service
+        .read_run_snapshot(&host, &run_unapplied.run.id)
+        .await
+        .unwrap();
+    let valid_evidence = TrustedHostExecutionEvidence {
+        actual_request_material: snap.request_material.clone(),
+        environment_digest: snap.environment_digest.clone(),
+        host_surface_digest: snap.host_surface_digest.clone(),
+        host_capabilities_digest: snap.host_capabilities_digest.clone(),
+        offered: vec![],
+        attached: vec![],
+        used: vec![],
+        execution_receipt_id: None,
+        truncated: false,
+    };
+    let matching_attr = HostAttribution {
+        actor_host: "host-claude".into(),
+        actor_host_class: "claude".into(),
+        source_ingress: Some(ServiceRunIngress::Http),
+    };
+
+    let now_secs = f.now_ms / 1000;
+    backdate_service_run(&f.path, &run_unapplied.run.id, now_secs - 31 * 86_400).await;
+    let (done, res) = run_cleanup(
+        &f,
+        json!({
+            "request_key": "cleanup-app-arch-410",
+            "bank_id": f.bank_id,
+            "receipt_retention_days": 30,
+            "run_archive_after_days": 30,
+        }),
+    )
+    .await;
+    assert_eq!(done.state, ManagementJobState::Succeeded, "{done:?}");
+    assert_eq!(res["runs_archived"], 1);
+
+    let before_410 = db_state(&f.path).await;
+    let err = service
+        .record_application(&host, &run_unapplied.run.id, valid_evidence.clone())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::Conflict(ref c) if c == "run_archived"),
+        "new record_application on archived run must return run_archived, got {err:?}"
+    );
+    let err = service
+        .record_application_with_attribution(
+            &host,
+            &run_unapplied.run.id,
+            valid_evidence.clone(),
+            Some(&matching_attr),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::Conflict(ref c) if c == "run_archived"),
+        "new record_application_with_attribution on archived run must return run_archived, got {err:?}"
+    );
+    assert_eq!(db_state(&f.path).await, before_410);
+
+    // Revocation takes 409 precedence over 410 run_archived, with zero writes.
+    LifecycleStore::begin_revoke(
+        &f.admin,
+        &f.store,
+        TypedObjectRef {
+            kind: "artifact".into(),
+            id: run_unapplied.run.id.clone(),
+        },
+        "revoke archived unapplied",
+        now_secs,
+    )
+    .await
+    .unwrap();
+    let after_revoke = db_state(&f.path).await;
+    let err = service
+        .record_application(&host, &run_unapplied.run.id, valid_evidence)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::Conflict(ref c) if c != "run_archived" && c.contains("revoked")),
+        "revoked archived run record_application must return 409 revoked before 410, got {err:?}"
+    );
+    assert_eq!(db_state(&f.path).await, after_revoke);
+}
+
+/// plan2:A1-17, plan2:AM-50, plan2:D-84, plan2:RV-61: a `record_application`
+/// recorded before archiving replays identically with zero writes after
+/// archiving, rejects differing evidence with 409, and yields to revocation
+/// 409 precedence once revoked.
+#[tokio::test]
+async fn record_application_pre_archive_identical_replay_succeeds_after_archiving_until_revoked() {
+    let f = fixture().await;
+    let (service, host, agent, config) = test_host_service(&f.admin, f.store.clone()).await;
+    let sid = "80e1389982d550e59904e270c13f226e";
+    let tool_source = evo_core::contract::ToolSourceV1 {
+        schema_version: evo_core::contract::TOOL_SOURCE_SCHEMA.into(),
+        domain: "mcp_protocol".into(),
+        producer_id: "rmcp.ToolRouter.list_all".into(),
+        producer_version: "rmcp-3.3.0".into(),
+        definitions: serde_json::from_str(include_str!(
+            "fixtures/ag168-actual-mcp-descriptors.json"
+        ))
+        .unwrap(),
+    };
+    let complete_cfg = CompleteHostPrepareConfig::from_producer(&config, tool_source).unwrap();
+    let run_applied = service
+        .prepare_complete(
+            &agent,
+            Prepare {
+                request_key: "k-app-arch-replay".into(),
+                goal: "SECRET_GOAL_APP_REPLAY".into(),
+                capabilities: vec!["fs_read".into()],
+            },
+            &complete_cfg,
+        )
+        .await
+        .unwrap();
+    set_run_host_meta(&f.path, &run_applied.run.id, "claude", Some(sid)).await;
+    let snap = service
+        .read_run_snapshot(&host, &run_applied.run.id)
+        .await
+        .unwrap();
+    let valid_evidence = TrustedHostExecutionEvidence {
+        actual_request_material: snap.request_material.clone(),
+        environment_digest: snap.environment_digest.clone(),
+        host_surface_digest: snap.host_surface_digest.clone(),
+        host_capabilities_digest: snap.host_capabilities_digest.clone(),
+        offered: vec![],
+        attached: vec![],
+        used: vec![],
+        execution_receipt_id: None,
+        truncated: false,
+    };
+    let matching_attr = HostAttribution {
+        actor_host: "host-claude".into(),
+        actor_host_class: "claude".into(),
+        source_ingress: Some(ServiceRunIngress::Http),
+    };
+    let first = service
+        .record_application_with_attribution(
+            &host,
+            &run_applied.run.id,
+            valid_evidence.clone(),
+            Some(&matching_attr),
+        )
+        .await
+        .unwrap();
+
+    let now_secs = f.now_ms / 1000;
+    backdate_service_run(&f.path, &run_applied.run.id, now_secs - 31 * 86_400).await;
+    let (done, res) = run_cleanup(
+        &f,
+        json!({
+            "request_key": "cleanup-app-arch-replay",
+            "bank_id": f.bank_id,
+            "receipt_retention_days": 30,
+            "run_archive_after_days": 30,
+        }),
+    )
+    .await;
+    assert_eq!(done.state, ManagementJobState::Succeeded, "{done:?}");
+    assert_eq!(res["runs_archived"], 1);
+
+    let before_replay = db_state(&f.path).await;
+    let replayed = service
+        .record_application_with_attribution(
+            &host,
+            &run_applied.run.id,
+            valid_evidence.clone(),
+            Some(&matching_attr),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        evo_core::fingerprint(&replayed).unwrap(),
+        evo_core::fingerprint(&first).unwrap()
+    );
+    assert_eq!(db_state(&f.path).await, before_replay);
+
+    let mut differing_evidence = valid_evidence.clone();
+    differing_evidence
+        .actual_request_material
+        .mandatory_context_digest = "b".repeat(64);
+    let err = service
+        .record_application_with_attribution(
+            &host,
+            &run_applied.run.id,
+            differing_evidence,
+            Some(&matching_attr),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::Conflict(ref c) if c != "run_archived"),
+        "differing evidence on pre-archive recorded application must return 409, got {err:?}"
+    );
+    assert_eq!(db_state(&f.path).await, before_replay);
+
+    // Revocation takes 409 precedence over pre-archive identical replay as well.
+    LifecycleStore::begin_revoke(
+        &f.admin,
+        &f.store,
+        TypedObjectRef {
+            kind: "artifact".into(),
+            id: run_applied.run.id.clone(),
+        },
+        "revoke archived replayed",
+        now_secs,
+    )
+    .await
+    .unwrap();
+    let after_revoke = db_state(&f.path).await;
+    let err = service
+        .record_application_with_attribution(
+            &host,
+            &run_applied.run.id,
+            valid_evidence,
+            Some(&matching_attr),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::Conflict(ref c) if c != "run_archived" && c.contains("revoked")),
+        "revoked archived run identical replay must return 409 revoked, got {err:?}"
+    );
+    assert_eq!(db_state(&f.path).await, after_revoke);
+}
+
+/// plan2:AM-50, plan2:A1-17: revoking an archived service run cleans its
+/// derived memory records and code-round patches while preserving the archived
+/// run record and dependency edges.
+#[tokio::test]
+async fn archived_run_stays_a_revocation_source() {
+    let f = fixture().await;
+    let (service, host, agent, config) = test_host_service(&f.admin, f.store.clone()).await;
+
+    {
+        let mut session = f.store.session().await.unwrap();
+        session
+            .configure_memory_bank(
+                &f.admin,
+                &ConfigureBankRequest {
+                    request_key: "enable-ext-rev".into(),
+                    bank_id: f.bank_id.clone(),
+                    allow_host_scope_promotion: None,
+                    extraction_enabled: Some(true),
+                },
+            )
+            .await
+            .unwrap();
+        session.commit().await.unwrap();
+    }
+
+    let run = service
+        .prepare(
+            &agent,
+            Prepare {
+                request_key: "k-rev-arch".into(),
+                goal: "goal-to-archive-then-revoke".into(),
+                capabilities: vec!["fs_read".into()],
+            },
+            &config,
+        )
+        .await
+        .unwrap();
+    set_run_host_meta(&f.path, &run.run.id, "claude", None).await;
+
+    let patch = "secret patch text derived from run";
+    let pre_ingest = IngestInput {
+        bank_id: f.bank_id.clone(),
+        bank_epoch_id: f.bank_epoch_id.clone(),
+        ingest_id: "ing-rev-arch".into(),
+        run_id: run.run.id.clone(),
+        scope_id: "project".into(),
+        role_tag: "coder".into(),
+        payload_sha256: digest(),
+        actor_host: "host-1".into(),
+        actor_host_class: "claude".into(),
+        echo_spans_json: "[]".into(),
+        echo_spans_truncated: false,
+        redactions: BTreeMap::new(),
+        gap_reasons: Vec::new(),
+        candidates: vec![IngestCandidate {
+            signal_sha256: format!("{:064x}", 88),
+            narrative_summary: "derived memory summary".into(),
+            own_details: Some("derived memory detail".into()),
+        }],
+        code_round: Some(CodeRoundInput {
+            step_key: "step-rev".into(),
+            pre_tree_sha: "pre".into(),
+            post_tree_sha: "post".into(),
+            worktree_side: "none".into(),
+            worktree_state_sha256: None,
+            patch: patch.into(),
+            original_patch_sha256: hash(patch.as_bytes()),
+            redacted_patch_sha256: None,
+            exact_replayable: false,
+            gap_reasons: Vec::new(),
+        }),
+    };
+    let pre_resp = {
+        let mut session = f.store.session().await.unwrap();
+        let out = session
+            .ingest_memory_trace(
+                ExtractionPermit::test_only_bypass_kill_switch(),
+                &host,
+                &pre_ingest,
+            )
+            .await
+            .unwrap();
+        session.commit().await.unwrap();
+        out
+    };
+    let derived_rec_id = pre_resp.records[0].record_id.clone();
+
+    let now_secs = f.now_ms / 1000;
+    backdate_service_run(&f.path, &run.run.id, now_secs - 31 * 86_400).await;
+    let (done, res) = run_cleanup(
+        &f,
+        json!({
+            "request_key": "cleanup-rev-source",
+            "bank_id": f.bank_id,
+            "receipt_retention_days": 30,
+            "run_archive_after_days": 30,
+        }),
+    )
+    .await;
+    assert_eq!(done.state, ManagementJobState::Succeeded);
+    assert_eq!(res["runs_archived"], 1);
+
+    let mut conn = raw(&f.path).await;
+    let archived_body: String = sqlx::query_scalar(
+        "SELECT body FROM objects WHERE namespace='ns-a' AND kind='artifact' AND id=?",
+    )
+    .bind(&run.run.id)
+    .fetch_one(&mut conn)
+    .await
+    .unwrap();
+    let edges_before: Vec<(String, String)> = sqlx::query_as(
+        "SELECT dst_kind, dst_id FROM dependencies WHERE namespace='ns-a' AND src_kind='artifact' AND src_id=? ORDER BY dst_kind, dst_id",
+    )
+    .bind(&run.run.id)
+    .fetch_all(&mut conn)
+    .await
+    .unwrap();
+
+    let mut rev = LifecycleStore::begin_revoke(
+        &f.admin,
+        &f.store,
+        TypedObjectRef {
+            kind: "artifact".into(),
+            id: run.run.id.clone(),
+        },
+        "revoke archived run",
+        now_secs,
+    )
+    .await
+    .unwrap();
+    for step in 1..20 {
+        if matches!(rev.state, CleanupState::Complete | CleanupState::Failed) {
+            break;
+        }
+        rev = LifecycleStore::cleanup_step(&f.admin, &f.store, &rev.job_id, 16, now_secs + step)
+            .await
+            .unwrap();
+    }
+    assert_eq!(rev.state, CleanupState::Complete, "{rev:?}");
+
+    let (rec_state, rec_summary): (String, Option<String>) =
+        sqlx::query_as("SELECT state, narrative_summary FROM memory_records WHERE record_id=?")
+            .bind(&derived_rec_id)
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+    assert_eq!(rec_state, "revoked");
+    assert_eq!(rec_summary, None);
+
+    let live_patches: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM code_rounds WHERE patch_blob IS NOT NULL")
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+    assert_eq!(live_patches, 0);
+
+    let body_after: String = sqlx::query_scalar(
+        "SELECT body FROM objects WHERE namespace='ns-a' AND kind='artifact' AND id=?",
+    )
+    .bind(&run.run.id)
+    .fetch_one(&mut conn)
+    .await
+    .unwrap();
+    let edges_after: Vec<(String, String)> = sqlx::query_as(
+        "SELECT dst_kind, dst_id FROM dependencies WHERE namespace='ns-a' AND src_kind='artifact' AND src_id=? ORDER BY dst_kind, dst_id",
+    )
+    .bind(&run.run.id)
+    .fetch_all(&mut conn)
+    .await
+    .unwrap();
+    assert_eq!(body_after, archived_body);
+    assert_eq!(edges_after, edges_before);
+}
+
+/// Multi-page (> 500) service-run archiving, live mid-job cancellation with
+/// committed `runs_archived` partial progress, simulated restart recovery, and
+/// `rsia.backup.v3` + `scripts/restore_backup.py` post-archive restore and
+/// pre-archive backup rejection (`plan2:A1-17`, `plan2:AM-50`, `plan2:D-84`).
+#[cfg(unix)]
+#[tokio::test]
+async fn service_run_archive_multipage_cancel_kill_progress_and_backup_restore() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // 1. Multi-page (> 500) service-run archiving: 1,050 eligible runs (500 + 500 + 50).
+    {
+        let f = fixture().await;
+        let base_ts = f.now_ms / 1000 - 60 * 86_400;
+        seed_many_old_service_runs(&f.path, "mp-run", 1_050, base_ts).await;
+        let (done, res) = run_cleanup(
+            &f,
+            json!({
+                "request_key": "cleanup-mp-1050",
+                "bank_id": f.bank_id,
+                "receipt_retention_days": 30,
+                "run_archive_after_days": 30,
+            }),
+        )
+        .await;
+        assert_eq!(done.state, ManagementJobState::Succeeded, "{done:?}");
+        assert_eq!(res["runs_archived"], 1_050);
+        assert_eq!(archived_service_run_count(&f.path).await, 1_050);
+    }
+
+    // 2. Live mid-job cancel persists exact `runs_archived` committed in the same
+    //    transaction as each <= 500-run page.
+    {
+        let f = fixture().await;
+        let base_ts = f.now_ms / 1000 - 60 * 86_400;
+        seed_many_old_service_runs(&f.path, "cancel-run", 3_000, base_ts).await;
+        let accepted = match f
+            .dispatcher
+            .execute(
+                &f.admin,
+                "memory.cleanup.run",
+                json!({
+                    "request_key": "cleanup-live-cancel-runs",
+                    "bank_id": f.bank_id,
+                    "receipt_retention_days": 30,
+                    "run_archive_after_days": 30,
+                }),
+            )
+            .await
+            .unwrap()
+        {
+            ManagementOutcome::Job(view) => view,
+            ManagementOutcome::Command(_) => panic!("expected AsyncJob"),
+        };
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        let mut saw_partial = false;
+        loop {
+            let view = f
+                .dispatcher
+                .status_view(&f.admin, &accepted.id)
+                .await
+                .unwrap();
+            if view.state == ManagementJobState::Succeeded {
+                break;
+            }
+            if matches!(
+                view.result,
+                Some(evo_storage::ManagementResultV2::Memory(
+                    evo_storage::ManagementMemoryResultV2::MemoryCleanupPartial {
+                        runs_archived,
+                        ..
+                    }
+                )) if runs_archived >= 500
+            ) {
+                saw_partial = true;
+                f.dispatcher.cancel(&f.admin, &accepted.id).await.unwrap();
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "did not observe committed runs_archived partial progress: {view:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(
+            saw_partial,
+            "expected to observe committed MemoryCleanupPartial with runs_archived >= 500"
+        );
+        let done = wait_terminal(&f.dispatcher, &f.admin, &accepted.id).await;
+        assert_eq!(done.state, ManagementJobState::Cancelled, "{done:?}");
+        assert_eq!(
+            done.cancel_arrival,
+            Some(evo_storage::ManagementCancelArrival::AfterSideEffect)
+        );
+        let res = serde_json::to_value(done.result.as_ref().unwrap()).unwrap();
+        let archived_reported = res["runs_archived"].as_u64().unwrap();
+        let archived_in_db = archived_service_run_count(&f.path).await as u64;
+        assert_eq!(archived_reported, archived_in_db);
+        assert!(
+            (500..3_000).contains(&archived_reported),
+            "archived_reported={archived_reported}"
+        );
+    }
+
+    // 3. Simulated kill/restart recovery preserves committed `runs_archived` in
+    //    both `result` and `committed_side_effects`.
+    {
+        let f = fixture().await;
+        let rk = "rk-kill-runs-archived";
+        let job_id = format!(
+            "management-job-{}",
+            &evo_core::hash(
+                format!(
+                    "{}\0{}\0memory.cleanup.run\0{rk}",
+                    f.admin.namespace(),
+                    f.admin.actor()
+                )
+                .as_bytes(),
+            )[..24]
+        );
+        let input_id = format!(
+            "management-input-{}",
+            &evo_core::hash(
+                format!(
+                    "{}\0{}\0memory.cleanup.run\0{rk}",
+                    f.admin.namespace(),
+                    f.admin.actor()
+                )
+                .as_bytes(),
+            )[..24]
+        );
+        let job = evo_storage::ManagementJobV2 {
+            schema_version: evo_storage::MANAGEMENT_JOB_V2_SCHEMA.into(),
+            id: job_id.clone(),
+            operation: "memory.cleanup.run".into(),
+            request_key: rk.into(),
+            payload_digest: digest(),
+            owner_actor: f.admin.actor().into(),
+            owner_role: f.admin.role(),
+            state: ManagementJobState::Running,
+            step: "claimed".into(),
+            private_input_ref: input_id,
+            result: Some(evo_storage::ManagementResultV2::Memory(
+                evo_storage::ManagementMemoryResultV2::MemoryCleanupPartial {
+                    snapshots_deleted: 2,
+                    receipts_deleted: 0,
+                    postings_deleted: 0,
+                    runs_archived: 500,
+                    records_archived: 0,
+                    export_file: None,
+                },
+            )),
+            error_code: None,
+            cancel_requested: false,
+            cancel_arrival: None,
+            lease_token: Some("expired-lease".into()),
+            lease_until: 1,
+            generation: 1,
+            diagnostics: Vec::new(),
+            created_at: 1,
+            finished_at: None,
+            pending_terminal_state: None,
+            optimization: None,
+            backup: None,
+            development_control_id: None,
+            routing_policy_digest: None,
+            routing_model_digest: None,
+        };
+        {
+            let mut session = f.store.session().await.unwrap();
+            session
+                .put(&f.admin, "job", &job.id, f.admin.actor(), &job)
+                .await
+                .unwrap();
+            session.commit().await.unwrap();
+        }
+        let fresh = ManagementDispatcher::new(f.store.clone(), vec![f.admin.clone()]).unwrap();
+        assert_eq!(fresh.recover_pending().await.unwrap(), 1);
+        let done = wait_terminal(&fresh, &f.admin, &job_id).await;
+        assert_eq!(done.state, ManagementJobState::Failed, "{done:?}");
+        assert_eq!(done.error_code.as_deref(), Some("management_worker_exited"));
+        let res = serde_json::to_value(done.result.as_ref().unwrap()).unwrap();
+        assert_eq!(res["runs_archived"], 500);
+        let eff = serde_json::to_value(done.committed_side_effects.as_ref().unwrap()).unwrap();
+        assert_eq!(eff[0]["runs_archived"], 500);
+    }
+
+    // 4. Backup v3 & restore after archiving + pre-archive backup rejection in a
+    //    watermarked namespace.
+    {
+        let f = fixture().await;
+        let root_dir = f.path.parent().unwrap();
+        std::fs::set_permissions(root_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&f.path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        // Establish a non-zero revocation watermark in `ns-a`.
+        {
+            let mut session = f.store.session().await.unwrap();
+            session
+                .bump_watermark(&f.admin, &hash(b"seed-watermark"))
+                .await
+                .unwrap();
+            session.commit().await.unwrap();
+        }
+        seed_old_service_run_direct(&f.path, "run-bkp-arch", f.now_ms / 1000 - 35 * 86_400).await;
+
+        let make_backup = |rk: &str, name: &str| {
+            let dispatcher = f.dispatcher.clone();
+            let admin = f.admin.clone();
+            let rk = rk.to_owned();
+            let name = name.to_owned();
+            async move {
+                let outcome = dispatcher
+                    .execute(
+                        &admin,
+                        "backup.create",
+                        json!({
+                            "schema_version": "rsia.management.backup_create.v1",
+                            "request_key": rk,
+                            "relative_name": name,
+                        }),
+                    )
+                    .await
+                    .unwrap();
+                let ManagementOutcome::Job(view) = outcome else {
+                    panic!("expected AsyncJob");
+                };
+                let done = wait_terminal(&dispatcher, &admin, &view.id).await;
+                assert_eq!(done.state, ManagementJobState::Succeeded, "{done:?}");
+            }
+        };
+
+        let write_empty_delta = |backup_dir: &Path, delta_path: &Path| {
+            let manifest_bytes = std::fs::read(backup_dir.join("backup-manifest.json")).unwrap();
+            let manifest: BackupManifest = serde_json::from_slice(&manifest_bytes).unwrap();
+            let namespaces: Vec<Value> = manifest
+                .watermarks
+                .iter()
+                .map(|w| {
+                    json!({
+                        "namespace": w.namespace,
+                        "base_seq": w.seq,
+                        "base_digest": w.digest,
+                        "events": [],
+                        "latest_seq": w.seq,
+                        "latest_digest": w.digest,
+                    })
+                })
+                .collect();
+            std::fs::write(
+                delta_path,
+                serde_json::to_vec(&json!({
+                    "schema_version": "rsia.revoke_delta.v1",
+                    "base_manifest_sha256": hash(&manifest_bytes),
+                    "namespaces": namespaces,
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        };
+
+        // Pre-archive backup.
+        make_backup("bkp-pre-arch", "before-archive").await;
+        let pre_backup_dir = root_dir.join("backups/before-archive");
+
+        // Archive `run-bkp-arch` via `memory.cleanup.run`.
+        let (arch_done, arch_res) = run_cleanup(
+            &f,
+            json!({
+                "request_key": "cleanup-arch-for-backup",
+                "bank_id": f.bank_id,
+                "receipt_retention_days": 30,
+                "run_archive_after_days": 30,
+            }),
+        )
+        .await;
+        assert_eq!(arch_done.state, ManagementJobState::Succeeded);
+        assert_eq!(arch_res["runs_archived"], 1);
+
+        let restore_script =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts/restore_backup.py");
+
+        // Pre-archive backup MUST be rejected against the post-archive live DB.
+        let pre_delta = root_dir.join("pre-delta.json");
+        write_empty_delta(&pre_backup_dir, &pre_delta);
+        let dest_rej = root_dir.join("restored-pre-rej");
+        let pre_out = std::process::Command::new("python3")
+            .env("PYTHONDONTWRITEBYTECODE", "1")
+            .arg(&restore_script)
+            .args([
+                "--backup",
+                pre_backup_dir.to_str().unwrap(),
+                "--dest",
+                dest_rej.to_str().unwrap(),
+                "--revoke-delta",
+                pre_delta.to_str().unwrap(),
+                "--trusted-revocations-db",
+                f.path.to_str().unwrap(),
+                "--defer-scrub",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !pre_out.status.success(),
+            "pre-archive backup must be rejected after service-run archiving in watermarked namespace"
+        );
+        let pre_stderr = String::from_utf8_lossy(&pre_out.stderr);
+        assert!(
+            !pre_stderr.contains("invalid revoke delta"),
+            "rejection must come from control-plane fact check, not delta format: {pre_stderr}"
+        );
+
+        // Fresh post-archive backup (`rsia.backup.v3`) restores cleanly and passes StartupGate.
+        make_backup("bkp-post-arch", "after-archive").await;
+        let post_backup_dir = root_dir.join("backups/after-archive");
+        let post_manifest: Value = serde_json::from_slice(
+            &std::fs::read(post_backup_dir.join("backup-manifest.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(post_manifest["schema_version"], "rsia.backup.v3");
+
+        let post_delta = root_dir.join("post-delta.json");
+        write_empty_delta(&post_backup_dir, &post_delta);
+        let dest_ok = root_dir.join("restored-post-ok");
+        let post_out = std::process::Command::new("python3")
+            .env("PYTHONDONTWRITEBYTECODE", "1")
+            .arg(&restore_script)
+            .args([
+                "--backup",
+                post_backup_dir.to_str().unwrap(),
+                "--dest",
+                dest_ok.to_str().unwrap(),
+                "--revoke-delta",
+                post_delta.to_str().unwrap(),
+                "--trusted-revocations-db",
+                f.path.to_str().unwrap(),
+                "--defer-scrub",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            post_out.status.success(),
+            "post-archive restore failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&post_out.stdout),
+            String::from_utf8_lossy(&post_out.stderr),
+        );
+        let restored_db = dest_ok.join("rsia.sqlite3");
+        {
+            let scrub_store = Store::open_for_restore_scrub(&restored_db).await.unwrap();
+            evo_storage::memory::scrub::restore_scrub(&scrub_store)
+                .await
+                .unwrap();
+            scrub_store.close().await;
+            evo_engine::startup_gate::write_restore_scrub_receipt(&restored_db).unwrap();
+        }
+        let decision = evo_engine::startup_gate::StartupGate::new(&restored_db, Some(&f.path))
+            .evaluate()
+            .await
+            .unwrap();
+        assert_eq!(
+            decision.posture(),
+            evo_engine::startup_gate::RecoveryPosture::RestoredVerified
+        );
+
+        let mut live_conn = raw(&f.path).await;
+        let live_body: String = sqlx::query_scalar(
+            "SELECT body FROM objects WHERE namespace='ns-a' AND kind='artifact' AND id='run-bkp-arch'",
+        )
+        .fetch_one(&mut live_conn)
+        .await
+        .unwrap();
+        let mut rest_conn = raw(&restored_db).await;
+        let rest_body: String = sqlx::query_scalar(
+            "SELECT body FROM objects WHERE namespace='ns-a' AND kind='artifact' AND id='run-bkp-arch'",
+        )
+        .fetch_one(&mut rest_conn)
+        .await
+        .unwrap();
+        assert_eq!(rest_body, live_body);
+        let parsed: ServiceRunArchive = serde_json::from_str(&rest_body).unwrap();
+        assert_eq!(parsed.id, "run-bkp-arch");
+    }
+}
+
+/// Measures concurrent `ingest_memory_trace` queue-wait (`write_session`
+/// acquisition) and lock-hold (`ingest_memory_trace` + `commit`) latency
+/// (`P50`/`P95`/`P99`/`max`) separately across at least 1,000 samples collected
+/// while `memory.cleanup.run` is actively archiving multi-page service runs
+/// (`plan2:A1-17`, `plan2:D-84`).
+///
+/// CI asserts only split measurement and sample count (`>= 1,000`); the
+/// release-build latency benchmark is recorded in `docs/operations.md`.
+#[tokio::test]
+async fn service_run_archive_concurrent_ingest_in_lock_p99() {
+    const TARGET_SAMPLES: usize = 1_000;
+    const WRITER_SAMPLE_CAP: usize = 1_050;
+    const LIVE_RUNS: usize = 50;
+    const RUNS_PER_WAVE: usize = 5_000;
+    const MAX_WAVES: usize = 60;
+
+    let f = fixture().await;
+    let host = Context::new("ns-a", "host-1", Role::Host).unwrap();
+    {
+        let mut session = f.store.session().await.unwrap();
+        session
+            .configure_memory_bank(
+                &f.admin,
+                &ConfigureBankRequest {
+                    request_key: "enable-ext-p99".into(),
+                    bank_id: f.bank_id.clone(),
+                    allow_host_scope_promotion: None,
+                    extraction_enabled: Some(true),
+                },
+            )
+            .await
+            .unwrap();
+        session.commit().await.unwrap();
+    }
+
+    let base_ts = f.now_ms / 1000 - 60 * 86_400;
+    let live_ts = f.now_ms / 1000 - 2 * 86_400;
+    seed_many_old_service_runs(&f.path, "run-live-p99", LIVE_RUNS, live_ts).await;
+
+    let writer_store = f.store.clone();
+    let bank_id = f.bank_id.clone();
+    let bank_epoch_id = f.bank_epoch_id.clone();
+    let archiving_active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let active_samples = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let done_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let wake = std::sync::Arc::new(tokio::sync::Notify::new());
+
+    let active_clone = archiving_active.clone();
+    let samples_clone = active_samples.clone();
+    let done_clone = done_flag.clone();
+    let wake_clone = wake.clone();
+    let writer_task = tokio::spawn(async move {
+        let mut queue_waits_ms = Vec::with_capacity(WRITER_SAMPLE_CAP);
+        let mut lock_holds_ms = Vec::with_capacity(WRITER_SAMPLE_CAP);
+        let mut seq = 0u64;
+        while !done_clone.load(std::sync::atomic::Ordering::Acquire) {
+            if !active_clone.load(std::sync::atomic::Ordering::Acquire)
+                || samples_clone.load(std::sync::atomic::Ordering::Acquire) >= WRITER_SAMPLE_CAP
+            {
+                let notified = wake_clone.notified();
+                if (!active_clone.load(std::sync::atomic::Ordering::Acquire)
+                    || samples_clone.load(std::sync::atomic::Ordering::Acquire)
+                        >= WRITER_SAMPLE_CAP)
+                    && !done_clone.load(std::sync::atomic::Ordering::Acquire)
+                {
+                    notified.await;
+                }
+                continue;
+            }
+            let live_idx = (seq as usize % LIVE_RUNS) + 1;
+            let input = IngestInput {
+                bank_id: bank_id.clone(),
+                bank_epoch_id: bank_epoch_id.clone(),
+                ingest_id: format!("ing-p99-{seq}"),
+                run_id: format!("run-live-p99-{live_idx:04}"),
+                scope_id: "project".into(),
+                role_tag: "coder".into(),
+                payload_sha256: format!("{seq:064x}"),
+                actor_host: "host-1".into(),
+                actor_host_class: "claude".into(),
+                echo_spans_json: "[]".into(),
+                echo_spans_truncated: false,
+                redactions: BTreeMap::new(),
+                gap_reasons: Vec::new(),
+                candidates: vec![IngestCandidate {
+                    signal_sha256: format!("{:064x}", seq + 10_000),
+                    narrative_summary: format!("concurrent summary {seq}"),
+                    own_details: None,
+                }],
+                code_round: None,
+            };
+            let was_active = active_clone.load(std::sync::atomic::Ordering::Acquire);
+            let t_queue = std::time::Instant::now();
+            let mut session = writer_store.write_session().await.unwrap();
+            let queue_wait_ms = t_queue.elapsed().as_secs_f64() * 1000.0;
+
+            let t_hold = std::time::Instant::now();
+            let resp = session
+                .ingest_memory_trace(
+                    ExtractionPermit::test_only_bypass_kill_switch(),
+                    &host,
+                    &input,
+                )
+                .await
+                .unwrap();
+            session.commit().await.unwrap();
+            let lock_hold_ms = t_hold.elapsed().as_secs_f64() * 1000.0;
+
+            let still_active = active_clone.load(std::sync::atomic::Ordering::Acquire);
+            assert_eq!(resp.status, IngestStatus::Committed);
+            if was_active && still_active {
+                queue_waits_ms.push(queue_wait_ms);
+                lock_holds_ms.push(lock_hold_ms);
+                samples_clone.fetch_add(1, std::sync::atomic::Ordering::Release);
+            }
+            seq += 1;
+        }
+        (queue_waits_ms, lock_holds_ms)
+    });
+
+    let mut waves = 0usize;
+    let mut total_archived = 0u64;
+    let mut retained_archived = 0u64;
+    while waves < MAX_WAVES
+        && active_samples.load(std::sync::atomic::Ordering::Acquire) < TARGET_SAMPLES
+    {
+        // Drain any in-flight writer session before seeding the next wave directly.
+        archiving_active.store(false, std::sync::atomic::Ordering::Release);
+        {
+            let drain = f.store.write_session().await.unwrap();
+            drop(drain);
+        }
+        if retained_archived + RUNS_PER_WAVE as u64 > 190_000 {
+            execute_sql(
+                &f.path,
+                "BEGIN;
+                 DELETE FROM objects WHERE namespace='ns-a' AND kind='artifact' AND id LIKE 'p99-w%';
+                 DELETE FROM dependencies WHERE namespace='ns-a' AND src_kind='artifact' AND src_id LIKE 'p99-w%';
+                 COMMIT;",
+            )
+            .await;
+            retained_archived = 0;
+        }
+        let prefix = format!("p99-w{waves:02}");
+        seed_many_old_service_runs(&f.path, &prefix, RUNS_PER_WAVE, base_ts).await;
+
+        archiving_active.store(true, std::sync::atomic::Ordering::Release);
+        wake.notify_one();
+        let accepted = match f
+            .dispatcher
+            .execute(
+                &f.admin,
+                "memory.cleanup.run",
+                json!({
+                    "request_key": format!("cleanup-run-arch-p99-w{waves:02}"),
+                    "bank_id": f.bank_id,
+                    "receipt_retention_days": 30,
+                    "run_archive_after_days": 30,
+                }),
+            )
+            .await
+            .unwrap()
+        {
+            ManagementOutcome::Job(view) => view,
+            ManagementOutcome::Command(_) => panic!("expected AsyncJob"),
+        };
+        let done = wait_terminal(&f.dispatcher, &f.admin, &accepted.id).await;
+        archiving_active.store(false, std::sync::atomic::Ordering::Release);
+
+        assert_eq!(done.state, ManagementJobState::Succeeded, "{done:?}");
+        let res = serde_json::to_value(done.result.as_ref().unwrap()).unwrap();
+        let archived = res["runs_archived"].as_u64().unwrap();
+        assert_eq!(archived, RUNS_PER_WAVE as u64);
+        total_archived += archived;
+        retained_archived += archived;
+        waves += 1;
+    }
+
+    done_flag.store(true, std::sync::atomic::Ordering::Release);
+    wake.notify_one();
+    let (mut queue_waits_ms, mut lock_holds_ms) = writer_task.await.unwrap();
+
+    assert!(
+        queue_waits_ms.len() >= TARGET_SAMPLES,
+        "expected at least {TARGET_SAMPLES} concurrent ingest_memory_trace samples while archiving, got {}",
+        queue_waits_ms.len()
+    );
+    assert_eq!(queue_waits_ms.len(), lock_holds_ms.len());
+    assert!(queue_waits_ms.iter().all(|v| v.is_finite() && *v >= 0.0));
+    assert!(lock_holds_ms.iter().all(|v| v.is_finite() && *v >= 0.0));
+
+    let percentiles = |values: &mut Vec<f64>| {
+        values.sort_by(|a, b| a.total_cmp(b));
+        let n = values.len();
+        (
+            values[n / 2],
+            values[((n - 1) * 95) / 100],
+            values[((n - 1) * 99) / 100],
+            values[n - 1],
+        )
+    };
+    let n = queue_waits_ms.len();
+    let (q50, q95, q99, qmax) = percentiles(&mut queue_waits_ms);
+    let (h50, h95, h99, hmax) = percentiles(&mut lock_holds_ms);
+    let pages = total_archived / 500;
+    println!(
+        "SERVICE_RUN_ARCHIVE_CONCURRENT_INGEST_STATS waves={waves} pages={pages} runs_archived={total_archived} samples={n} queue_p50_ms={q50:.2} queue_p95_ms={q95:.2} queue_p99_ms={q99:.2} queue_max_ms={qmax:.2} hold_p50_ms={h50:.2} hold_p95_ms={h95:.2} hold_p99_ms={h99:.2} hold_max_ms={hmax:.2}"
     );
 }

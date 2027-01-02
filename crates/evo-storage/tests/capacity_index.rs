@@ -26,6 +26,50 @@ async fn put(store: &Store, kind: &str, id: &str, body: &Value) {
     session.commit().await.unwrap();
 }
 
+/// Capacity-index forgery tests overwrite live service-run rows in place; assert
+/// that `Session::put` enforces current-form immutability before updating SQLite
+/// directly to simulate a forged marker row.
+async fn put_or_tamper(
+    store: &Store,
+    path: &std::path::Path,
+    ctx: &Context,
+    kind: &str,
+    id: &str,
+    body: &Value,
+) {
+    use evo_storage::sqlx::Connection as _;
+    let mut session = store.session().await.unwrap();
+    match session.put(ctx, kind, id, ctx.actor(), body).await {
+        Ok(()) => session.commit().await.unwrap(),
+        Err(evo_core::Error::Conflict(msg))
+            if msg == "service run current form is immutable in place" =>
+        {
+            drop(session);
+            let mut conn = evo_storage::sqlx::SqliteConnection::connect(&format!(
+                "sqlite://{}",
+                path.display()
+            ))
+            .await
+            .unwrap();
+            let changed = evo_storage::sqlx::query(
+                "UPDATE objects SET owner=?, body=?, revision=revision+1
+                 WHERE namespace=? AND kind=? AND id=?",
+            )
+            .bind(ctx.actor())
+            .bind(body.to_string())
+            .bind(ctx.namespace())
+            .bind(kind)
+            .bind(id)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+            assert_eq!(changed.rows_affected(), 1);
+            conn.close().await.unwrap();
+        }
+        Err(other) => panic!("unexpected put failure in capacity_index test: {other:?}"),
+    }
+}
+
 async fn edge(store: &Store, src: &str, dst_kind: &str, dst: &str) {
     let mut session = store.session().await.unwrap();
     session
@@ -77,25 +121,35 @@ async fn revoke(store: &Store, source: &str) {
 
 #[tokio::test]
 async fn forged_marker_on_a_service_run_keeps_occupying() {
-    let (_dir, store) = database().await;
+    let (dir, store) = database().await;
+    let path = dir.path().join("rsia.sqlite3");
+    let ctx = admin();
     put(&store, "artifact", "service", &service_run("service")).await;
     assert_eq!(used(&store, I::Run).await, 1);
 
     let mut tagged = service_run("service");
     tagged["schema_version"] = json!("rsia.redacted.v1");
-    put(&store, "artifact", "service", &tagged).await;
+    put_or_tamper(&store, &path, &ctx, "artifact", "service", &tagged).await;
     assert_eq!(used(&store, I::Run).await, 1);
 
     // The exact shape of a lawful redaction, with no cleanup behind it.
     let forged = json!({"id":"service","schema_version":"rsia.redacted.v1","state":"source_revoked",
       "original_kind":"artifact","original_schema":null,"original_digest":hash(b"x"),"metadata":{"status":"prepared"}});
-    put(&store, "artifact", "service", &forged).await;
+    put_or_tamper(&store, &path, &ctx, "artifact", "service", &forged).await;
     assert_eq!(used(&store, I::Run).await, 1);
 
     // A run object of the same identity is one run, marked or not.
     put(&store, "run", "service", &json!({"id":"service"})).await;
     assert_eq!(used(&store, I::Run).await, 1);
-    put(&store, "artifact", "service", &service_run("service")).await;
+    put_or_tamper(
+        &store,
+        &path,
+        &ctx,
+        "artifact",
+        "service",
+        &service_run("service"),
+    )
+    .await;
     assert_eq!(used(&store, I::Run).await, 1);
 }
 
@@ -285,15 +339,11 @@ async fn a_complete_redaction_shape_of_an_rsia_schema_holds_no_run_slot() {
 
 #[tokio::test]
 async fn one_id_in_two_namespaces_is_two_runs() {
-    let (_dir, store) = database().await;
+    let (dir, store) = database().await;
+    let path = dir.path().join("rsia.sqlite3");
     let other = Context::new("b", "admin", Role::Admin).unwrap();
     let put_other = async |body: &Value| {
-        let mut session = store.session().await.unwrap();
-        session
-            .put(&other, "artifact", "service", other.actor(), body)
-            .await
-            .unwrap();
-        session.commit().await.unwrap();
+        put_or_tamper(&store, &path, &other, "artifact", "service", body).await;
     };
     put(&store, "artifact", "service", &service_run("service")).await;
     put_other(&service_run("service")).await;

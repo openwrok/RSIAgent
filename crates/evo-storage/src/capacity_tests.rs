@@ -110,6 +110,44 @@ async fn put(store: &Store, ctx: &Context, kind: &str, id: &str, body: &Value) {
     session.commit().await.unwrap();
 }
 
+/// Capacity-index simulations overwrite live service-run rows in place; since
+/// `Session::put` refuses in-place overwrites of current-form service runs,
+/// assert that refusal and update `objects` directly for index testing.
+async fn put_for_index_simulation(
+    store: &Store,
+    ctx: &Context,
+    kind: &str,
+    id: &str,
+    body: &Value,
+) {
+    let mut session = store.session().await.unwrap();
+    match session.put(ctx, kind, id, ctx.actor(), body).await {
+        Ok(()) => session.commit().await.unwrap(),
+        Err(evo_core::Error::Conflict(msg))
+            if msg == "service run current form is immutable in place" =>
+        {
+            drop(session);
+            let mut session = store.session().await.unwrap();
+            let raw = serde_json::to_string(body).unwrap();
+            let changed = sqlx::query(
+                "UPDATE objects SET owner=?, body=?, revision=revision+1
+                 WHERE namespace=? AND kind=? AND id=?",
+            )
+            .bind(ctx.actor())
+            .bind(raw)
+            .bind(ctx.namespace())
+            .bind(kind)
+            .bind(id)
+            .execute(&mut *session.tx)
+            .await
+            .unwrap();
+            assert_eq!(changed.rows_affected(), 1);
+            session.commit().await.unwrap();
+        }
+        Err(other) => panic!("unexpected put failure in capacity simulation: {other:?}"),
+    }
+}
+
 async fn edge(store: &Store, ctx: &Context, src: &str, dst_kind: &str, dst: &str) {
     let mut session = store.session().await.unwrap();
     session
@@ -614,8 +652,8 @@ async fn indexed_counts_follow_the_history_of_writes_cleanups_and_forgeries() {
                 let body = json!({"schema_version":"rsia.service_run_archive.v1","id":key.2,
                     "owner":"admin","snapshot_id":"snapshot","created_at":1,
                     "original_sha256":hash(b"x"),"archived_at":2});
-                let what = (Written::Archive, &body);
-                write(&store, &namespaces[key.0], &mut model, &key, what).await;
+                put_for_index_simulation(&store, &namespaces[key.0], key.1, &key.2, &body).await;
+                model.write(&key, Written::Archive);
             }
             // Write over an improver proposal what a cleanup would leave of it.
             11 if objects.iter().any(improver) => {
@@ -652,7 +690,7 @@ async fn indexed_counts_follow_the_history_of_writes_cleanups_and_forgeries() {
                 } else {
                     json!({"id":id,"schema_version":"rsia.redacted.v1","original_schema":original})
                 };
-                put(&store, &namespaces[n], kind, &id, &body).await;
+                put_for_index_simulation(&store, &namespaces[n], kind, &id, &body).await;
                 let row = model.rows.get_mut(&(n, kind, id)).unwrap();
                 row.1 = State::Forged(complete, original);
             }
@@ -681,8 +719,8 @@ async fn indexed_counts_follow_the_history_of_writes_cleanups_and_forgeries() {
             // Write an object's genuine body again, over whatever replaced it.
             _ if !objects.is_empty() => {
                 let (key, written, body) = &objects[random.below(objects.len())];
-                let what = (written.clone(), body);
-                write(&store, &namespaces[key.0], &mut model, key, what).await;
+                put_for_index_simulation(&store, &namespaces[key.0], key.1, &key.2, body).await;
+                model.write(key, written.clone());
             }
             _ => {}
         }
@@ -1071,7 +1109,7 @@ async fn an_archived_service_run_is_outside_the_run_index_and_its_bound() {
     let archive = json!({"schema_version":"rsia.service_run_archive.v1","id":"old",
         "owner":"admin","snapshot_id":"snapshot","created_at":1,
         "original_sha256":hash(b"x"),"archived_at":2});
-    put(&store, &ctx, "artifact", "old", &archive).await;
+    put_for_index_simulation(&store, &ctx, "artifact", "old", &archive).await;
     let mut session = store.session().await.unwrap();
     let indexed: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT id FROM objects INDEXED BY objects_capacity_run WHERE {RUN_PREDICATE}"
