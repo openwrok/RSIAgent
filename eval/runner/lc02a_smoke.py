@@ -673,6 +673,20 @@ def _commit_gate0_auth_on_main(repo_dir: Path, ledger: Any, *, attempt: int | No
         )
     auth_path.parent.mkdir(parents=True, exist_ok=True)
     auth_path.write_text(json.dumps(auth_doc, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+    inst_id = ledger.ledger_instance_id
+    if isinstance(inst_id, str) and dispatch_ledger.is_valid_ledger_instance_id(inst_id):
+        marker_rel = dispatch_ledger.expected_ledger_init_marker_rel_path(
+            cfg.budget_line, cfg.registration_id
+        )
+        marker_path = repo_dir / marker_rel
+        marker_path.parent.mkdir(parents=True, exist_ok=True)
+        marker_doc = dispatch_ledger.build_ledger_init_marker_payload(
+            cfg,
+            ledger_instance_id=inst_id,
+            authorization_seq=ledger.wal_header_authorization_seq,
+            limit_digest=ledger.wal_header_limit_sha256,
+        )
+        marker_path.write_bytes(dispatch_ledger.canonical_jcs_bytes(marker_doc) + b"\n")
     _git(repo_dir, ["add", "-A", "-f"])
     _git(repo_dir, ["commit", "-q", "-m", f"commit budget auth for {cfg.budget_line}/{cfg.registration_id}"])
     sha = _git(repo_dir, ["rev-parse", "HEAD"])
