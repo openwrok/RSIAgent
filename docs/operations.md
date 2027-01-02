@@ -398,3 +398,7 @@ WantedBy=timers.target
 - Retrying with a new `request_key` starts a fresh `optimization.step` job that executes and pays for the entire step again.
 - Drain all queued and in-flight management jobs to terminal states before stopping and upgrading `rsia`: legacy `v1` `optimization.step` jobs left queued across an upgrade are blocked without running (`"optimization_backend_unconfigured"`), and jobs bound to development controls or provider registrations from an earlier build are refused by build-digest checks (plan2:D-123, plan2:D-124).
 
+## Formal evaluation finalization failure recovery
+
+`Finalize` fails closed with zero writes when a `CompleteBatch` report's environment signature cannot be collected or recorded (`plan2:AM-52`, `plan2:D-87`, `plan2:D-113`), leaving the ticket in `ready_for_final`. If the underlying cause cannot be repaired, invalidate the ticket: invalidation records the `Invalid` report without requiring an environment signature and always settles the ticket cleanly.
+
