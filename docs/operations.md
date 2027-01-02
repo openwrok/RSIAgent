@@ -398,3 +398,22 @@ WantedBy=timers.target
 - Retrying with a new `request_key` starts a fresh `optimization.step` job that executes and pays for the entire step again.
 - Drain all queued and in-flight management jobs to terminal states before stopping and upgrading `rsia`: legacy `v1` `optimization.step` jobs left queued across an upgrade are blocked without running (`"optimization_backend_unconfigured"`), and jobs bound to development controls or provider registrations from an earlier build are refused by build-digest checks (plan2:D-123, plan2:D-124).
 
+## Pre-release benchmark verification commands
+
+Run the 1,000-skill uncapped tokenization and scoring microbenchmark in release mode before cutting a release to verify `p99 <= 200 ms` across 100 samples of 1,000 distinct worst-case 3-byte CJK skills (1,365 CJK characters / 4,095 bytes each, 85-character / 255-byte query; plan2:D-45, plan2:D-60, plan2:H1-10):
+
+```bash
+cargo run --release --locked -p rsia-bench -- skills-search
+cargo test --release --locked -p evo-core --lib search_tokens::tests::bench_1000_skills_p99_under_200ms -- --ignored --exact --nocapture
+```
+
+CI only runs debug-profile functional smoke checks under a relaxed `10,000 ms` ceiling (`apps/rsia-bench/tests/skills_search_bench.rs`) and does **not** enforce the `p99 <= 200 ms` performance gate. The `200 ms` gate is enforced by manual pre-release execution of the `--release` commands above.
+
+Reference pre-release measurement (recorded on base commit `a898266cfbb66e5f6d956eb4cf04c67d41f93dad` with runtime corpus validation enabled):
+
+- Hardware and toolchain: `Apple M6` (`aarch64`, 12 logical cores), `16 GiB` RAM (`17,179,869,184` bytes), `macOS 27.0.1`, `rustc 1.98.1`.
+- Command: `cargo run --release --locked -p rsia-bench -- skills-search`
+- Measured corpus: `1,000` distinct skills (`distinct_contents=1000`), `1,365` CJK characters (`4,095` bytes) per skill, `85`-character (`255`-byte) query, `100` samples, `hits=1000`.
+- Latency result: `p50_ms=35.445`, `p95_ms=38.172`, `p99_ms=39.07`, `max_ms=39.234`, `thresholds_met=true`.
+
+
