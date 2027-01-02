@@ -3041,6 +3041,51 @@ def _unified_model_reply(_idx: int, body: Mapping[str, Any]) -> str:
     return "ADVANCE"
 
 
+def _evaluate_unified_kernel_handle_smoke(
+    *,
+    binary: Path,
+    work_root: Path,
+    use_live_bwrap: bool,
+    in_process_tag_build: Any,
+    backend_binary_info: Mapping[str, Any],
+) -> tuple[dict[str, Any] | str, bool]:
+    """Run real-rsia kernel handle smoke when unified live-bwrap + tag-build is active.
+
+    Fails closed (`passed=False`) whenever `use_live_bwrap` and
+    `in_process_tag_build` are both active and the real-kernel handle smoke
+    would otherwise be skipped or fails (plan2:LC-02a).
+    """
+    if not (use_live_bwrap and in_process_tag_build is not None):
+        return "skipped_not_v1_0_1_tag_build", True
+    if not sys.platform.startswith("linux"):
+        return (
+            {
+                "passed": False,
+                "skipped": True,
+                "reason": f"real_kernel_handle_smoke_requires_linux:{sys.platform}",
+            },
+            False,
+        )
+    if backend_binary_info.get("matches_v1_0_1_kernel_tag") is not True:
+        return (
+            {
+                "passed": False,
+                "skipped": True,
+                "reason": "backend_binary_does_not_match_v1_0_1_kernel_tag",
+            },
+            False,
+        )
+    smoke_res = verify_real_rsia_kernel_handle_smoke(
+        binary,
+        expected_sha256=str(backend_binary_info["binary_sha256"]),
+        work_root=work_root,
+    )
+    return (
+        smoke_res,
+        bool(isinstance(smoke_res, Mapping) and smoke_res.get("passed") is True),
+    )
+
+
 def verify_unified_bwrap_real_backend_smoke(
     work_root: Path,
     *,
@@ -3566,22 +3611,13 @@ def verify_unified_bwrap_real_backend_smoke(
         and health_v1_a.get("schema_digests") == health_v1_b.get("schema_digests")
     )
 
-    kernel_handle_smoke: dict[str, Any] | str = "skipped_not_v1_0_1_tag_build"
-    kernel_handle_smoke_ok = True
-    if (
-        use_live_bwrap
-        and in_process_tag_build is not None
-        and sys.platform.startswith("linux")
-        and backend_binary_info.get("matches_v1_0_1_kernel_tag") is True
-    ):
-        kernel_handle_smoke = verify_real_rsia_kernel_handle_smoke(
-            binary,
-            expected_sha256=str(backend_binary_info["binary_sha256"]),
-            work_root=base,
-        )
-        kernel_handle_smoke_ok = bool(
-            isinstance(kernel_handle_smoke, Mapping) and kernel_handle_smoke.get("passed") is True
-        )
+    kernel_handle_smoke, kernel_handle_smoke_ok = _evaluate_unified_kernel_handle_smoke(
+        binary=binary,
+        work_root=base,
+        use_live_bwrap=use_live_bwrap,
+        in_process_tag_build=in_process_tag_build,
+        backend_binary_info=backend_binary_info,
+    )
 
     # Verify every reported backend run ID exists in SQLite (`objects` + `idempotency`).
     sqlite_check_a = rsia_backend.verify_run_ids_in_sqlite(

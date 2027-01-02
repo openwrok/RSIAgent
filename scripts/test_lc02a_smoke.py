@@ -3881,6 +3881,138 @@ class Lc02aLoopbackSmokeTests(unittest.TestCase):
             self.assertFalse(res["passed"])
             self.assertEqual(rsia_backend.REGISTERED_KERNEL_BINARY_SHA256, "")
 
+    def test_unified_kernel_handle_smoke_fails_closed_when_skipped_under_live_bwrap_tag_build(
+        self,
+    ) -> None:
+        """Under live bwrap + in-process tag build, skipping real-kernel handle smoke (non-Linux or tag mismatch) MUST fail closed (kernel_handle_smoke_ok=False, passed=False) (plan2:LC-02a)."""
+        with tempfile.TemporaryDirectory(prefix="rsia-handle-gate-test-") as td:
+            base = Path(td)
+            fake_rsia = self._write_fake_rsia_binary(base / "fake-rsia")
+            fake_sha = hashlib.sha256(fake_rsia.read_bytes()).hexdigest()
+            sentinel_build = object()
+
+            # Non-live-bwrap or non-tag-build skips remain allowed.
+            st_no_bwrap, ok_no_bwrap = self.smoke._evaluate_unified_kernel_handle_smoke(
+                binary=fake_rsia,
+                work_root=base,
+                use_live_bwrap=False,
+                in_process_tag_build=sentinel_build,
+                backend_binary_info={"matches_v1_0_1_kernel_tag": False, "binary_sha256": fake_sha},
+            )
+            self.assertEqual(st_no_bwrap, "skipped_not_v1_0_1_tag_build")
+            self.assertTrue(ok_no_bwrap)
+
+            st_no_tag, ok_no_tag = self.smoke._evaluate_unified_kernel_handle_smoke(
+                binary=fake_rsia,
+                work_root=base,
+                use_live_bwrap=True,
+                in_process_tag_build=None,
+                backend_binary_info={"matches_v1_0_1_kernel_tag": False, "binary_sha256": fake_sha},
+            )
+            self.assertEqual(st_no_tag, "skipped_not_v1_0_1_tag_build")
+            self.assertTrue(ok_no_tag)
+
+            # Live bwrap + tag build on non-Linux -> MUST FAIL CLOSED!
+            with (
+                mock.patch.object(sys, "platform", "darwin"),
+                mock.patch.object(
+                    self.smoke,
+                    "verify_real_rsia_kernel_handle_smoke",
+                    side_effect=AssertionError("must not invoke handle smoke on non-Linux"),
+                ),
+            ):
+                st_mac, ok_mac = self.smoke._evaluate_unified_kernel_handle_smoke(
+                    binary=fake_rsia,
+                    work_root=base,
+                    use_live_bwrap=True,
+                    in_process_tag_build=sentinel_build,
+                    backend_binary_info={"matches_v1_0_1_kernel_tag": True, "binary_sha256": fake_sha},
+                )
+            self.assertFalse(ok_mac)
+            self.assertIsInstance(st_mac, dict)
+            self.assertFalse(st_mac["passed"])
+            self.assertTrue(st_mac["skipped"])
+            self.assertIn("requires_linux", st_mac["reason"])
+
+            # Live bwrap + tag build when matches_v1_0_1_kernel_tag is False -> MUST FAIL CLOSED!
+            with (
+                mock.patch.object(sys, "platform", "linux"),
+                mock.patch.object(
+                    self.smoke,
+                    "verify_real_rsia_kernel_handle_smoke",
+                    side_effect=AssertionError("must not invoke handle smoke when tag mismatch"),
+                ),
+            ):
+                st_badtag, ok_badtag = self.smoke._evaluate_unified_kernel_handle_smoke(
+                    binary=fake_rsia,
+                    work_root=base,
+                    use_live_bwrap=True,
+                    in_process_tag_build=sentinel_build,
+                    backend_binary_info={"matches_v1_0_1_kernel_tag": False, "binary_sha256": fake_sha},
+                )
+            self.assertFalse(ok_badtag)
+            self.assertIsInstance(st_badtag, dict)
+            self.assertFalse(st_badtag["passed"])
+            self.assertTrue(st_badtag["skipped"])
+            self.assertEqual(st_badtag["reason"], "backend_binary_does_not_match_v1_0_1_kernel_tag")
+
+            # Live bwrap + tag build on Linux + tag match -> invokes handle smoke and propagates pass/fail.
+            with (
+                mock.patch.object(sys, "platform", "linux"),
+                mock.patch.object(
+                    self.smoke,
+                    "verify_real_rsia_kernel_handle_smoke",
+                    return_value={"passed": False, "error": "boom"},
+                ),
+            ):
+                st_fail, ok_fail = self.smoke._evaluate_unified_kernel_handle_smoke(
+                    binary=fake_rsia,
+                    work_root=base,
+                    use_live_bwrap=True,
+                    in_process_tag_build=sentinel_build,
+                    backend_binary_info={"matches_v1_0_1_kernel_tag": True, "binary_sha256": fake_sha},
+                )
+            self.assertFalse(ok_fail)
+            self.assertFalse(st_fail["passed"])
+
+            with (
+                mock.patch.object(sys, "platform", "linux"),
+                mock.patch.object(
+                    self.smoke,
+                    "verify_real_rsia_kernel_handle_smoke",
+                    return_value={"passed": True, "verified_binary_sha256": fake_sha},
+                ),
+            ):
+                st_ok, ok_ok = self.smoke._evaluate_unified_kernel_handle_smoke(
+                    binary=fake_rsia,
+                    work_root=base,
+                    use_live_bwrap=True,
+                    in_process_tag_build=sentinel_build,
+                    backend_binary_info={"matches_v1_0_1_kernel_tag": True, "binary_sha256": fake_sha},
+                )
+            self.assertTrue(ok_ok)
+            self.assertTrue(st_ok["passed"])
+
+            # End-to-end wiring check: verify_unified_bwrap_real_backend_smoke MUST report passed=False
+            # whenever _evaluate_unified_kernel_handle_smoke returns (..., False).
+            forced_skip = {
+                "passed": False,
+                "skipped": True,
+                "reason": "real_kernel_handle_smoke_requires_linux:darwin",
+            }
+            with mock.patch.object(
+                self.smoke,
+                "_evaluate_unified_kernel_handle_smoke",
+                return_value=(forced_skip, False),
+            ):
+                res_wired = self.smoke.verify_unified_bwrap_real_backend_smoke(
+                    base / "wired-fail-closed",
+                    rsia_binary=fake_rsia,
+                    use_live_bwrap=False,
+                )
+            self.assertFalse(res_wired["passed"])
+            self.assertEqual(res_wired["kernel_handle_lifecycle_smoke"], forced_skip)
+
 
 if __name__ == "__main__":
     unittest.main()
