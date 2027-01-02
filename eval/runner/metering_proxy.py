@@ -90,6 +90,7 @@ GOLDEN_TRACE_ALLOWED_LINE_PARTS: frozenset[tuple[str, str | None]] = frozenset(
 )
 
 OUTPUT_CAP_KEYS = ("max_tokens", "max_output_tokens", "max_completion_tokens")
+LOOPBACK_CREDENTIAL_PLACEHOLDER_PREFIX = "rsia-loopback-placeholder-"
 VALID_PARTS = frozenset({"smoke", "pilot", "canary", "main", "a0b", "m2", "arms"})
 _HOP_BY_HOP_HEADERS = frozenset(
     {
@@ -1797,6 +1798,13 @@ class MeteringProxyServer:
             if config.credential_file is not None
             else None
         )
+        if _is_loopback_ip_literal(self._model_host) and self._credential:
+            if not self._credential.startswith(LOOPBACK_CREDENTIAL_PLACEHOLDER_PREFIX):
+                raise ValueError(
+                    "loopback model_endpoint accepts only an omitted/empty credential or a "
+                    f"placeholder starting with {LOOPBACK_CREDENTIAL_PLACEHOLDER_PREFIX!r}; "
+                    "refusing to inject non-placeholder credential into loopback upstream"
+                )
 
         self._lock = threading.Lock()
         # Serializes all model dispatches for this bound arm run / call unit.
