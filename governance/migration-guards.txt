@@ -58,10 +58,26 @@ README.zh-TW.md	- 凍結第一期 7 份 SQLite 遷移（`0001, 0002, 0004, 0005,
 README.zh-TW.md	crates/evo-storage  單寫者持久化（凍結遷移 0001..0008）、唯讀審閱、血緣追溯與預算帳本	0001..0008
 README.zh-TW.md	| **`rsia-v1.0-kernel`** | **A-0a** | **已發行（`97d4c050`，4/4 遠端 CI 全綠）** | 第一期受控進化核心、凍結遷移 `0001..0008`、`pending_recheck = 0`、5 項容量項閉環、`HS01–HS04 / HS07 / HS08`、`V	0001..0008
 README.zh-TW.md	| **`rsia-v2.0-memory`** | **A-1 / A-2** | 須先通過 Gate 0 | 預設層級動態記憶底座（`0009`）、`PrepareV2`、執行時期記憶槽、自然鍵作用域晉升、`rsia-checkpoint` 與萬級種子決定性模擬（DST）。 |	0009
+apps/rsia/src/main.rs	// the backfilled 0009 projection immutable columns as well as routing	0009
 apps/rsia/src/main.rs	if !evo_storage::PLAN2_MIGRATIONS_FROZEN {	PLAN2_MIGRATIONS_FROZEN
+apps/rsia/tests/backup_v3_restore.rs	# intentionally no audit row so its created_at_ms derives from 0009 installed_on.	0009
+apps/rsia/tests/backup_v3_restore.rs	// Copy 0001..0008 SQL files so the v1.0.1 script checks its exact known set.	0001..0008
+apps/rsia/tests/backup_v3_restore.rs	// First startup must leave all three 0010 routing tables completely empty.	0010
+apps/rsia/tests/backup_v3_restore.rs	// Part 1: v2 (0001..0008) backup vs live DB after real routing bind.	0001..0008
+apps/rsia/tests/backup_v3_restore.rs	// Part 2: v3 (0001..0010) backup via Store::backup vs live DB after real routing bind.	0001..0010
+apps/rsia/tests/backup_v3_restore.rs	// Pin migration 0009 installed_on to an earlier timestamp so untimed	0009
+apps/rsia/tests/backup_v3_restore.rs	// Upgrade a separate live directory to 0009/0010, pin 0009 installed_on	0009
+apps/rsia/tests/backup_v3_restore.rs	// then run `rsia upgrade-snapshot --accept-listed` on the 0001..0008 directory.	0001..0008
+apps/rsia/tests/backup_v3_restore.rs	/// Test (a): 0001..0008 upgrade-snapshot + backfilled live DB with no other	0001..0008
+apps/rsia/tests/backup_v3_restore.rs	/// Test (g): `upgrade-snapshot` on a 0001..0008 directory writes `rsia.backup.v2`	0001..0008
+apps/rsia/tests/backup_v3_restore.rs	/// Test (h): Backup on a database carrying migration 0009+ writes `rsia.backup.v3`;	0009
+apps/rsia/tests/backup_v3_restore.rs	/// after backup is refused for BOTH v2 (0001..0008) and v3 (0001..0010) backups	0001..0008
+apps/rsia/tests/backup_v3_restore.rs	vec![1, 2, 4, 5, 6, 7, 8]	1, 2, 4, 5, 6, 7
 apps/rsia/tests/draft_migrations_warning.rs	//! while `evo_storage::PLAN2_MIGRATIONS_FROZEN` is `false` (plan2:D-103).	PLAN2_MIGRATIONS_FROZEN
 apps/rsia/tests/draft_migrations_warning.rs	if evo_storage::PLAN2_MIGRATIONS_FROZEN {	PLAN2_MIGRATIONS_FROZEN
 apps/rsia/tests/identities_serve_v1.rs	let warning_prefix = if evo_storage::PLAN2_MIGRATIONS_FROZEN {	PLAN2_MIGRATIONS_FROZEN
+crates/evo-engine/src/startup_gate.rs	// `backfill_projections`, the newly created 0009 projection tables are still	0009
+crates/evo-engine/src/startup_gate.rs	assert_eq!(digests.len(), 7);	digests.len(), 7
 crates/evo-engine/tests/late_grader_stop_preservation_v42.rs	"hex": "0e6345ee05ea56807bcd56fa7c634081cb4e2fa920a2ee18af47603af211e4c05a161b04c1dcd3309d24328ef7dea110"	0e6345ee05ea56807bcd56fa7c634081cb4e2fa920a2ee18af47603af211e4c05a161b04c1dcd3309d24328ef7dea110
 crates/evo-engine/tests/late_grader_stop_preservation_v42.rs	"hex": "34c753159160d311e72e5a8ed046bbdd7a4f506beb5752062ec316ac57505917d91d08f2bd1c36b491ea03765b5d6270"	34c753159160d311e72e5a8ed046bbdd7a4f506beb5752062ec316ac57505917d91d08f2bd1c36b491ea03765b5d6270
 crates/evo-engine/tests/late_grader_stop_preservation_v42.rs	"hex": "5371d1f447143dbad639729f416d0983211c207f350e5ee05fd09b1f88196481f4016022fe596f4f2a39e4526b74b8e1"	5371d1f447143dbad639729f416d0983211c207f350e5ee05fd09b1f88196481f4016022fe596f4f2a39e4526b74b8e1
@@ -88,7 +104,29 @@ crates/evo-storage/src/lib.rs	const FROZEN_MIGRATIONS: [(&str, &[u8]); 9] = [	FR
 crates/evo-storage/src/lib.rs	include_bytes!("../migrations/0009_memory_substrate.sql"),	0009
 crates/evo-storage/src/lib.rs	include_bytes!("../migrations/0010_model_routing.sql"),	0010
 crates/evo-storage/src/lib.rs	pub const PLAN2_MIGRATIONS_FROZEN: bool = false;	PLAN2_MIGRATIONS_FROZEN
-crates/evo-storage/src/occurrence.rs	assert_eq!(OCCURRENCE_TIME_COLUMNS.len(), 39);	39
+crates/evo-storage/src/lifecycle.rs	/// - `rsia.backup.v3` accepts any contiguous prefix of the current set containing `0009`.	0009
+crates/evo-storage/src/lifecycle.rs	/// All columns of the three 0010 routing/service tables, sorted canonical	0010
+crates/evo-storage/src/lifecycle.rs	/// Immutable columns of the 0009 projection tables (`view_candidate_index`,	0009
+crates/evo-storage/src/lifecycle.rs	/// Immutable identity and digest columns of the 0009 read-only projection	0009
+crates/evo-storage/src/lifecycle.rs	/// The three 0010 routing and service registration tables included in	0010
+crates/evo-storage/src/lifecycle.rs	pub const CURRENT_BACKUP_MIGRATIONS: [i64; 9] = [1, 2, 4, 5, 6, 7, 8, 9, 10];	1, 2, 4, 5, 6, 7
+crates/evo-storage/src/lifecycle.rs	pub const V2_BACKUP_MIGRATIONS: [i64; 7] = [1, 2, 4, 5, 6, 7, 8];	1, 2, 4, 5, 6, 7
+crates/evo-storage/tests/control_plane_facts.rs	&[1, 2, 4, 5, 6, 7, 8, 9, 10],	1, 2, 4, 5, 6, 7
+crates/evo-storage/tests/control_plane_facts.rs	&make(BACKUP_SCHEMA, &[1, 2, 4, 5, 6, 7, 8, 9, 10], true).migrations	1, 2, 4, 5, 6, 7
+crates/evo-storage/tests/control_plane_facts.rs	&make(BACKUP_SCHEMA, &[1, 2, 4, 5, 6, 7, 8, 9], true).migrations	1, 2, 4, 5, 6, 7
+crates/evo-storage/tests/control_plane_facts.rs	("rsia.backup.v1", vec![1, 2, 4, 5, 6, 7, 8], false),	1, 2, 4, 5, 6, 7
+crates/evo-storage/tests/control_plane_facts.rs	("rsia.backup.v4", vec![1, 2, 4, 5, 6, 7, 8, 9, 10], false),	1, 2, 4, 5, 6, 7
+crates/evo-storage/tests/control_plane_facts.rs	(BACKUP_SCHEMA, vec![1, 2, 4, 5, 6, 7, 8, 9, 10, 11], false),	1, 2, 4, 5, 6, 7
+crates/evo-storage/tests/control_plane_facts.rs	(BACKUP_SCHEMA, vec![1, 2, 4, 5, 6, 7, 8, 9, 10], true),	1, 2, 4, 5, 6, 7
+crates/evo-storage/tests/control_plane_facts.rs	(BACKUP_SCHEMA, vec![1, 2, 4, 5, 6, 7, 8, 9, 11], false),	1, 2, 4, 5, 6, 7
+crates/evo-storage/tests/control_plane_facts.rs	(BACKUP_SCHEMA, vec![1, 2, 4, 5, 6, 7, 8, 9], true),	1, 2, 4, 5, 6, 7
+crates/evo-storage/tests/control_plane_facts.rs	(BACKUP_SCHEMA, vec![1, 2, 4, 5, 6, 7, 8], false),	1, 2, 4, 5, 6, 7
+crates/evo-storage/tests/control_plane_facts.rs	(BACKUP_SCHEMA, vec![1, 2, 4, 5, 6, 7, 9], false),	1, 2, 4, 5, 6, 7
+crates/evo-storage/tests/control_plane_facts.rs	(BACKUP_SCHEMA_V2, vec![1, 2, 4, 5, 6, 7, 8, 9, 10], false),	1, 2, 4, 5, 6, 7
+crates/evo-storage/tests/control_plane_facts.rs	(BACKUP_SCHEMA_V2, vec![1, 2, 4, 5, 6, 7, 8, 9], false),	1, 2, 4, 5, 6, 7
+crates/evo-storage/tests/control_plane_facts.rs	(BACKUP_SCHEMA_V2, vec![1, 2, 4, 5, 6, 7, 8], true),	1, 2, 4, 5, 6, 7
+crates/evo-storage/tests/control_plane_facts.rs	(BACKUP_SCHEMA_V2, vec![1, 2, 4, 5, 6, 7], true),	1, 2, 4, 5, 6, 7
+crates/evo-storage/tests/control_plane_facts.rs	// v3 accepts contiguous prefixes of the current set containing 0009.	0009
 crates/evo-storage/tests/formal_parent_kind_migration_v42.rs	// 0009 adds exactly its seven indexes on `objects`, and its new tables are empty.	0009
 crates/evo-storage/tests/formal_parent_kind_migration_v42.rs	const CURRENT_VERSIONS: [i64; 9] = [1, 2, 4, 5, 6, 7, 8, 9, 10];	1, 2, 4, 5, 6, 7
 crates/evo-storage/tests/memory_schema.rs	if PLAN2_MIGRATIONS_FROZEN {	PLAN2_MIGRATIONS_FROZEN
@@ -101,7 +139,13 @@ crates/evo-storage/tests/memory_schema_snapshot.rs	/// migration shows here; wha
 crates/evo-storage/tests/occurrence_register.rs	/// The thirteenth entry that came with 0009: an object body, in seconds.	0009
 crates/evo-storage/tests/occurrence_register.rs	/// The three millisecond columns of migration 0010.	0010
 crates/evo-storage/tests/occurrence_register.rs	/// The twelve millisecond columns of migration 0009.	0009
+crates/evo-storage/tests/restore_prefix_upgrade_v42.rs	"rsia.backup.v2 backup cannot carry migration 0009 or later",	0009
+crates/evo-storage/tests/restore_prefix_upgrade_v42.rs	"rsia.backup.v3 backup requires migration 0009 or later",	0009
+crates/evo-storage/tests/restore_prefix_upgrade_v42.rs	// exercises genuine projection backfill after a v2 (0001..0008) upgrade.	0001..0008
 crates/evo-storage/tests/restore_prefix_upgrade_v42.rs	const CURRENT_VERSIONS: [i64; 9] = [1, 2, 4, 5, 6, 7, 8, 9, 10];	1, 2, 4, 5, 6, 7
+crates/evo-storage/tests/restore_prefix_upgrade_v42.rs	let phase1_eight = Scenario::new(&[1, 2, 4, 5, 6, 7, 8]).await;	1, 2, 4, 5, 6, 7
+crates/evo-storage/tests/restore_prefix_upgrade_v42.rs	let scenario = Scenario::new(&[1, 2, 4, 5, 6, 7, 8]).await;	1, 2, 4, 5, 6, 7
+crates/evo-storage/tests/restore_prefix_upgrade_v42.rs	upgrade_matches_store_open(&[1, 2, 4, 5, 6, 7, 8], &[9, 10]).await;	1, 2, 4, 5, 6, 7
 crates/evo-storage/tests/restore_prefix_upgrade_v42.rs	upgrade_matches_store_open(&[1, 2, 4, 5, 6, 7], &[8, 9, 10]).await;	1, 2, 4, 5, 6, 7
 crates/evo-storage/tests/support/memory_substrate_objects.rs	// The schema objects 0009 and 0010 add, by name. Tests that compare a whole database	0009
 crates/evo-storage/tests/zero_watermark_row.rs	// Verify migrations stayed strictly at Phase-1 (0001..0008, no 0009).	0001..0008
@@ -127,6 +171,7 @@ docs/implementation-ledger.md	| 0002_revoke_graph.sql | `1695a07425e95a13338a349
 docs/implementation-ledger.md	| 0004_replay_worlds.sql | `528d50b397f49021c65484b26c2d4e9f0cfdadf4074648af55c19af843f47fb9` |	528d50b397f49021c65484b26c2d4e9f0cfdadf4074648af55c19af843f47fb9
 docs/implementation-ledger.md	| 0005_root_budget.sql | `c7bd918e6a2d123ce1548769f138b71d08140ef314736be7f1bee8e8bb385329` |	c7bd918e6a2d123ce1548769f138b71d08140ef314736be7f1bee8e8bb385329
 docs/implementation-ledger.md	| 0006_revoke_cleanup.sql | `2cb41c47cc872cbd5438e0d351f022966a150de879818bd8ac7df5967d3e0610` |	2cb41c47cc872cbd5438e0d351f022966a150de879818bd8ac7df5967d3e0610
+docs/known-limits.md	- **Backups taken prior to migration `0005` cannot be restored by the Phase-2 restore script (`plan2:A1-03`).** `scripts/restore_backup.py` and `Store` backup v	0009
 docs/operations.md	While `PLAN2_MIGRATIONS_FROZEN` is `false`, do not use a build of this tree on real data.	PLAN2_MIGRATIONS_FROZEN
 docs/operations.md	`0009` and `0010`, one way: the phase-1 kernel no longer opens it, and a later build	0009
 docs/operations.md	intermediate build that includes migration `0010` without this in-database pending-scrub check:	0010
@@ -178,6 +223,7 @@ scripts/check_lc04_state.py	print("LC04_STATE_ERROR draft_migrations_not_frozen:
 scripts/check_non_goals.py	mig9 = repo / "crates/evo-storage/migrations/0009_memory_substrate.sql"	0009
 scripts/check_non_goals.py	return "fail", "0009_memory_substrate.sql weakened attached_status CHECK(attached_status = 'not_claimed')"	0009
 scripts/check_non_goals.py	return "fail", "missing 0009_memory_substrate.sql"	0009
+scripts/check_workspace_publish_and_denylist.py	DENYLIST_MIGRATION_GLOBS = ("0009_*.sql", "0010_*.sql")	0009
 scripts/gen_ledger.py	"0001_runtime.sql": "a2ccef4eba4411a4a5f83aa6b32525345edd7e0cd5e3aaff54b8bc8ef672e684",	a2ccef4eba4411a4a5f83aa6b32525345edd7e0cd5e3aaff54b8bc8ef672e684
 scripts/gen_ledger.py	"0002_revoke_graph.sql": "1695a07425e95a13338a349887c98ba3e4a90ed9cfff35a2f46f49c488c1e057",	1695a07425e95a13338a349887c98ba3e4a90ed9cfff35a2f46f49c488c1e057
 scripts/gen_ledger.py	"0004_replay_worlds.sql": "528d50b397f49021c65484b26c2d4e9f0cfdadf4074648af55c19af843f47fb9",	528d50b397f49021c65484b26c2d4e9f0cfdadf4074648af55c19af843f47fb9
@@ -190,7 +236,18 @@ scripts/gen_ledger.py	"0010_model_routing.sql": "5e4a69a44547ba7575a609a9abd4843
 scripts/gen_ledger.py	"frozen_migration_count": len(migrations),	frozen_migration_count
 scripts/gen_ledger.py	FROZEN_MIGRATIONS = {	FROZEN_MIGRATIONS = {
 scripts/gen_ledger.py	f"| Pinned migrations (`0001..0010`, no `0003`; `0009` and `0010` are drafts) | `{gates['frozen_migration_count']}` |",	0001..0010
+scripts/restore_backup.py	"""Read immutable columns of the 0009 projection tables for post-backfill verification (plan2:A1-03)."""	0009
+scripts/restore_backup.py	# 0008 adds the three root_budget_stage_plan% tables; 0009 adds the two	0009
+scripts/restore_backup.py	# Immutable identity and digest columns of the 0009 read-only projection tables	0009
+scripts/restore_backup.py	# Monetary state, irreversible dispatch counters, 0009 immutable projection	0009
+scripts/restore_backup.py	# The three 0010 routing and service registration tables included in	0010
+scripts/restore_backup.py	# Verify 0009 projection immutable columns against the trusted anchor	0009
+scripts/restore_backup.py	# columns and 0010 routing/service tables must also agree.	0010
+scripts/restore_backup.py	# projection tables; 0010 adds the three model routing/service tables. A	0010
 scripts/restore_backup.py	KNOWN_MIGRATIONS = [1, 2, 4, 5, 6, 7, 8, 9, 10]	KNOWN_MIGRATIONS =
+scripts/restore_backup.py	any contiguous prefix of the current set containing 0009."""	0009
+scripts/restore_backup.py	raise IsolationError("rsia.backup.v2 backup cannot carry migration 0009 or later")	0009
+scripts/restore_backup.py	raise IsolationError("rsia.backup.v3 backup requires migration 0009 or later")	0009
 scripts/smoke_workspace.py	"0001_runtime.sql": "a2ccef4eba4411a4a5f83aa6b32525345edd7e0cd5e3aaff54b8bc8ef672e684",	a2ccef4eba4411a4a5f83aa6b32525345edd7e0cd5e3aaff54b8bc8ef672e684
 scripts/smoke_workspace.py	"0002_revoke_graph.sql": "1695a07425e95a13338a349887c98ba3e4a90ed9cfff35a2f46f49c488c1e057",	1695a07425e95a13338a349887c98ba3e4a90ed9cfff35a2f46f49c488c1e057
 scripts/smoke_workspace.py	"0004_replay_worlds.sql": "528d50b397f49021c65484b26c2d4e9f0cfdadf4074648af55c19af843f47fb9",	528d50b397f49021c65484b26c2d4e9f0cfdadf4074648af55c19af843f47fb9
@@ -206,16 +263,41 @@ scripts/test_check_lc04_state.py	r"pub\s+const\s+PLAN2_MIGRATIONS_FROZEN\s*:\s*b
 scripts/test_check_lc04_state.py	self.assertIsNotNone(frozen_match, "PLAN2_MIGRATIONS_FROZEN constant missing")	PLAN2_MIGRATIONS_FROZEN
 scripts/test_check_non_goals.py	"crates/evo-storage/migrations/0009_memory_substrate.sql",	0009
 scripts/test_check_non_goals.py	m = self.repo / "crates/evo-storage/migrations/0009_memory_substrate.sql"	0009
+scripts/test_check_workspace_publish_and_denylist.py	("mig_0009_orca", "crates/evo-storage/migrations/0009_memory_substrate.sql", "-- orca table\n", "orca"),	0009
+scripts/test_check_workspace_publish_and_denylist.py	("mig_0010_orca_snake", "crates/evo-storage/migrations/0010_model_routing.sql", "-- ORCA_POLICY\n", "orca"),	0010
+scripts/test_check_workspace_publish_and_denylist.py	(mig / "0009_memory_substrate.sql").write_text(	0009
+scripts/test_check_workspace_publish_and_denylist.py	(mig / "0010_model_routing.sql").write_text(	0010
+scripts/test_check_workspace_publish_and_denylist.py	for p in list((r4 / "crates" / "evo-storage" / "migrations").glob("0010_*.sql")):	0010
 scripts/test_gen_ledger.py	self.assertEqual(ledger["stage_a0a_gates"]["frozen_migration_count"], 9)	frozen_migration_count
+scripts/test_restore_backup.py	# v2 carrying 0009+ is refused; unknown schema version is refused.	0009
+scripts/test_restore_backup.py	# v2 on phase-1 (0001..0008) upgrades cleanly and records upgraded_from="rsia.backup.v2".	0001..0008
+scripts/test_restore_backup.py	# v3 without 0009 is refused.	0009
+scripts/test_restore_backup.py	("rsia.backup.v1", [1, 2, 4, 5, 6, 7, 8], False),	1, 2, 4, 5, 6, 7
+scripts/test_restore_backup.py	("rsia.backup.v2", [1, 2, 4, 5, 6, 7, 8, 9, 10], False),	1, 2, 4, 5, 6, 7
+scripts/test_restore_backup.py	("rsia.backup.v2", [1, 2, 4, 5, 6, 7, 8, 9], False),	1, 2, 4, 5, 6, 7
+scripts/test_restore_backup.py	("rsia.backup.v2", [1, 2, 4, 5, 6, 7, 8], True),	1, 2, 4, 5, 6, 7
+scripts/test_restore_backup.py	("rsia.backup.v2", [1, 2, 4, 5, 6, 7], True),	1, 2, 4, 5, 6, 7
+scripts/test_restore_backup.py	("rsia.backup.v3", [1, 2, 4, 5, 6, 7, 8, 9, 10, 11], False),	1, 2, 4, 5, 6, 7
+scripts/test_restore_backup.py	("rsia.backup.v3", [1, 2, 4, 5, 6, 7, 8, 9, 10], True),	1, 2, 4, 5, 6, 7
+scripts/test_restore_backup.py	("rsia.backup.v3", [1, 2, 4, 5, 6, 7, 8, 9, 11], False),	1, 2, 4, 5, 6, 7
+scripts/test_restore_backup.py	("rsia.backup.v3", [1, 2, 4, 5, 6, 7, 8, 9], True),	1, 2, 4, 5, 6, 7
+scripts/test_restore_backup.py	("rsia.backup.v3", [1, 2, 4, 5, 6, 7, 8], False),	1, 2, 4, 5, 6, 7
+scripts/test_restore_backup.py	("rsia.backup.v3", [1, 2, 4, 5, 6, 7, 9], False),	1, 2, 4, 5, 6, 7
+scripts/test_restore_backup.py	("rsia.backup.v4", [1, 2, 4, 5, 6, 7, 8, 9, 10], False),	1, 2, 4, 5, 6, 7
 scripts/test_restore_backup.py	CURRENT = [1, 2, 4, 5, 6, 7, 8, 9, 10]	1, 2, 4, 5, 6, 7
+scripts/test_restore_backup.py	RestoreTests.assert_isolated(self, cur, dest, result, "rsia.backup.v2 backup cannot carry migration 0009 or later")	0009
+scripts/test_restore_backup.py	RestoreTests.assert_isolated(self, scenario, dest, result, "rsia.backup.v3 backup requires migration 0009 or later")	0009
 scripts/test_restore_backup.py	[1, 2, 4, 5, 6, 7, 999],	1, 2, 4, 5, 6, 7
 scripts/test_restore_backup.py	for version in [1, 2, 4, 5, 6, 7, 8, 9, 10]:	1, 2, 4, 5, 6, 7
+scripts/test_restore_backup.py	prefix = Scenario(self, [1, 2, 4, 5, 6, 7, 8])	1, 2, 4, 5, 6, 7
+scripts/test_restore_backup.py	scenario = Scenario(self, [1, 2, 4, 5, 6, 7, 8])	1, 2, 4, 5, 6, 7
 scripts/test_restore_backup.py	scenario = Scenario(self, [1, 2, 4, 5, 6, 7])	1, 2, 4, 5, 6, 7
 scripts/test_restore_backup.py	self.assertEqual(restore.missing_migrations([1, 2, 4, 5, 6, 7, 8, 9, 10]), [])	1, 2, 4, 5, 6, 7
 scripts/test_restore_backup.py	self.assertEqual(restore.missing_migrations([1, 2, 4, 5, 6, 7, 8, 9]), [10])	1, 2, 4, 5, 6, 7
 scripts/test_restore_backup.py	self.assertEqual(restore.missing_migrations([1, 2, 4, 5, 6, 7, 8]), [9, 10])	1, 2, 4, 5, 6, 7
 scripts/test_restore_backup.py	self.assertEqual(restore.missing_migrations([1, 2, 4, 5, 6, 7]), [8, 9, 10])	1, 2, 4, 5, 6, 7
 scripts/test_restore_backup.py	self.assertEqual(side["source_versions"], [1, 2, 4, 5, 6, 7])	1, 2, 4, 5, 6, 7
+scripts/test_restore_backup.py	stateful = Scenario(self, [1, 2, 4, 5, 6, 7, 8])	1, 2, 4, 5, 6, 7
 scripts/test_revocation_residue_doc.py	self.assertIn("older intermediate build that includes migration `0010`", text)	0010
 skills/install-rsiagent/SKILL.md	- `schema_digests`: the exact 7 frozen migrations (`0001, 0002, 0004, 0005, 0006, 0007, 0008`)	0001, 0002
 skills/install-rsiagent/SKILL.md	> - Dynamic memory (`0009`, `PrepareV2`, `/v1/host/memory/*`) is Phase-2 (`rsia-v2.0-memory`, gated on Gate 0) and is **not** present in `rsia-v1.0.1-kernel`.	0009

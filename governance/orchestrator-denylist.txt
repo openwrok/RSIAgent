@@ -1,0 +1,6 @@
+# Forbidden orchestrator concepts and product identifiers in Phase-2 additions (plan2:A1-04, plan2:D-37).
+# Matching is case-insensitive with word boundaries. Changes require an approved ER.
+--dispatch-id
+dispatchId
+refs/orca/
+orca
