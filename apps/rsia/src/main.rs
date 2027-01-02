@@ -491,7 +491,13 @@ async fn async_main(command: Command) -> Result<()> {
                     }
                     AuthRegistry::from_plaintext(entries)?
                 };
-                let reachability = evo_http::ReachabilityState::load_from_env(&namespace);
+                let (reachability, selfcheck_stderr_line) =
+                    manage_cli::load_serve_reachability_with_startup_selfcheck(
+                        &manage_cli::OsKeychainBackend::new_for_startup_selfcheck(),
+                        &namespace,
+                        auth.is_admin_digest_only(),
+                    );
+                eprintln!("{selfcheck_stderr_line}");
                 let approval_reachability = reachability.clone();
                 let approval_host_classes = auth.identity_host_classes();
                 // Assemble routed optimization per claimed job from the bound
