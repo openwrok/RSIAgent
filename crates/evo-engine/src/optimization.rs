@@ -2240,14 +2240,7 @@ impl StoreOptimizationJournal {
             // branch above commits the redacted observation without its raw use.
             prepare_fact_compiler_use(&mut session, &self.context, &mut fact, inputs).await?;
         }
-        if let Err(error) = validate_live_fact(&mut session, &self.context, &fact, inputs).await {
-            if holds_model_output(&fact)
-                && run_dependency_revoked(&mut session, &self.context, &fact).await?
-            {
-                return self.commit_redacted(session, &fact).await;
-            }
-            return Err(error);
-        }
+        validate_live_fact(&mut session, &self.context, &fact, inputs).await?;
         match_registered_job_claim(&mut session, &self.context, &fact, inputs).await?;
         if let Some(claim) = &self.management {
             match fact.kind {
