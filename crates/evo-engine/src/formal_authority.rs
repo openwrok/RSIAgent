@@ -574,6 +574,14 @@ async fn write_operator_outcome_response<W: tokio::io::AsyncWrite + Unpin>(
     Ok(())
 }
 
+/// Every formal command on an evaluation instance answers this, after
+/// authentication and before execution (plan2:D-56, plan2:D-113).
+fn eval_instance_refusal() -> OperatorOutcome {
+    OperatorOutcome::Coded(FormalOperatorRefusal::Code(
+        FormalRefusalCode::EvalArmModeForbidsFormal,
+    ))
+}
+
 fn operator_outcome_after_response(
     outcome: OperatorOutcome,
     response: Result<()>,
@@ -1078,6 +1086,7 @@ fn supported_node_schema(kind: &str, id: &str, body: &Value) -> Result<String> {
                 | "rsia.monitoring.consolidation_run.v1"
                 | "rsia.monitoring.environment_drift.v1"
                 | "rsia.finding_ack.v1"
+                | "rsia.instance_kind.v1"
                 | "rsia.authenticated_bundle.v1"
                 | "rsia.authenticated_bundle.v2"
                 | "rsia.authenticated_bundle.v3"
@@ -5688,12 +5697,16 @@ impl PrincipalAuthorityService {
             }
             PreExecuteResolution::CloseSilently(err) => return Err(err),
         };
-        let outcome = OPERATOR_CREDENTIAL
-            .scope(
-                auth.cap,
-                Box::pin(self.execute_outcome(store, &auth.ctx, auth.command)),
-            )
-            .await;
+        let outcome = if crate::instance_kind::forbids_formal(store).await {
+            eval_instance_refusal()
+        } else {
+            OPERATOR_CREDENTIAL
+                .scope(
+                    auth.cap,
+                    Box::pin(self.execute_outcome(store, &auth.ctx, auth.command)),
+                )
+                .await
+        };
         let response = write_operator_outcome_response(stream, &outcome).await;
         operator_outcome_after_response(outcome, response)
     }
@@ -17364,6 +17377,74 @@ mod response_bound_tests {
 
     #[tokio::test]
     async fn actual_evaluator_ingress_binds_current_body() {
+        evaluator_ingress("actual_evaluator_ingress_binds_current_body", false).await;
+    }
+
+    #[tokio::test]
+    async fn an_evaluation_instance_refuses_both_formal_sockets_unwritten() {
+        evaluator_ingress(
+            "an_evaluation_instance_refuses_both_formal_sockets_unwritten",
+            true,
+        )
+        .await;
+    }
+
+    /// Every row of every table, as SQL literals.
+    async fn table_rows(database: &std::path::Path) -> Vec<String> {
+        use evo_storage::sqlx::{self, Connection};
+        let mut connection = sqlx::SqliteConnection::connect_with(
+            &sqlx::sqlite::SqliteConnectOptions::new().filename(database),
+        )
+        .await
+        .unwrap();
+        let tables: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM sqlite_schema WHERE type='table' ORDER BY name")
+                .fetch_all(&mut connection)
+                .await
+                .unwrap();
+        let mut rows = Vec::new();
+        for table in tables {
+            let columns: Vec<String> = sqlx::query_scalar("SELECT name FROM pragma_table_info(?)")
+                .bind(&table)
+                .fetch_all(&mut connection)
+                .await
+                .unwrap();
+            let list = columns
+                .iter()
+                .map(|column| format!("quote(\"{column}\")"))
+                .collect::<Vec<_>>()
+                .join("||','||");
+            let found: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "SELECT {list} FROM \"{table}\" ORDER BY 1"
+            )))
+            .fetch_all(&mut connection)
+            .await
+            .unwrap();
+            rows.extend(found.into_iter().map(|row| format!("{table}:{row}")));
+        }
+        connection.close().await.unwrap();
+        rows
+    }
+
+    async fn refused_as_evaluation_instance(mut client: tokio::net::UnixStream, request: &[u8]) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        client
+            .write_u32(u32::try_from(request.len()).unwrap())
+            .await
+            .unwrap();
+        client.write_all(request).await.unwrap();
+        let size = client.read_u32().await.unwrap();
+        let mut response = vec![0; size as usize];
+        client.read_exact(&mut response).await.unwrap();
+        let response: Value = serde_json::from_slice(&response).unwrap();
+        assert_eq!(response["status"], "refused", "{response}");
+        assert_eq!(
+            response["error"]["code"], "eval_arm_mode_forbids_formal",
+            "{response}"
+        );
+    }
+
+    async fn evaluator_ingress(test: &str, eval_instance: bool) {
         const CHILD: &str = "RSIA_AG192_INGRESS_CHILD";
         const KEY: &str = "RSIA_AG192_INGRESS_CREDENTIAL";
         const SECRET: &str = "grader-private-fixture-credential-32-bytes";
@@ -17373,9 +17454,17 @@ mod response_bound_tests {
                 .permissions(std::fs::Permissions::from_mode(0o700))
                 .tempdir()
                 .unwrap();
-            let output=std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact","formal_authority::response_bound_tests::actual_evaluator_ingress_binds_current_body","--nocapture"])
-                .current_dir(directory.path()).env(CHILD,"1").env(KEY,SECRET).output().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    &format!("formal_authority::response_bound_tests::{test}"),
+                    "--nocapture",
+                ])
+                .current_dir(directory.path())
+                .env(CHILD, "1")
+                .env(KEY, SECRET)
+                .output()
+                .unwrap();
             assert!(
                 output.status.success(),
                 "{} {}",
@@ -17484,6 +17573,41 @@ mod response_bound_tests {
         let request =
             serde_json::to_vec(&serde_json::json!({"credential":SECRET,"command":command}))
                 .unwrap();
+        if eval_instance {
+            crate::instance_kind::establish_instance_kind(
+                &store,
+                "n",
+                evo_storage::memory::banks::InstanceKind::EphemeralEval,
+                false,
+            )
+            .await
+            .unwrap();
+            let database = std::env::current_dir().unwrap().join("ingress.sqlite3");
+            let before = table_rows(&database).await;
+            assert!(!before.is_empty());
+            let (served, ()) = tokio::join!(
+                service.serve_connection(&store, server),
+                refused_as_evaluation_instance(client, &request)
+            );
+            assert!(matches!(served, Err(Error::Forbidden)));
+            assert_eq!(table_rows(&database).await, before);
+            let owner = OwnedPrincipalAuthority {
+                service,
+                store: store.clone(),
+                _data_lock: crate::data_directory_lock::DataDirectoryLock::acquire(&database)
+                    .unwrap(),
+            };
+            let (server, client) = tokio::net::UnixStream::pair().unwrap();
+            let (served, ()) = tokio::join!(
+                owner.serve_connection(server),
+                refused_as_evaluation_instance(client, &request)
+            );
+            assert!(matches!(served, Err(Error::Forbidden)));
+            assert_eq!(table_rows(&database).await, before);
+            store.close().await;
+            println!("AG192-CURRENT-INGRESS-COMPLETE");
+            return;
+        }
         let serve = service.serve_connection(&store, server);
         let caller = async {
             client
@@ -22510,12 +22634,16 @@ impl OwnedPrincipalAuthority {
             }
             PreExecuteResolution::CloseSilently(err) => return Err(err),
         };
-        let outcome = OPERATOR_CREDENTIAL
-            .scope(
-                auth.cap,
-                Box::pin(self.execute_outcome(&auth.ctx, auth.command)),
-            )
-            .await;
+        let outcome = if crate::instance_kind::forbids_formal(&self.store).await {
+            eval_instance_refusal()
+        } else {
+            OPERATOR_CREDENTIAL
+                .scope(
+                    auth.cap,
+                    Box::pin(self.execute_outcome(&auth.ctx, auth.command)),
+                )
+                .await
+        };
         let response = write_operator_outcome_response(stream, &outcome).await;
         operator_outcome_after_response(outcome, response)
     }

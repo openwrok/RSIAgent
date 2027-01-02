@@ -4361,7 +4361,8 @@ async fn cleanup_node_content(
             "rsia.monitoring.consolidation_scope.v1"
             | "rsia.monitoring.consolidation_run.v1"
             | "rsia.monitoring.environment_drift.v1"
-            | "rsia.finding_ack.v1",
+            | "rsia.finding_ack.v1"
+            | "rsia.instance_kind.v1",
             _,
         ) => true,
         // E12 curriculum facts that are control registration, scheduling or quota:
