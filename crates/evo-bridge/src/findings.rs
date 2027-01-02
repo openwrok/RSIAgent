@@ -2609,6 +2609,147 @@ mod tests {
     }
 
     #[test]
+    fn state_file_exact_1000_and_1001_key_boundaries() {
+        let dir = TempDir::new("state-exact-boundary");
+        let keys_1000: Vec<String> = (0..MAX_STATE_KEYS).map(|i| format!("{i:032x}")).collect();
+        let key_1000 = format!("{:032x}", MAX_STATE_KEYS);
+        let mut keys_1001 = keys_1000.clone();
+        keys_1001.push(key_1000.clone());
+        assert_eq!(keys_1000.len(), 1_000);
+        assert_eq!(keys_1001.len(), 1_001);
+
+        // 1. merge_reported_keys exact 1,000 (keep all, zero eviction) vs 1,001 (evict oldest 1).
+        let merged_999_plus_1 = merge_reported_keys(&keys_1000[..999], &keys_1000[999..]);
+        assert_eq!(merged_999_plus_1, keys_1000);
+
+        let merged_1000_plus_0 = merge_reported_keys(&keys_1000, &[]);
+        assert_eq!(merged_1000_plus_0, keys_1000);
+
+        // Re-observing an existing key at exact capacity 1,000 must not evict index 0.
+        let merged_duplicate_at_1000 = merge_reported_keys(&keys_1000, &keys_1000[..1]);
+        assert_eq!(merged_duplicate_at_1000, keys_1000);
+
+        // Exact 1,001st distinct key drops only key 0 and retains keys [1..=1000] in FIFO order.
+        let merged_1001 = merge_reported_keys(&keys_1000, std::slice::from_ref(&key_1000));
+        assert_eq!(merged_1001.len(), MAX_STATE_KEYS);
+        assert_eq!(merged_1001, keys_1001[1..]);
+        assert!(!merged_1001.contains(&keys_1000[0]));
+        assert_eq!(merged_1001[0], keys_1000[1]);
+        assert_eq!(merged_1001[999], key_1000);
+
+        // 2. write_state_file & read_state_file exact 1,000 (allow) vs 1,001 (refuse).
+        let state = dir.join("exact-1000.json");
+        write_state_file(&state, &keys_1000).unwrap();
+        #[cfg(unix)]
+        {
+            let mode = fs::symlink_metadata(&state).unwrap().permissions().mode() & 0o7777;
+            assert_eq!(mode, 0o600);
+        }
+        let bytes_before = fs::read(&state).unwrap();
+        assert_eq!(read_state_file(&state).unwrap(), keys_1000);
+
+        let write_1001_err = write_state_file(&state, &keys_1001).unwrap_err();
+        assert_eq!(write_1001_err.code, "state_file_invalid");
+        assert_eq!(fs::read(&state).unwrap(), bytes_before);
+        assert_eq!(read_state_file(&state).unwrap(), keys_1000);
+
+        // Direct on-disk 0600 JSON files: exact 1,000 accepted, exact 1,001 rejected.
+        let write_raw_state = |name: &str, keys: &[String]| -> PathBuf {
+            let p = dir.join(name);
+            let mut body = format!(r#"{{"version":{STATE_VERSION},"reported_keys":["#);
+            for (idx, k) in keys.iter().enumerate() {
+                if idx > 0 {
+                    body.push(',');
+                }
+                body.push('"');
+                body.push_str(k);
+                body.push('"');
+            }
+            body.push_str("]}\n");
+            fs::write(&p, body.as_bytes()).unwrap();
+            #[cfg(unix)]
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o600)).unwrap();
+            p
+        };
+
+        let raw_1000 = write_raw_state("raw-1000.json", &keys_1000);
+        assert_eq!(read_state_file(&raw_1000).unwrap(), keys_1000);
+
+        let raw_1001 = write_raw_state("raw-1001.json", &keys_1001);
+        let read_1001_err = read_state_file(&raw_1001).unwrap_err();
+        assert_eq!(read_1001_err.code, "state_file_invalid");
+
+        // 3. End-to-end run_findings with --state-file and --on-new at 1,000 / 1,001.
+        let tok_path = write_token(&dir, "obs.tok", format!("{TOKEN}\n").as_bytes(), 0o600);
+        let count_path = dir.join("hook-count.txt");
+        let capture_path = dir.join("hook-stdin.json");
+        let on_new_cmd = format!(
+            "printf '1\\n' >> '{}'; cat > '{}'",
+            count_path.display(),
+            capture_path.display()
+        );
+
+        let k_oldest = keys_1000[0].clone();
+        let k_newest = key_1000.clone();
+        let call_no = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let call_no_c = call_no.clone();
+        let (endpoint, _seen, _handle) = start_mock_http(move |_, _, _| {
+            let n = call_no_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let k = if n == 0 { &k_oldest } else { &k_newest };
+            let json = format!(
+                r#"{{"items":[{}],"next_cursor":null,"as_of_ms":10,"truncated_kinds":[]}}"#,
+                item_json(k, "warn", false)
+            );
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                json.len(),
+                json
+            )
+        });
+
+        // Run 1: pre-populated 1,000-key state file includes key 0 -> deduplicated,
+        // --on-new must NOT run, exit 1 (warn active), state file keeps [0..1000].
+        let cli_state = dir.join("cli-1000.json");
+        write_state_file(&cli_state, &keys_1000).unwrap();
+        let opts = FindingsOptions {
+            endpoint: endpoint.clone(),
+            observer_token_file: tok_path.clone(),
+            severity: None,
+            state_file: Some(cli_state.clone()),
+            on_new: Some(on_new_cmd.clone()),
+        };
+        let mut out1 = Vec::new();
+        let mut err1 = Vec::new();
+        assert_eq!(run_findings(&opts, &mut out1, &mut err1), EXIT_FINDINGS);
+        assert!(
+            !count_path.exists(),
+            "oldest of 1,000 keys must still dedup"
+        );
+        assert_eq!(read_state_file(&cli_state).unwrap(), keys_1000);
+
+        // Run 2: 1,001st distinct key arrives -> --on-new fires once, state rotates to [1..=1000].
+        let mut out2 = Vec::new();
+        let mut err2 = Vec::new();
+        assert_eq!(run_findings(&opts, &mut out2, &mut err2), EXIT_FINDINGS);
+        assert_eq!(fs::read_to_string(&count_path).unwrap().lines().count(), 1);
+        let hook_body = fs::read_to_string(&capture_path).unwrap();
+        assert!(hook_body.contains(&key_1000), "{hook_body}");
+        assert_eq!(read_state_file(&cli_state).unwrap(), keys_1001[1..]);
+
+        // Run 3: raw 1,001-key state file on disk -> exit 2 (state_file_invalid), --on-new not run.
+        let bad_opts = FindingsOptions {
+            state_file: Some(raw_1001.clone()),
+            ..opts
+        };
+        let mut out3 = Vec::new();
+        let mut err3 = Vec::new();
+        assert_eq!(run_findings(&bad_opts, &mut out3, &mut err3), EXIT_ERROR);
+        let stderr3 = String::from_utf8_lossy(&err3);
+        assert!(stderr3.contains("state_file_invalid"), "{stderr3}");
+        assert_eq!(fs::read_to_string(&count_path).unwrap().lines().count(), 1);
+    }
+
+    #[test]
     fn end_to_end_http_pagination_exit_codes_and_on_new_state() {
         let dir = TempDir::new("e2e");
         let tok_path = write_token(&dir, "obs.tok", format!("{TOKEN}\n").as_bytes(), 0o600);

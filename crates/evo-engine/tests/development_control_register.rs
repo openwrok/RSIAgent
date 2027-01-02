@@ -49,6 +49,9 @@ fn all_development_selectors() -> Vec<Value> {
                 let layer_num = match layers {
                     evo_core::evaluation::config_precedence_generator::Layers::L2 => 2,
                     evo_core::evaluation::config_precedence_generator::Layers::L3 => 3,
+                    evo_core::evaluation::config_precedence_generator::Layers::Extended(_) => {
+                        unreachable!("LAYER_COUNTS holds only the current catalog")
+                    }
                 };
                 for placement in PLACEMENTS {
                     for seed in SEEDS {
@@ -78,6 +81,9 @@ fn distinct_task_selectors(count: usize) -> Vec<Value> {
                 let layer_num = match layers {
                     evo_core::evaluation::config_precedence_generator::Layers::L2 => 2,
                     evo_core::evaluation::config_precedence_generator::Layers::L3 => 3,
+                    evo_core::evaluation::config_precedence_generator::Layers::Extended(_) => {
+                        unreachable!("LAYER_COUNTS holds only the current catalog")
+                    }
                 };
                 for placement in PLACEMENTS {
                     for seed in SEEDS {
@@ -737,6 +743,8 @@ async fn submit_refuses_invalid_payloads_evaluators_selectors_and_actors_with_ze
         json!([{"anchor": "false"}]),
         json!([{"generator": "config_precedence_a4_generator.v1", "cluster_id": "a".repeat(64)}]),
         json!([{"template": "Z", "layer_count": 2, "key_type": "B", "placement": "E", "seed": 0}]),
+        // A layer set outside the current catalog.
+        json!([{"template": "F", "layers": ["local", "defaults"], "key_type": "B", "placement": "E", "seed": 0}]),
         // ReplayTrain partition (F2/I)
         json!([dev_selector("F", 2, "I", "E", 0)]),
         // AcceptanceEpoch partition (F2/N0)

@@ -511,7 +511,7 @@ class = "stored"
 capacity = "skills"
 counted_as = "rsia.release_candidate.v3"
 cleanup = "redact"
-occurrence_time = ""
+occurrence_time = "none"
 
 [[format]]
 schema = "rsia.authenticated_bundle.v4"
@@ -579,7 +579,7 @@ occurrence_time = "none"
 schema = "rsia.service_run_archive.v1"
 kind = "artifact"
 class = "stored"
-capacity = ""
+capacity = "archived_service_runs"
 cleanup = "keep_metadata"
 occurrence_time = "archived_at_ms:ms"
 
@@ -643,11 +643,11 @@ occurrence_time = "none"
 
 [[format]]
 schema = "rsia.instance_kind.v1"
-kind = ""
+kind = "artifact"
 class = "stored"
-capacity = ""
+capacity = "instance_kind_records"
 cleanup = "keep_metadata"
-occurrence_time = ""
+occurrence_time = "created_at_ms:ms"
 
 [[format]]
 schema = "rsia.meta_holdout.v1"
@@ -864,7 +864,6 @@ pattern = '''grader_(uid|code_digest|workspace|pid|executable_digest|credential_
 "crates/evo-engine/src/formal_authority.rs::bind_release_principal" = 1
 "crates/evo-engine/src/formal_authority.rs::bootstrap_complete" = 21
 "crates/evo-engine/src/formal_authority.rs::build_independent_grade_capture" = 29
-"crates/evo-engine/src/formal_authority.rs::capture_episode_cost" = 2
 "crates/evo-engine/src/formal_authority.rs::check_client_self_report_for_host" = 2
 "crates/evo-engine/src/formal_authority.rs::check_provider_source_scope" = 7
 "crates/evo-engine/src/formal_authority.rs::complete_authority_material_in_session" = 6
@@ -876,6 +875,7 @@ pattern = '''grader_(uid|code_digest|workspace|pid|executable_digest|credential_
 "crates/evo-engine/src/formal_authority.rs::from_original" = 6
 "crates/evo-engine/src/formal_authority.rs::new" = 3
 "crates/evo-engine/src/formal_authority.rs::observe_host_principal" = 3
+"crates/evo-engine/src/formal_authority.rs::parse_and_build_episode_meter_records" = 2
 "crates/evo-engine/src/formal_authority.rs::persist_principal_action" = 3
 "crates/evo-engine/src/formal_authority.rs::preflight_current_candidate_principal" = 3
 "crates/evo-engine/src/formal_authority.rs::principal" = 1
@@ -904,6 +904,7 @@ pattern = '''grader_(uid|code_digest|workspace|pid|executable_digest|credential_
 "crates/evo-engine/src/formal_authority.rs::verify_issue_authority_principal_and_pids" = 3
 "crates/evo-engine/src/formal_authority.rs::verify_per_target_grader_pid_independence" = 4
 "crates/evo-engine/src/formal_authority.rs::verify_stored_independent_grade_capture_in_session" = 5
+"crates/evo-engine/src/formal_authority.rs::verify_v3_admin_operator_peer" = 6
 "crates/evo-engine/src/formal_authority.rs::verify_v3_grader_operator_peer" = 9
 "crates/evo-engine/src/formal_authority.rs::verify_v3_host_operator_peer" = 6
 "crates/evo-engine/src/formal_authority.rs::verify_v3_worker_stage_credential" = 6
@@ -925,6 +926,7 @@ pattern = '''RevocableSourceKind::|ManagementRevocationSourceKind|\bvalidate_sou
 "crates/evo-engine/src/review.rs::read_stage" = 1
 "crates/evo-engine/src/seeds.rs::revalidate" = 1
 "crates/evo-engine/src/service.rs::refuse_taken_run_id" = 1
+"crates/evo-engine/src/startup_gate.rs::exempt_source_revoke_job" = 1
 "crates/evo-engine/src/streaming_evaluator.rs::validate_node_shape" = 1
 "crates/evo-storage/src/capacity.rs::tombstone" = 1
 "crates/evo-storage/src/lib.rs::enum ManagementRevocationResultV2" = 2
@@ -941,6 +943,7 @@ pattern = '''RevocableSourceKind::|ManagementRevocationSourceKind|\bvalidate_sou
 "crates/evo-storage/src/revocation.rs::revocation_dependency" = 1
 "crates/evo-storage/src/revocation.rs::valid_tombstone" = 1
 "crates/evo-storage/src/upgrade_scan.rs::check_run_service_run_collisions" = 1
+"scripts/restore_backup.py::parse_source_revoke_candidate" = 1
 "scripts/restore_backup.py::verify_delta" = 1
 "scripts/restore_backup.py::verify_delta_event" = 1
 
@@ -1042,6 +1045,11 @@ anchor = "plan2:D-115"
 name = "rsia.session_scope.v1"
 reason = "canonical digest preimage schema string used to derive sess: ScopeId values; never stored as a record"
 anchor = "plan2:D-53"
+
+[[not_a_format_added]]
+name = "rsia.backup.v3"
+reason = "backup manifest file format written alongside backup directories; never stored inside the database"
+anchor = "plan2:A1-03"
 
 [[not_a_format_added]]
 name = "rsia.capture_ingest_id.v1"

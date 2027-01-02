@@ -165,10 +165,12 @@ fn permission_ancestor_rule(owner: u32, mode: u32, euid: u32) -> bool {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn permission_private_metadata(
+    path: &std::path::Path,
     info: &std::fs::Metadata,
     euid: u32,
+    uid_of: &dyn Fn(&std::path::Path, &std::fs::Metadata) -> u32,
 ) -> std::result::Result<(), LocalPermissionError> {
-    if permission_private_rule(info.uid(), info.mode(), euid) {
+    if permission_private_rule(uid_of(path, info), info.mode(), euid) {
         Ok(())
     } else {
         Err(LocalPermissionError::Insecure)
@@ -186,25 +188,28 @@ fn permission_existing(
 }
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn permission_directory(
+    path: &std::path::Path,
     info: &std::fs::Metadata,
     euid: u32,
+    uid_of: &dyn Fn(&std::path::Path, &std::fs::Metadata) -> u32,
 ) -> std::result::Result<(), LocalPermissionError> {
     if !info.is_dir() {
         return Err(LocalPermissionError::Insecure);
     }
-    permission_private_metadata(info, euid)
+    permission_private_metadata(path, info, euid, uid_of)
 }
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn permission_optional_file(
     path: &std::path::Path,
     euid: u32,
+    uid_of: &dyn Fn(&std::path::Path, &std::fs::Metadata) -> u32,
 ) -> std::result::Result<Option<std::fs::Metadata>, LocalPermissionError> {
     let info = permission_existing(path)?;
     if let Some(info) = &info {
         if !info.is_file() {
             return Err(LocalPermissionError::Insecure);
         }
-        permission_private_metadata(info, euid)?;
+        permission_private_metadata(path, info, euid, uid_of)?;
     }
     Ok(info)
 }
@@ -234,11 +239,13 @@ fn permission_unlinked_components(
 fn permission_real_ancestors(
     real_directory: &std::path::Path,
     euid: u32,
+    uid_of: &dyn Fn(&std::path::Path, &std::fs::Metadata) -> u32,
 ) -> std::result::Result<(), LocalPermissionError> {
     // The caller canonicalizes once; walk that one real chain only.
     for directory in real_directory.ancestors() {
         let info = std::fs::metadata(directory)?;
-        if !info.is_dir() || !permission_ancestor_rule(info.uid(), info.mode(), euid) {
+        if !info.is_dir() || !permission_ancestor_rule(uid_of(directory, &info), info.mode(), euid)
+        {
             return Err(LocalPermissionError::Insecure);
         }
     }
@@ -249,6 +256,7 @@ fn permission_real_ancestors(
 fn permission_private_tree(
     directory: &std::path::Path,
     euid: u32,
+    uid_of: &dyn Fn(&std::path::Path, &std::fs::Metadata) -> u32,
 ) -> std::result::Result<(), LocalPermissionError> {
     // The caller already checked this directory. Only its descendants follow.
     for entry in std::fs::read_dir(directory)? {
@@ -257,9 +265,9 @@ fn permission_private_tree(
         if !info.is_dir() && !info.is_file() {
             return Err(LocalPermissionError::Insecure);
         }
-        permission_private_metadata(&info, euid)?;
+        permission_private_metadata(&path, &info, euid, uid_of)?;
         if info.is_dir() {
-            permission_private_tree(&path, euid)?;
+            permission_private_tree(&path, euid, uid_of)?;
         }
     }
     Ok(())
@@ -290,130 +298,145 @@ pub fn check_local_permissions(
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         let euid = rustix::process::geteuid().as_raw();
-        match target {
-            LocalPermissionTarget::Database(database) => {
-                // Normalize only the checker-local D spelling before lstat.
-                // Components remove a final '.', never collapse '..'.
-                let directory: std::path::PathBuf =
-                    local_data_directory(database).components().collect();
-                let Some(info) = permission_existing(&directory)? else {
-                    // Missing direct parents stay actual IO errors, with no
-                    // recursive creation and no reclassification as Insecure.
-                    let parent = directory
-                        .parent()
-                        .filter(|p| !p.as_os_str().is_empty())
-                        .unwrap_or(std::path::Path::new("."));
-                    return permission_real_ancestors(&std::fs::canonicalize(parent)?, euid);
-                };
-                permission_directory(&info, euid)?;
-                if let Some(info) = permission_optional_file(database, euid)?
-                    && info.nlink() != 1
-                {
-                    return Err(LocalPermissionError::Insecure);
-                }
-                for suffix in ["-wal", "-shm"] {
-                    let mut name = database.as_os_str().to_os_string();
-                    name.push(suffix);
-                    permission_optional_file(std::path::Path::new(&name), euid)?;
-                }
-                if let Some(info) = permission_optional_file(&directory.join(".rsia.lock"), euid)?
-                    && info.nlink() != 1
-                {
-                    return Err(LocalPermissionError::Insecure);
-                }
-                for name in [
-                    "restore.json",
-                    "restore.admission.json",
-                    "restore.migrations.json",
-                    "restore.scrub.json",
-                ] {
-                    permission_optional_file(&directory.join(name), euid)?;
-                }
-                // Only these controlled root prefixes are software restore records.
-                // Unknown root names, including sockets, are not treated as files.
-                for entry in std::fs::read_dir(&directory)? {
-                    let entry = entry?;
-                    let name = entry.file_name();
-                    let bytes = name.as_encoded_bytes();
-                    if bytes.starts_with(b".restore.admission.json.tmp-")
-                        || bytes.starts_with(b".restore.scrub.json.tmp-")
-                    {
-                        permission_optional_file(&entry.path(), euid)?;
-                    }
-                }
-                for name in ["blobs", ".blob-staging"] {
-                    let root = directory.join(name);
-                    if let Some(info) = permission_existing(&root)? {
-                        permission_directory(&info, euid)?;
-                        for namespace in std::fs::read_dir(&root)? {
-                            let namespace = namespace?.path();
-                            permission_directory(&std::fs::symlink_metadata(&namespace)?, euid)?;
-                            for member in std::fs::read_dir(namespace)? {
-                                permission_optional_file(&member?.path(), euid)?;
-                            }
-                        }
-                    }
-                }
-                for name in ["exports", ".export-staging"] {
-                    let root = directory.join(name);
-                    if let Some(info) = permission_existing(&root)? {
-                        permission_directory(&info, euid)?;
-                        for entry in std::fs::read_dir(&root)? {
-                            let entry = entry?;
-                            let child = entry.path();
-                            let child_info = std::fs::symlink_metadata(&child)?;
-                            if name == "exports"
-                                && child_info.is_file()
-                                && is_cleanup_export_filename(&entry.file_name())
-                            {
-                                permission_private_metadata(&child_info, euid)?;
-                                if child_info.mode() & 0o7777 != 0o600 || child_info.nlink() != 1 {
-                                    return Err(LocalPermissionError::Insecure);
-                                }
-                                continue;
-                            }
-                            permission_directory(&child_info, euid)?;
-                            for export in std::fs::read_dir(&child)? {
-                                let export = export?.path();
-                                let info = std::fs::symlink_metadata(&export)?;
-                                if info.is_file() {
-                                    permission_private_metadata(&info, euid)?;
-                                } else {
-                                    permission_directory(&info, euid)?;
-                                    permission_private_tree(&export, euid)?;
-                                }
-                            }
-                        }
-                    }
-                }
-                let real = std::fs::canonicalize(&directory)?;
-                if let Some(parent) = real.parent() {
-                    permission_real_ancestors(parent, euid)?;
-                }
-                Ok(())
-            }
-            LocalPermissionTarget::IndependentAnchor(anchor) => {
-                permission_unlinked_components(anchor)?;
-                let info = std::fs::symlink_metadata(anchor)?;
-                if !info.is_file() {
-                    return Err(LocalPermissionError::Insecure);
-                }
-                permission_private_metadata(&info, euid)?;
-                if info.nlink() != 1 {
-                    return Err(LocalPermissionError::Insecure);
-                }
-                for suffix in ["-wal", "-shm"] {
-                    let mut name = anchor.as_os_str().to_os_string();
-                    name.push(suffix);
-                    permission_optional_file(std::path::Path::new(&name), euid)?;
-                }
-                let parent = anchor
+        check_local_permissions_with_uid_reader(target, euid, &|_path, info| info.uid())
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn check_local_permissions_with_uid_reader(
+    target: LocalPermissionTarget<'_>,
+    euid: u32,
+    uid_of: &dyn Fn(&std::path::Path, &std::fs::Metadata) -> u32,
+) -> std::result::Result<(), LocalPermissionError> {
+    match target {
+        LocalPermissionTarget::Database(database) => {
+            // Normalize only the checker-local D spelling before lstat.
+            // Components remove a final '.', never collapse '..'.
+            let directory: std::path::PathBuf =
+                local_data_directory(database).components().collect();
+            let Some(info) = permission_existing(&directory)? else {
+                // Missing direct parents stay actual IO errors, with no
+                // recursive creation and no reclassification as Insecure.
+                let parent = directory
                     .parent()
                     .filter(|p| !p.as_os_str().is_empty())
                     .unwrap_or(std::path::Path::new("."));
-                permission_real_ancestors(&std::fs::canonicalize(parent)?, euid)
-                // Shape/independence/live-lock/receipt/facts stay in startup_gate.
+                return permission_real_ancestors(&std::fs::canonicalize(parent)?, euid, uid_of);
+            };
+            permission_directory(&directory, &info, euid, uid_of)?;
+            if let Some(info) = permission_optional_file(database, euid, uid_of)?
+                && info.nlink() != 1
+            {
+                return Err(LocalPermissionError::Insecure);
             }
+            for suffix in ["-wal", "-shm"] {
+                let mut name = database.as_os_str().to_os_string();
+                name.push(suffix);
+                permission_optional_file(std::path::Path::new(&name), euid, uid_of)?;
+            }
+            if let Some(info) =
+                permission_optional_file(&directory.join(".rsia.lock"), euid, uid_of)?
+                && info.nlink() != 1
+            {
+                return Err(LocalPermissionError::Insecure);
+            }
+            for name in [
+                "restore.json",
+                "restore.admission.json",
+                "restore.migrations.json",
+                "restore.scrub.json",
+            ] {
+                permission_optional_file(&directory.join(name), euid, uid_of)?;
+            }
+            // Only these controlled root prefixes are software restore records.
+            // Unknown root names, including sockets, are not treated as files.
+            for entry in std::fs::read_dir(&directory)? {
+                let entry = entry?;
+                let name = entry.file_name();
+                let bytes = name.as_encoded_bytes();
+                if bytes.starts_with(b".restore.admission.json.tmp-")
+                    || bytes.starts_with(b".restore.scrub.json.tmp-")
+                {
+                    permission_optional_file(&entry.path(), euid, uid_of)?;
+                }
+            }
+            for name in ["blobs", ".blob-staging"] {
+                let root = directory.join(name);
+                if let Some(info) = permission_existing(&root)? {
+                    permission_directory(&root, &info, euid, uid_of)?;
+                    for namespace in std::fs::read_dir(&root)? {
+                        let namespace = namespace?.path();
+                        permission_directory(
+                            &namespace,
+                            &std::fs::symlink_metadata(&namespace)?,
+                            euid,
+                            uid_of,
+                        )?;
+                        for member in std::fs::read_dir(namespace)? {
+                            permission_optional_file(&member?.path(), euid, uid_of)?;
+                        }
+                    }
+                }
+            }
+            for name in ["exports", ".export-staging"] {
+                let root = directory.join(name);
+                if let Some(info) = permission_existing(&root)? {
+                    permission_directory(&root, &info, euid, uid_of)?;
+                    for entry in std::fs::read_dir(&root)? {
+                        let entry = entry?;
+                        let child = entry.path();
+                        let child_info = std::fs::symlink_metadata(&child)?;
+                        if name == "exports"
+                            && child_info.is_file()
+                            && is_cleanup_export_filename(&entry.file_name())
+                        {
+                            permission_private_metadata(&child, &child_info, euid, uid_of)?;
+                            if child_info.mode() & 0o7777 != 0o600 || child_info.nlink() != 1 {
+                                return Err(LocalPermissionError::Insecure);
+                            }
+                            continue;
+                        }
+                        permission_directory(&child, &child_info, euid, uid_of)?;
+                        for export in std::fs::read_dir(&child)? {
+                            let export = export?.path();
+                            let info = std::fs::symlink_metadata(&export)?;
+                            if info.is_file() {
+                                permission_private_metadata(&export, &info, euid, uid_of)?;
+                            } else {
+                                permission_directory(&export, &info, euid, uid_of)?;
+                                permission_private_tree(&export, euid, uid_of)?;
+                            }
+                        }
+                    }
+                }
+            }
+            let real = std::fs::canonicalize(&directory)?;
+            if let Some(parent) = real.parent() {
+                permission_real_ancestors(parent, euid, uid_of)?;
+            }
+            Ok(())
+        }
+        LocalPermissionTarget::IndependentAnchor(anchor) => {
+            permission_unlinked_components(anchor)?;
+            let info = std::fs::symlink_metadata(anchor)?;
+            if !info.is_file() {
+                return Err(LocalPermissionError::Insecure);
+            }
+            permission_private_metadata(anchor, &info, euid, uid_of)?;
+            if info.nlink() != 1 {
+                return Err(LocalPermissionError::Insecure);
+            }
+            for suffix in ["-wal", "-shm"] {
+                let mut name = anchor.as_os_str().to_os_string();
+                name.push(suffix);
+                permission_optional_file(std::path::Path::new(&name), euid, uid_of)?;
+            }
+            let parent = anchor
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(std::path::Path::new("."));
+            permission_real_ancestors(&std::fs::canonicalize(parent)?, euid, uid_of)
+            // Shape/independence/live-lock/receipt/facts stay in startup_gate.
         }
     }
 }
@@ -435,6 +458,10 @@ pub use evo_core::capacity::{
     MAX_RUNS as MVP_MAX_RUNS,
 };
 pub const TRACE_EXPORT_SCHEMA: &str = "rsia.trace_export.v1";
+/// The record that makes a database an evaluation instance, and its only id
+/// (plan2:D-36).
+pub const INSTANCE_KIND_SCHEMA: &str = "rsia.instance_kind.v1";
+pub const INSTANCE_KIND_RECORD_ID: &str = "rsia-instance-kind";
 /// The exact `Conflict` reason [`Store::verify_trace_export_tree`] returns for
 /// a published trace export tree that is missing or no longer the frozen
 /// member set. The engine string-matches this one reason so crash recovery can
@@ -2091,6 +2118,63 @@ pub struct Store {
     >,
     clock: Clock,
     limits: CapacityLimits,
+}
+
+#[cfg(feature = "test-seams")]
+mod cleanup_export_fault {
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{LazyLock, Mutex};
+
+    static ARMED: LazyLock<Mutex<BTreeMap<PathBuf, usize>>> =
+        LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
+    pub(crate) fn arm(root: &Path, partial_bytes: usize) {
+        if let Ok(mut guard) = ARMED.lock() {
+            guard.insert(root.to_path_buf(), partial_bytes);
+        }
+    }
+
+    pub(crate) fn take(root: &Path) -> Option<usize> {
+        ARMED.lock().ok().and_then(|mut guard| guard.remove(root))
+    }
+
+    pub(crate) fn maybe_fail_after_write() -> std::io::Result<()> {
+        Err(std::io::Error::other(
+            "injected cleanup export partial write failure",
+        ))
+    }
+}
+
+#[cfg(not(feature = "test-seams"))]
+mod cleanup_export_fault {
+    use std::path::Path;
+
+    pub(crate) fn take(_root: &Path) -> Option<usize> {
+        None
+    }
+
+    pub(crate) fn maybe_fail_after_write() -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn write_and_sync_cleanup_export(
+    file: &mut std::fs::File,
+    buffer: &[u8],
+    fail_after: Option<usize>,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    let to_write = match fail_after {
+        Some(limit) => &buffer[..limit.min(buffer.len())],
+        None => buffer,
+    };
+    file.write_all(to_write)?;
+    file.flush()?;
+    if fail_after.is_some() {
+        cleanup_export_fault::maybe_fail_after_write()?;
+    }
+    file.sync_all()
 }
 
 /// A physical object row from the caller's current transaction. This is a
@@ -4396,7 +4480,7 @@ impl Store {
     pub async fn open(path: &Path) -> Result<Self> {
         let clock = Clock::process();
         let limits = CapacityLimits::default();
-        let (root, opts) = Self::prepare_open(path, &clock, StoreOpenMode::Normal).await?;
+        let (root, opts) = Self::prepare_open(path, &clock, StoreOpenMode::Normal, true).await?;
         // One connection serializes state transitions, including read/modify/write budget transactions.
         // Production entry points hold a shared data-directory OS lock until close.
         let pool = SqlitePoolOptions::new()
@@ -4419,7 +4503,8 @@ impl Store {
     pub async fn open_for_restore_scrub(path: &Path) -> Result<Self> {
         let clock = Clock::process();
         let limits = CapacityLimits::default();
-        let (root, opts) = Self::prepare_open(path, &clock, StoreOpenMode::RestoreScrub).await?;
+        let (root, opts) =
+            Self::prepare_open(path, &clock, StoreOpenMode::RestoreScrub, true).await?;
         let pool = SqlitePoolOptions::new()
             .max_connections(1)
             .connect_lazy_with(opts);
@@ -4437,7 +4522,27 @@ impl Store {
         clock: Clock,
         limits: CapacityLimits,
     ) -> Result<Self> {
-        let (root, opts) = Self::prepare_open(path, &clock, StoreOpenMode::Normal).await?;
+        let (root, opts) = Self::prepare_open(path, &clock, StoreOpenMode::Normal, true).await?;
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_lazy_with(opts);
+        if let Err(error) = sqlx::migrate!("./migrations").run(&pool).await {
+            pool.close().await;
+            return Err(internal(error));
+        }
+        Self::finish_open(pool, root, clock, limits).await
+    }
+
+    /// A test-only store that leaves SQLite statement logging enabled on the
+    /// `sqlx::query` tracing target so query-log assertions can inspect every
+    /// statement run inside a write transaction (plan2:A1-13).
+    #[cfg(feature = "test-seams")]
+    pub async fn open_for_query_log_test(
+        path: &Path,
+        clock: Clock,
+        limits: CapacityLimits,
+    ) -> Result<Self> {
+        let (root, opts) = Self::prepare_open(path, &clock, StoreOpenMode::Normal, false).await?;
         let pool = SqlitePoolOptions::new()
             .max_connections(1)
             .connect_lazy_with(opts);
@@ -4454,6 +4559,7 @@ impl Store {
         path: &Path,
         clock: &Clock,
         mode: StoreOpenMode,
+        disable_statement_logging: bool,
     ) -> Result<(PathBuf, SqliteConnectOptions)> {
         let root = local_data_directory(path);
         let allow_pending = mode == StoreOpenMode::RestoreScrub;
@@ -4495,14 +4601,16 @@ impl Store {
         }
         cleanup_private_blob_staging(&root).await?;
         cleanup_private_export_staging(&root).await?;
-        let opts = SqliteConnectOptions::new()
+        let mut opts = SqliteConnectOptions::new()
             .filename(path)
             .create_if_missing(false)
             .foreign_keys(true)
             .journal_mode(SqliteJournalMode::Wal)
             .synchronous(SqliteSynchronous::Full)
-            .busy_timeout(Duration::from_secs(5))
-            .disable_statement_logging();
+            .busy_timeout(Duration::from_secs(5));
+        if disable_statement_logging {
+            opts = opts.disable_statement_logging();
+        }
         Ok((root, opts))
     }
 
@@ -4540,6 +4648,15 @@ impl Store {
             limits,
         })
     }
+
+    /// Arms a one-shot partial-write I/O fault on the next
+    /// [`Store::append_cleanup_receipts_jsonl`] call after writing
+    /// `partial_bytes` bytes, so tests can verify `set_len(orig_len)` rollback.
+    #[cfg(feature = "test-seams")]
+    pub fn fail_next_cleanup_export_after_bytes(&self, partial_bytes: usize) {
+        cleanup_export_fault::arm(&self.root, partial_bytes);
+    }
+
     /// Replaces the process-local set of `profile_id`s whose active release
     /// registration chain failed startup verification in `namespace`. Never
     /// persists to disk or touches SQLite (plan2:RV-180, plan2:UV-38).
@@ -4936,8 +5053,8 @@ impl Store {
         let file_name = format!("cleanup-{job_id}.jsonl");
         let dir_for_write = exports_dir.clone();
         let file_name_for_write = file_name.clone();
+        let fail_after = cleanup_export_fault::take(&self.root);
         tokio::task::spawn_blocking(move || -> Result<()> {
-            use std::io::Write;
             let created_dir = if let Ok(meta) = std::fs::symlink_metadata(&dir_for_write) {
                 if meta.file_type().is_symlink() || !meta.is_dir() {
                     return Err(Error::Invalid(
@@ -4974,6 +5091,11 @@ impl Store {
                             "cleanup exports path is not a regular directory".into(),
                         ));
                     }
+                    Err(err) if err == rustix::io::Errno::ACCESS => {
+                        return Err(Error::Invalid(
+                            "cleanup exports directory has insecure owner or permissions".into(),
+                        ));
+                    }
                     Err(err) => return Err(internal(err)),
                 };
                 let dir_stat = fstat(&dir_fd).map_err(internal)?;
@@ -4990,13 +5112,18 @@ impl Store {
                 let fd = match openat(
                     &dir_fd,
                     &file_name_for_write,
-                    OFlags::CREATE | OFlags::APPEND | OFlags::WRONLY | OFlags::NOFOLLOW,
+                    OFlags::CREATE | OFlags::APPEND | OFlags::RDWR | OFlags::NOFOLLOW,
                     Mode::RUSR | Mode::WUSR,
                 ) {
                     Ok(fd) => fd,
                     Err(err) if err == rustix::io::Errno::LOOP => {
                         return Err(Error::Invalid(
                             "cleanup export file must not be a symlink".into(),
+                        ));
+                    }
+                    Err(err) if err == rustix::io::Errno::ACCESS => {
+                        return Err(Error::Invalid(
+                            "cleanup export file has insecure permissions or link count".into(),
                         ));
                     }
                     Err(err) => return Err(internal(err)),
@@ -5025,17 +5152,33 @@ impl Store {
                 let target = dir_for_write.join(&file_name_for_write);
                 let file = std::fs::OpenOptions::new()
                     .create(true)
+                    .read(true)
                     .append(true)
                     .open(&target)
                     .map_err(internal)?;
                 let orig_len = file.metadata().map_err(internal)?.len();
                 (file, orig_len)
             };
-            if let Err(err) = file
-                .write_all(&buffer)
-                .and_then(|()| file.flush())
-                .and_then(|()| file.sync_all())
-            {
+            if orig_len > 0 {
+                let mut last = [0u8; 1];
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::FileExt;
+                    file.read_exact_at(&mut last, orig_len - 1)
+                        .map_err(internal)?;
+                }
+                #[cfg(not(unix))]
+                {
+                    use std::io::{Read, Seek, SeekFrom};
+                    file.seek(SeekFrom::End(-1)).map_err(internal)?;
+                    file.read_exact(&mut last).map_err(internal)?;
+                }
+                if last[0] != b'\n' {
+                    buffer.insert(0, b'\n');
+                }
+            }
+            let write_result = write_and_sync_cleanup_export(&mut file, &buffer, fail_after);
+            if let Err(err) = write_result {
                 let _ = file.set_len(orig_len);
                 let _ = file.sync_all();
                 return Err(internal(err));
@@ -5987,9 +6130,6 @@ impl Session {
     pub fn now(&self) -> Result<i64> {
         self.clock.seconds()
     }
-    pub fn clock(&self) -> Clock {
-        self.clock.clone()
-    }
     pub fn now_millis(&self) -> Result<i64> {
         self.clock.millis()
     }
@@ -6499,6 +6639,25 @@ impl Session {
         u64::try_from(count).map_err(|_| Error::Internal)
     }
 
+    /// Every stored `rsia.instance_kind.v1` artifact in any namespace, plus any
+    /// artifact holding its fixed id, as `(id, body)`. An instance holds at
+    /// most one (plan2:D-36); the bounded read lets the caller refuse more.
+    pub async fn instance_kind_records_instance(&mut self) -> Result<Vec<(String, String)>> {
+        sqlx::query_as(
+            "SELECT id, body FROM objects
+             WHERE kind = 'artifact' AND (
+                 id = 'rsia-instance-kind'
+                 OR CASE WHEN json_valid(body)
+                    THEN json_extract(body, '$.schema_version') IS 'rsia.instance_kind.v1'
+                    ELSE 0 END
+             )
+             ORDER BY namespace, id LIMIT 2",
+        )
+        .fetch_all(&mut *self.tx)
+        .await
+        .map_err(internal)
+    }
+
     /// Reads all live artifacts in `ctx.namespace()` whose physical `id` starts
     /// with `prefix`, paginated in ascending `id` order without truncation
     /// (plan2:D-57, plan2:AM-41).
@@ -6737,7 +6896,37 @@ impl Session {
         .transpose()
     }
 
+    /// The instance kind record and its id are reserved: one of them anywhere
+    /// else would make every later start and every formal command refuse
+    /// (plan2:D-36). Only `put_instance_kind_record` writes them.
     pub async fn put<T: Serialize>(
+        &mut self,
+        ctx: &Context,
+        kind: &str,
+        id: &str,
+        owner: &str,
+        body: &T,
+    ) -> Result<()> {
+        let value = serde_json::to_value(body).map_err(internal)?;
+        if kind == "artifact"
+            && (id == INSTANCE_KIND_RECORD_ID || value["schema_version"] == INSTANCE_KIND_SCHEMA)
+        {
+            return Err(Error::Invalid(
+                "the instance kind record is reserved".into(),
+            ));
+        }
+        self.put_unreserved(ctx, kind, id, owner, body).await
+    }
+    /// Write the instance kind record (plan2:D-36).
+    pub async fn put_instance_kind_record<T: Serialize>(
+        &mut self,
+        ctx: &Context,
+        body: &T,
+    ) -> Result<()> {
+        self.put_unreserved(ctx, "artifact", INSTANCE_KIND_RECORD_ID, ctx.actor(), body)
+            .await
+    }
+    async fn put_unreserved<T: Serialize>(
         &mut self,
         ctx: &Context,
         kind: &str,
@@ -7533,10 +7722,158 @@ impl Session {
     }
 
     pub async fn commit(self) -> Result<()> {
-        self.tx.commit().await.map_err(internal)
+        self.tx.commit().await.map_err(internal)?;
+        #[cfg(feature = "test-seams")]
+        {
+            let notify_tx = post_commit_notify_txs()
+                .lock()
+                .map_err(|_| Error::Internal)?
+                .remove(&(Arc::as_ptr(&self.audit_chain) as usize));
+            if let Some(notify_tx) = notify_tx {
+                let _ = notify_tx.send(());
+                std::future::pending::<()>().await;
+            }
+        }
+        Ok(())
     }
     pub async fn raw_object(&mut self, ctx: &Context, kind: &str, id: &str) -> Result<Value> {
         self.need(ctx, kind, id).await
+    }
+}
+
+/// Handle allowing a test to wait deterministically until SQLite `COMMIT`
+/// completes on disk and then trigger the write-stage timeout (`plan2:A1-05`,
+/// `plan2:D-38`, `plan2:D-104`).
+#[cfg(feature = "test-seams")]
+pub struct PostCommitTimeoutHandle {
+    committed_rx: tokio::sync::oneshot::Receiver<()>,
+    fire_tx: tokio::sync::oneshot::Sender<()>,
+}
+
+#[cfg(feature = "test-seams")]
+impl PostCommitTimeoutHandle {
+    /// Waits until [`Session::commit`] has finished SQLite `COMMIT`.
+    pub async fn wait_committed(&mut self) {
+        (&mut self.committed_rx)
+            .await
+            .expect("Session::commit dropped before notifying commit completion");
+    }
+
+    /// Deterministically fires the write-stage timeout after SQLite `COMMIT`.
+    pub fn trigger_write_timeout(self) {
+        let _ = self.fire_tx.send(());
+    }
+}
+
+/// Process-local table of armed one-shot post-`COMMIT` completion notifiers
+/// keyed by the store's `audit_chain` allocation identity (`plan2:A1-05`,
+/// `plan2:D-38`, `plan2:D-104`). Compiled only under `feature = "test-seams"`.
+#[cfg(feature = "test-seams")]
+fn post_commit_notify_txs()
+-> &'static std::sync::Mutex<std::collections::BTreeMap<usize, tokio::sync::oneshot::Sender<()>>> {
+    static NOTIFIES: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::BTreeMap<usize, tokio::sync::oneshot::Sender<()>>>,
+    > = std::sync::OnceLock::new();
+    NOTIFIES.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeMap::new()))
+}
+
+/// Process-local table of armed one-shot write-timeout triggers keyed by the
+/// store's `audit_chain` allocation identity (`plan2:A1-05`, `plan2:D-38`,
+/// `plan2:D-104`). Compiled only under `feature = "test-seams"`.
+#[cfg(feature = "test-seams")]
+fn post_commit_timeout_rxs()
+-> &'static std::sync::Mutex<std::collections::BTreeMap<usize, tokio::sync::oneshot::Receiver<()>>>
+{
+    static TRIGGERS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::BTreeMap<usize, tokio::sync::oneshot::Receiver<()>>>,
+    > = std::sync::OnceLock::new();
+    TRIGGERS.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeMap::new()))
+}
+
+/// Process-local table of armed one-shot delays that run inside
+/// `memory_ingest` after `Session::commit` returns (`plan2:A1-05`,
+/// `plan2:D-38`, `plan2:D-104`). Compiled only under `feature = "test-seams"`.
+#[cfg(feature = "test-seams")]
+fn after_commit_return_delays()
+-> &'static std::sync::Mutex<std::collections::BTreeMap<usize, Duration>> {
+    static DELAYS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::BTreeMap<usize, Duration>>,
+    > = std::sync::OnceLock::new();
+    DELAYS.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeMap::new()))
+}
+
+impl Store {
+    /// Runs the memory ingest write phase under `budget`, returning `None` on
+    /// timeout. In production builds (without `feature = "test-seams"`), this
+    /// is a direct `tokio::time::timeout`.
+    #[doc(hidden)]
+    pub async fn run_ingest_write_timed<F, T>(&self, budget: Duration, fut: F) -> Option<T>
+    where
+        F: std::future::Future<Output = T>,
+    {
+        #[cfg(feature = "test-seams")]
+        {
+            let fire_rx = post_commit_timeout_rxs()
+                .lock()
+                .ok()
+                .and_then(|mut map| map.remove(&(Arc::as_ptr(&self.audit_chain) as usize)));
+            if let Some(fire_rx) = fire_rx {
+                return tokio::select! {
+                    res = tokio::time::timeout(budget, fut) => res.ok(),
+                    _ = fire_rx => None,
+                };
+            }
+        }
+        tokio::time::timeout(budget, fut).await.ok()
+    }
+
+    /// Hook invoked after `Session::commit` and its write-timeout guard have
+    /// returned. Compiles to a no-op outside `feature = "test-seams"`.
+    #[doc(hidden)]
+    pub async fn after_ingest_commit_return(&self) {
+        #[cfg(feature = "test-seams")]
+        {
+            let delay = after_commit_return_delays()
+                .lock()
+                .ok()
+                .and_then(|mut map| map.remove(&(Arc::as_ptr(&self.audit_chain) as usize)));
+            if let Some(delay) = delay {
+                tokio::time::sleep(delay).await;
+            }
+        }
+    }
+}
+
+#[cfg(feature = "test-seams")]
+impl Store {
+    /// Arms a deterministic one-shot post-`COMMIT` timeout on the next ingest
+    /// write of this store (plan2:A1-05, plan2:D-38, plan2:D-104).
+    pub fn arm_post_commit_timeout(&self) -> Result<PostCommitTimeoutHandle> {
+        let key = Arc::as_ptr(&self.audit_chain) as usize;
+        let (committed_tx, committed_rx) = tokio::sync::oneshot::channel();
+        let (fire_tx, fire_rx) = tokio::sync::oneshot::channel();
+        post_commit_notify_txs()
+            .lock()
+            .map_err(|_| Error::Internal)?
+            .insert(key, committed_tx);
+        post_commit_timeout_rxs()
+            .lock()
+            .map_err(|_| Error::Internal)?
+            .insert(key, fire_rx);
+        Ok(PostCommitTimeoutHandle {
+            committed_rx,
+            fire_tx,
+        })
+    }
+
+    /// Arms a one-shot delay inside `memory_ingest` after `Session::commit`
+    /// returns (plan2:A1-05, plan2:D-38, plan2:D-104).
+    pub fn arm_after_commit_return_delay(&self, delay: Duration) -> Result<()> {
+        after_commit_return_delays()
+            .lock()
+            .map_err(|_| Error::Internal)?
+            .insert(Arc::as_ptr(&self.audit_chain) as usize, delay);
+        Ok(())
     }
 }
 
@@ -13064,6 +13401,178 @@ mod q03_publication_tests {
             matches!(rollback_err, Error::Internal),
             "expected Error::Internal when probe ROLLBACK fails, got {rollback_err:?}"
         );
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn cleanup_export_whitelist_refuses_wrong_owner() {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+
+        let dir = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let db = dir.path().join("rsia.sqlite3");
+        let store = Store::open(&db).await.unwrap();
+        store.close().await;
+        std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let exports = dir.path().join("exports");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&exports)
+            .unwrap();
+        let export_file = exports.join("cleanup-job_owner_1.jsonl");
+        std::fs::write(&export_file, b"{\"receipt_id\":\"r1\"}\n").unwrap();
+        std::fs::set_permissions(&export_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        // Baseline: owned by euid, mode 0600, nlink 1 -> accepted.
+        check_local_permissions(LocalPermissionTarget::Database(&db)).unwrap();
+
+        // Wrong non-zero owner on the whitelisted export file -> refused.
+        let euid = rustix::process::geteuid().as_raw();
+        let foreign_uid = euid.wrapping_add(1);
+        let err = check_local_permissions_with_uid_reader(
+            LocalPermissionTarget::Database(&db),
+            euid,
+            &|path, info| {
+                if path == export_file {
+                    foreign_uid
+                } else {
+                    info.uid()
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, LocalPermissionError::Insecure),
+            "expected Insecure for foreign owner {foreign_uid}, got {err:?}"
+        );
+
+        // Even root (uid 0) must be refused on the whitelisted export file when euid != 0.
+        if euid != 0 {
+            let root_err = check_local_permissions_with_uid_reader(
+                LocalPermissionTarget::Database(&db),
+                euid,
+                &|path, info| if path == export_file { 0 } else { info.uid() },
+            )
+            .unwrap_err();
+            assert!(
+                matches!(root_err, LocalPermissionError::Insecure),
+                "expected Insecure for root owner when euid={euid}, got {root_err:?}"
+            );
+        }
+    }
+
+    fn write_synthetic_db_and_wal(
+        db_path: &Path,
+        main_user_version: i32,
+        frames: &[(u32, u32, Option<i32>)],
+    ) {
+        const PAGE_SIZE: usize = 4096;
+        let mut page1 = vec![0u8; PAGE_SIZE];
+        page1[..16].copy_from_slice(b"SQLite format 3\0");
+        page1[16..18].copy_from_slice(&(PAGE_SIZE as u16).to_be_bytes());
+        page1[60..64].copy_from_slice(&main_user_version.to_be_bytes());
+        std::fs::write(db_path, &page1).unwrap();
+
+        let salt1: u32 = 0x1122_3344;
+        let salt2: u32 = 0x5566_7788;
+        let mut wal = Vec::new();
+        let mut hdr = [0u8; 32];
+        hdr[0..4].copy_from_slice(&0x377f_0682u32.to_be_bytes()); // little-endian WAL checksums
+        hdr[4..8].copy_from_slice(&3_007_000u32.to_be_bytes());
+        hdr[8..12].copy_from_slice(&(PAGE_SIZE as u32).to_be_bytes());
+        hdr[12..16].copy_from_slice(&1u32.to_be_bytes());
+        hdr[16..20].copy_from_slice(&salt1.to_be_bytes());
+        hdr[20..24].copy_from_slice(&salt2.to_be_bytes());
+        let (mut s0, mut s1) = wal_checksum(&hdr[..24], false, 0, 0);
+        hdr[24..28].copy_from_slice(&s0.to_be_bytes());
+        hdr[28..32].copy_from_slice(&s1.to_be_bytes());
+        wal.extend_from_slice(&hdr);
+
+        for &(page_no, commit_db_pages, user_version) in frames {
+            let mut frame_hdr = [0u8; 24];
+            frame_hdr[0..4].copy_from_slice(&page_no.to_be_bytes());
+            frame_hdr[4..8].copy_from_slice(&commit_db_pages.to_be_bytes());
+            frame_hdr[8..12].copy_from_slice(&salt1.to_be_bytes());
+            frame_hdr[12..16].copy_from_slice(&salt2.to_be_bytes());
+            let mut payload = vec![0u8; PAGE_SIZE];
+            if page_no == 1 {
+                payload[..16].copy_from_slice(b"SQLite format 3\0");
+                payload[16..18].copy_from_slice(&(PAGE_SIZE as u16).to_be_bytes());
+                if let Some(version) = user_version {
+                    payload[60..64].copy_from_slice(&version.to_be_bytes());
+                }
+            }
+            let (mid_s0, mid_s1) = wal_checksum(&frame_hdr[..8], false, s0, s1);
+            let (next_s0, next_s1) = wal_checksum(&payload, false, mid_s0, mid_s1);
+            frame_hdr[16..20].copy_from_slice(&next_s0.to_be_bytes());
+            frame_hdr[20..24].copy_from_slice(&next_s1.to_be_bytes());
+            s0 = next_s0;
+            s1 = next_s1;
+            wal.extend_from_slice(&frame_hdr);
+            wal.extend_from_slice(&payload);
+        }
+
+        let mut wal_os = db_path.as_os_str().to_os_string();
+        wal_os.push("-wal");
+        std::fs::write(PathBuf::from(wal_os), wal).unwrap();
+    }
+
+    #[test]
+    fn wal_multi_page_tx_commits_page1_user_version_from_non_commit_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("multi-page.sqlite3");
+
+        // Multi-page transaction: frame 1 writes page 1 (user_version = 1) with
+        // commit_db_pages = 0, then frame 2 writes page 2 with commit_db_pages = 2.
+        write_synthetic_db_and_wal(&db_path, 0, &[(1, 0, Some(1)), (2, 2, None)]);
+        assert_eq!(read_wal_committed_user_version(&db_path).unwrap(), Some(1));
+        let err = check_restore_scrub_header_user_version(&db_path, false).expect_err(
+            "committed multi-page WAL transaction with page-1 user_version=1 must refuse",
+        );
+        assert!(
+            err.to_string().contains("restore_scrub_required"),
+            "unexpected error: {err:?}"
+        );
+
+        // An uncommitted page-1 frame without a following commit frame must not refuse.
+        let uncommitted_path = dir.path().join("uncommitted-page1.sqlite3");
+        write_synthetic_db_and_wal(&uncommitted_path, 0, &[(1, 0, Some(1))]);
+        assert_eq!(
+            read_wal_committed_user_version(&uncommitted_path).unwrap(),
+            None
+        );
+        check_restore_scrub_header_user_version(&uncommitted_path, false).unwrap();
+    }
+
+    #[test]
+    fn wal_multiple_committed_page1_transactions_use_last_committed_value() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Same WAL commits 0 first and then 1: the last committed value (1) must win and refuse.
+        let zero_then_one = dir.path().join("zero-then-one.sqlite3");
+        write_synthetic_db_and_wal(&zero_then_one, 0, &[(1, 1, Some(0)), (1, 1, Some(1))]);
+        assert_eq!(
+            read_wal_committed_user_version(&zero_then_one).unwrap(),
+            Some(1)
+        );
+        let err = check_restore_scrub_header_user_version(&zero_then_one, false)
+            .expect_err("same WAL committing 0 then 1 must refuse using last committed value");
+        assert!(
+            err.to_string().contains("restore_scrub_required"),
+            "unexpected error: {err:?}"
+        );
+
+        // Same WAL commits 1 first and then 0 (with clean main header 0): last committed 0 allows.
+        let one_then_zero = dir.path().join("one-then-zero.sqlite3");
+        write_synthetic_db_and_wal(&one_then_zero, 0, &[(1, 1, Some(1)), (1, 1, Some(0))]);
+        assert_eq!(
+            read_wal_committed_user_version(&one_then_zero).unwrap(),
+            Some(0)
+        );
+        check_restore_scrub_header_user_version(&one_then_zero, false).unwrap();
     }
 
     #[tokio::test]

@@ -281,6 +281,20 @@ def _auth_json_rel_and_doc(
     return rel, json.dumps(doc, sort_keys=True, indent=2) + "\n"
 
 
+def _ledger_marker_entry(dl_mod: Any, ledger: Any) -> tuple[str, str]:
+    cfg = ledger.config
+    inst_id = ledger.ledger_instance_id
+    assert isinstance(inst_id, str)
+    rel = dl_mod.expected_ledger_init_marker_rel_path(cfg.budget_line, cfg.registration_id)
+    doc = dl_mod.build_ledger_init_marker_payload(
+        cfg,
+        ledger_instance_id=inst_id,
+        authorization_seq=ledger.wal_header_authorization_seq,
+        limit_digest=ledger.wal_header_limit_sha256,
+    )
+    return rel, dl_mod.canonical_jcs_bytes(doc).decode("utf-8") + "\n"
+
+
 def _make_proxy_factory_and_ledger(
     tmp: Path,
     *,
@@ -324,7 +338,8 @@ def _make_proxy_factory_and_ledger(
         parts=resolved_parts,
     )
     auth_repo = tmp / f"main-auth-repo-{budget_line}-{registration_id or 'none'}"
-    main_sha = _git_init_and_commit(auth_repo, {auth_rel: auth_text})
+    marker_rel, marker_text = _ledger_marker_entry(dl, ledger)
+    main_sha = _git_init_and_commit(auth_repo, {auth_rel: auth_text, marker_rel: marker_text})
     subprocess.run(
         ["git", "-C", str(auth_repo), "update-ref", "refs/remotes/origin/main", main_sha],
         check=True,
@@ -2214,6 +2229,7 @@ class RunnerAuditContractTests(unittest.TestCase):
                         terminal_reason="completed",
                     )
                     prior_ledger.stop_dispatch(reason="reauthorized")
+                    prior_marker_rel, prior_marker_text = _ledger_marker_entry(dl, prior_ledger)
                 finally:
                     prior_ledger.close()
 
@@ -2272,6 +2288,7 @@ class RunnerAuditContractTests(unittest.TestCase):
                         "reports/gate0/g0-prior/dispatches.jsonl": clean_prior_bytes.decode("utf-8"),
                         prior_auth_rel: prior_auth_text,
                         curr_ok_auth_rel: curr_ok_auth_text,
+                        prior_marker_rel: prior_marker_text,
                     },
                 )
                 subprocess.run(
@@ -2418,6 +2435,33 @@ class RunnerAuditContractTests(unittest.TestCase):
                 )
                 ledger2 = dl.HardStopDispatchLedger.initialize_new(lcfg2)
                 try:
+                    m2_rel, m2_text = _ledger_marker_entry(dl, ledger2)
+                    m2_p = repo_ok / m2_rel
+                    m2_p.parent.mkdir(parents=True, exist_ok=True)
+                    m2_p.write_text(m2_text, encoding="utf-8")
+                    subprocess.run(["git", "-C", str(repo_ok), "add", m2_rel], check=True, capture_output=True)
+                    subprocess.run(
+                        [
+                            "git",
+                            "-C",
+                            str(repo_ok),
+                            "-c",
+                            "user.name=test",
+                            "-c",
+                            "user.email=test@example.invalid",
+                            "commit",
+                            "-q",
+                            "-m",
+                            "commit seq2 ledger-init marker",
+                        ],
+                        check=True,
+                        capture_output=True,
+                    )
+                    subprocess.run(
+                        ["git", "-C", str(repo_ok), "update-ref", "refs/remotes/origin/main", "HEAD"],
+                        check=True,
+                        capture_output=True,
+                    )
                     proxy_factory2 = self.runner.make_loopback_test_proxy_factory(
                         model_endpoint=f"http://{upstream.host}:{upstream.port}/v1/messages",
                         network_allowlist=(f"{upstream.host}:{upstream.port}",),
@@ -2515,7 +2559,8 @@ class MandatoryDispatchGateEnforcementTests(unittest.TestCase):
             parts={"main": 10_000_000},
         )
         repo = (tmp / "repo").resolve()
-        main_sha = _git_init_and_commit(repo, {auth_rel: auth_text})
+        marker_rel, marker_text = _ledger_marker_entry(dl, ledger)
+        main_sha = _git_init_and_commit(repo, {auth_rel: auth_text, marker_rel: marker_text})
         subprocess.run(
             ["git", "-C", str(repo), "update-ref", "refs/remotes/origin/main", main_sha],
             check=True,

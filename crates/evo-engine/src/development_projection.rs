@@ -3177,7 +3177,10 @@ mod contract_source_pins {
     }
 
     /// The three files `config_precedence.v1` registrations depend on. A change
-    /// to any of them needs a new contract version, not a new digest here (plan2:D-97).
+    /// to the oracle or the target needs a new contract version (plan2:D-97).
+    /// A generator change that keeps every existing task needs only a new
+    /// digest here; registered controls must then be registered again
+    /// (plan2:A4-01).
     #[test]
     fn contract_sources_are_frozen_per_version() {
         assert_eq!(
@@ -3189,7 +3192,7 @@ mod contract_source_pins {
                 include_str!("../../evo-core/src/evaluation/config_precedence_generator.rs")
                     .as_bytes()
             ),
-            "5944d8243d02061d427169e85bf52a141a9250dbfc73f63e9d1afaabc84ddcb5"
+            "1232bc293b120f2e9746c8a29b4070a213eb4536f9928f7820bfc5c850395bbd"
         );
         assert_eq!(
             oracle_digest(),

@@ -6519,76 +6519,105 @@ fn trusted_trace_redacts_call_id_and_role_guards_whole_line_pass_and_drops_corru
             .contains("[REDACTED:assignment_double_quoted]")
     );
 
-    // 3. Item 3 fallback (post-whole-line single-line JSON guard + dropped_event_lines):
-    //    `\npm_<36 alnum>` + 4x `gold patch` bypasses field-level redaction,
-    //    then `serde_json` escapes `\n` -> `\n` creating `npm_<36>` which
-    //    cascades through 4 passes and replaces the entire line with
-    //    `[REDACTED:rubric_gold_marker]` (destroying JSON and `\n`). Also test
-    //    single-pass `\npm_<36>` which produces invalid JSON escape `\[REDACTED:npm_token]`.
+    // 3. Item 3 fallback (post-JSON-escape field-value safety pass + single-line
+    //    JSON guard + dropped_event_lines):
+    //    - 4-pass exhaustion on `\npm_<36 alnum>` + 4x `gold patch` now replaces
+    //      ONLY the `"content"` JSON field body with `[REDACTED:rubric_gold_marker]`,
+    //      preserving valid single-line JSON (`dropped_event_lines == 0`, zero leak).
+    //    - Single-pass `\npm_<36 alnum>` replaces `npm_<36>` inside the JSON escape,
+    //      producing invalid JSON escape `\[REDACTED:npm_token]` which is dropped
+    //      fail-closed (`dropped_event_lines == 1`, or `Ok(None)` when sole event).
     let alnum36 = format!("aB3dE5fG7hJ9kL1mN2pQ4rS6{}", "tU8vW0xYz123");
-    for (label, raw_content) in [
-        (
-            "whole_line_4pass_exhaustion",
-            format!("\npm_{alnum36}{}", "gold patch".repeat(4)),
-        ),
-        ("broken_json_escape_pass1", format!("\npm_{alnum36}")),
-    ] {
-        let corrupt_ev = TraceEvent {
-            call_id: Some("c-corrupt".into()),
-            command: None,
-            content: Some(raw_content),
-            event_index: 0,
-            exit_code: Some(0),
-            kind: EventKind::ToolResult,
-            outcome: Some(Outcome::Ok),
-            path: None,
-            role: None,
-            tool_class: Some(ToolClass::Exec),
-        };
-        // Precondition: field-level redaction does not match raw bytes.
-        let pre = strip_and_redact_trace_event(&corrupt_ev, &tripwire);
-        assert!(
-            pre.content.as_deref().unwrap().contains(&alnum36),
-            "{label}: precondition failed"
-        );
+    let ev_4pass = TraceEvent {
+        call_id: Some("c-4pass".into()),
+        command: None,
+        content: Some(format!("\npm_{alnum36}{}", "gold patch".repeat(4))),
+        event_index: 0,
+        exit_code: Some(0),
+        kind: EventKind::ToolResult,
+        outcome: Some(Outcome::Ok),
+        path: None,
+        role: None,
+        tool_class: Some(ToolClass::Exec),
+    };
+    let pre_4pass = strip_and_redact_trace_event(&ev_4pass, &tripwire);
+    assert!(
+        pre_4pass.content.as_deref().unwrap().contains(&alnum36),
+        "4pass precondition failed"
+    );
+    let built_4pass = build_trusted_trace_submission(
+        sid,
+        3,
+        "proj:test-trace",
+        "run-trace-3-4pass",
+        Tool::ClaudeCode,
+        &[ev_4pass],
+        &tripwire,
+    )
+    .expect("build succeeds")
+    .expect("field-scoped 4-pass fallback preserves valid JSON line");
+    assert_eq!(built_4pass.dropped_event_lines, 0);
+    let text_4pass = std::str::from_utf8(&built_4pass.body_bytes).unwrap();
+    assert!(!text_4pass.contains(&alnum36), "4pass leaked secret");
+    let lines_4pass: Vec<&str> = text_4pass.lines().collect();
+    assert_eq!(lines_4pass.len(), 2);
+    let ev_4pass_json: Value = serde_json::from_str(lines_4pass[1]).unwrap();
+    assert_eq!(
+        ev_4pass_json["content"],
+        json!("[REDACTED:rubric_gold_marker]")
+    );
 
-        // Paired with a clean event: corrupt line dropped, dropped_event_lines == 1, clean line intact.
-        let built_mixed = build_trusted_trace_submission(
-            sid,
-            3,
-            "proj:test-trace",
-            "run-trace-3",
-            Tool::ClaudeCode,
-            &[corrupt_ev.clone(), ev_clean.clone()],
-            &tripwire,
-        )
-        .expect("build succeeds")
-        .expect("clean neighbor event survives");
-        assert_eq!(built_mixed.dropped_event_lines, 1, "{label}");
-        let mixed_text = std::str::from_utf8(&built_mixed.body_bytes).unwrap();
-        assert!(!mixed_text.contains(&alnum36), "{label} leaked secret");
-        let mixed_lines: Vec<&str> = mixed_text.lines().collect();
-        assert_eq!(mixed_lines.len(), 2, "{label}: {mixed_text}");
-        let kept_ev: Value =
-            serde_json::from_str(mixed_lines[1]).expect("remaining line must be valid JSON");
-        assert_eq!(kept_ev["call_id"], json!("c2"), "{label}");
+    let corrupt_ev = TraceEvent {
+        call_id: Some("c-corrupt".into()),
+        command: None,
+        content: Some(format!("\npm_{alnum36}")),
+        event_index: 0,
+        exit_code: Some(0),
+        kind: EventKind::ToolResult,
+        outcome: Some(Outcome::Ok),
+        path: None,
+        role: None,
+        tool_class: Some(ToolClass::Exec),
+    };
+    let pre = strip_and_redact_trace_event(&corrupt_ev, &tripwire);
+    assert!(
+        pre.content.as_deref().unwrap().contains(&alnum36),
+        "broken_json_escape_pass1 precondition failed"
+    );
+    let built_mixed = build_trusted_trace_submission(
+        sid,
+        3,
+        "proj:test-trace",
+        "run-trace-3",
+        Tool::ClaudeCode,
+        &[corrupt_ev.clone(), ev_clean.clone()],
+        &tripwire,
+    )
+    .expect("build succeeds")
+    .expect("clean neighbor event survives");
+    assert_eq!(built_mixed.dropped_event_lines, 1);
+    let mixed_text = std::str::from_utf8(&built_mixed.body_bytes).unwrap();
+    assert!(!mixed_text.contains(&alnum36), "corrupt line leaked secret");
+    let mixed_lines: Vec<&str> = mixed_text.lines().collect();
+    assert_eq!(mixed_lines.len(), 2, "{mixed_text}");
+    let kept_ev: Value =
+        serde_json::from_str(mixed_lines[1]).expect("remaining line must be valid JSON");
+    assert_eq!(kept_ev["call_id"], json!("c2"));
 
-        // Alone: all event lines dropped -> Ok(None) (skip_if_no_event_line).
-        let built_only = build_trusted_trace_submission(
-            sid,
-            4,
-            "proj:test-trace",
-            "run-trace-4",
-            Tool::ClaudeCode,
-            &[corrupt_ev],
-            &tripwire,
-        )
-        .expect("build succeeds");
-        assert!(
-            built_only.is_none(),
-            "{label}: dropping sole event line must return Ok(None)"
-        );
-    }
+    let built_only = build_trusted_trace_submission(
+        sid,
+        4,
+        "proj:test-trace",
+        "run-trace-4",
+        Tool::ClaudeCode,
+        &[corrupt_ev],
+        &tripwire,
+    )
+    .expect("build succeeds");
+    assert!(
+        built_only.is_none(),
+        "dropping sole event line must return Ok(None)"
+    );
 }
 
 #[test]
@@ -6601,5 +6630,313 @@ fn tripwire_parse_failure_emits_whole_field_fallback_placeholder() {
     assert_eq!(
         evo_bridge::capture::TripwireSet::redact_or_fallback(Ok("clean text".into())),
         "clean text"
+    );
+}
+
+#[tokio::test]
+async fn trusted_trace_field_scoped_safety_pass_keeps_cross_field_quotes_and_logs_dropped_count() {
+    let tripwire = evo_bridge::capture::TripwireSet::compiled();
+    let sid = "0123456789abcdef0123456789abcdef";
+
+    // 1. Must-keep case 1: `rg "key='" src` with `&key='` in output must NOT be
+    //    swallowed across JSON field boundaries or dropped.
+    let ev_rg_1 = TraceEvent {
+        call_id: Some("c-rg-1".into()),
+        command: Some("rg \"key='\" src".into()),
+        content: Some("src/lib.rs:14: if line.contains(\"&key='\") {\n".into()),
+        event_index: 0,
+        exit_code: Some(0),
+        kind: EventKind::ToolResult,
+        outcome: Some(Outcome::Ok),
+        path: None,
+        role: None,
+        tool_class: Some(ToolClass::Exec),
+    };
+    let ev_rg_2 = TraceEvent {
+        call_id: Some("c-rg-2".into()),
+        command: Some("rg \"key='\" src".into()),
+        content: Some("src/a.rs:4: &key='".into()),
+        event_index: 1,
+        exit_code: Some(0),
+        kind: EventKind::ToolResult,
+        outcome: Some(Outcome::Ok),
+        path: None,
+        role: None,
+        tool_class: Some(ToolClass::Exec),
+    };
+    // 2. Must-keep case 2: `grep -n "token='" .env` must NOT match across the
+    //    `"command"` -> `"content"` boundary to end-of-line or drop the line.
+    let ev_grep_env = TraceEvent {
+        call_id: Some("c-grep-env".into()),
+        command: Some("grep -n \"token='\" .env".into()),
+        content: Some("12:PUBLIC_PORT=8080\n".into()),
+        event_index: 2,
+        exit_code: Some(0),
+        kind: EventKind::ToolResult,
+        outcome: Some(Outcome::Ok),
+        path: None,
+        role: None,
+        tool_class: Some(ToolClass::Exec),
+    };
+    // 3. Real-secret controls: genuine secrets inside a single field (both raw
+    //    and JSON-escaped) must still be redacted while keeping the line valid.
+    let real_stripe = format!("sk_live_{}", "aB3dE5fG7hJ9kL1mN2pQ4rS6");
+    let escaped_secret = format!("xY9zA8bC7dE6fG5h{}", "I4jK3lM2");
+    let ev_real_secret = TraceEvent {
+        call_id: Some("c-secret".into()),
+        command: Some("grep -n \"token='\" .env".into()),
+        content: Some(format!(
+            "12:token='{real_stripe}'\napi_key = \"\n{escaped_secret}"
+        )),
+        event_index: 3,
+        exit_code: Some(0),
+        kind: EventKind::ToolResult,
+        outcome: Some(Outcome::Ok),
+        path: None,
+        role: None,
+        tool_class: Some(ToolClass::Exec),
+    };
+
+    let built = build_trusted_trace_submission(
+        sid,
+        1,
+        "proj:test-trace",
+        "run-trace-field-scope",
+        Tool::ClaudeCode,
+        &[ev_rg_1, ev_rg_2, ev_grep_env, ev_real_secret],
+        &tripwire,
+    )
+    .expect("build succeeds")
+    .expect("must-keep events survive");
+    assert_eq!(
+        built.dropped_event_lines, 0,
+        "normal cross-field quotes must not drop any event line"
+    );
+    let body_text = std::str::from_utf8(&built.body_bytes).unwrap();
+    let lines: Vec<&str> = body_text.lines().collect();
+    assert_eq!(lines.len(), 5, "header + all 4 event lines: {body_text}");
+
+    let j0: Value = serde_json::from_str(lines[1]).unwrap();
+    assert_eq!(j0["command"], json!("rg \"key='\" src"));
+    assert_eq!(
+        j0["content"],
+        json!("src/lib.rs:14: if line.contains(\"&key='\") {\n")
+    );
+    let j1: Value = serde_json::from_str(lines[2]).unwrap();
+    assert_eq!(j1["command"], json!("rg \"key='\" src"));
+    assert_eq!(j1["content"], json!("src/a.rs:4: &key='"));
+    let j2: Value = serde_json::from_str(lines[3]).unwrap();
+    assert_eq!(j2["command"], json!("grep -n \"token='\" .env"));
+    assert_eq!(j2["content"], json!("12:PUBLIC_PORT=8080\n"));
+    let j3: Value = serde_json::from_str(lines[4]).unwrap();
+    assert!(!body_text.contains(&real_stripe), "real secret leaked");
+    assert!(
+        !body_text.contains(&escaped_secret),
+        "escaped secret leaked"
+    );
+    assert!(
+        j3["content"].as_str().unwrap().contains("[REDACTED:"),
+        "real secret must be redacted: {}",
+        j3["content"]
+    );
+
+    // 4. `dropped_event_lines` diagnostic on `rsia capture` stderr (count only,
+    //    no content), for BOTH partial drop and total drop (whole batch dropped).
+    let agent_token = "tok_drop_diag_agent_0123456789abcdef";
+    let admin_token = "tok_drop_diag_admin_0123456789abcdef";
+    let bank_id = "bank_11111111111111111111111111111111";
+    let bank_epoch_id = "bep_22222222222222222222222222222222";
+    let cfg = MockConfig::multi_identity_bridge("default", agent_token, HOST_TOKEN, admin_token);
+    let mock = RunningMock::spawn(cfg).await;
+    let endpoint = mock.base_url.clone();
+    let http = reqwest::Client::new();
+
+    let dir = TempDir::new().unwrap();
+    let work_dir = dir.path().join("work");
+    fs::create_dir_all(&work_dir).unwrap();
+    let state_root = dir.path().join("state");
+    fs::create_dir_all(&state_root).unwrap();
+    #[cfg(unix)]
+    fs::set_permissions(&state_root, fs::Permissions::from_mode(0o700)).unwrap();
+    let tok_file = dir.path().join("host.token");
+    write_mode_0600(&tok_file, format!("{HOST_TOKEN}\n").as_bytes());
+    let expected_scope = derive_project_scope_from_cwd(&work_dir).unwrap();
+    let runtime = CaptureRuntimeConfig {
+        today_utc_override: Some("2027-03-04".into()),
+        ..CaptureRuntimeConfig::default()
+    };
+
+    let alnum36 = format!("aB3dE5fG7hJ9kL1mN2pQ4rS6{}", "tU8vW0xYz123");
+    let corrupt_buf = evo_bridge::capture::BufferEvent {
+        call_id: Some("c-corrupt".into()),
+        command: Some("echo bad".into()),
+        content: Some(format!("\npm_{alnum36}")),
+        exit_code: Some(0),
+        kind: EventKind::ToolResult,
+        outcome: Some(Outcome::Ok),
+        path: None,
+        role: None,
+        tool_class: Some(ToolClass::Exec),
+    };
+    let clean_buf = evo_bridge::capture::BufferEvent {
+        call_id: Some("c-clean".into()),
+        command: Some("cargo test".into()),
+        content: Some("ok".into()),
+        exit_code: Some(0),
+        kind: EventKind::ToolResult,
+        outcome: Some(Outcome::Ok),
+        path: None,
+        role: None,
+        tool_class: Some(ToolClass::Exec),
+    };
+
+    // Scenario 4a: Partial drop (1 corrupt + 1 clean) -> trace submitted AND stderr emits `dropped_event_lines=1`.
+    let sid_partial_host = "sess-drop-partial";
+    let sid_partial = derive_session_id(Tool::ClaudeCode, sid_partial_host).unwrap();
+    let paths_partial = StatePaths::new(&state_root, Tool::ClaudeCode, &sid_partial);
+    fs::create_dir_all(&paths_partial.tool_dir).unwrap();
+    let prep_partial: Value = http
+        .post(format!("{endpoint}/v1/tools/prepare"))
+        .bearer_auth(agent_token)
+        .json(&json!({
+            "protocol_version": 2,
+            "request_key": "rk_drop_partial",
+            "goal": "partial drop diagnostic",
+            "capabilities": ["fs_read"],
+            "session_id": sid_partial.as_str(),
+            "memory": {
+                "bank_id": bank_id,
+                "bank_epoch_id": bank_epoch_id,
+                "scope_chain": [expected_scope.as_str()],
+                "mode": "relevance"
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    write_recall_state(
+        &paths_partial.recall_all,
+        prep_partial["run"]["id"].as_str().unwrap(),
+    );
+    write_mode_0600(
+        &paths_partial.events,
+        format!(
+            "{}{}",
+            corrupt_buf.to_buffer_line_utf8(),
+            clean_buf.to_buffer_line_utf8()
+        )
+        .as_bytes(),
+    );
+    let end_opts = CaptureCliOptions {
+        tool: Tool::ClaudeCode,
+        phase: Some(CapturePhase::End),
+        endpoint: Some(endpoint.clone()),
+        host_token_file: Some(tok_file.clone()),
+        state_dir: state_root.clone(),
+        bank_id: None,
+        scope: None,
+        no_diff: true,
+        no_trace: false,
+        print_request: false,
+    };
+    let res_partial = run_capture(
+        &end_opts,
+        json!({
+            "session_id": sid_partial_host,
+            "hook_event_name": "SessionEnd",
+            "cwd": work_dir.to_str().unwrap()
+        })
+        .to_string()
+        .as_bytes(),
+        &tripwire,
+        &runtime,
+    )
+    .await;
+    assert_eq!(res_partial.exit_code, 0);
+    assert!(
+        mock.get_host_trace_json(&derive_trace_id(sid_partial.as_str(), 1))
+            .is_some(),
+        "partial drop must still submit surviving clean event lines"
+    );
+    assert!(
+        res_partial
+            .stderr_lines
+            .iter()
+            .any(|line| line == "dropped_event_lines=1"),
+        "partial drop must emit count-only dropped_event_lines=1 on stderr, got {:?}",
+        res_partial.stderr_lines
+    );
+    assert!(
+        !res_partial.stderr_lines.join("\n").contains(&alnum36),
+        "stderr diagnostic must never include event content"
+    );
+
+    // Scenario 4b: Total drop (whole batch dropped to 0 lines) -> no trace POST AND stderr still emits `dropped_event_lines=1`.
+    let sid_total_host = "sess-drop-total";
+    let sid_total = derive_session_id(Tool::ClaudeCode, sid_total_host).unwrap();
+    let paths_total = StatePaths::new(&state_root, Tool::ClaudeCode, &sid_total);
+    let prep_total: Value = http
+        .post(format!("{endpoint}/v1/tools/prepare"))
+        .bearer_auth(agent_token)
+        .json(&json!({
+            "protocol_version": 2,
+            "request_key": "rk_drop_total",
+            "goal": "total drop diagnostic",
+            "capabilities": ["fs_read"],
+            "session_id": sid_total.as_str(),
+            "memory": {
+                "bank_id": bank_id,
+                "bank_epoch_id": bank_epoch_id,
+                "scope_chain": [expected_scope.as_str()],
+                "mode": "relevance"
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    write_recall_state(
+        &paths_total.recall_all,
+        prep_total["run"]["id"].as_str().unwrap(),
+    );
+    write_mode_0600(
+        &paths_total.events,
+        corrupt_buf.to_buffer_line_utf8().as_bytes(),
+    );
+    let res_total = run_capture(
+        &end_opts,
+        json!({
+            "session_id": sid_total_host,
+            "hook_event_name": "SessionEnd",
+            "cwd": work_dir.to_str().unwrap()
+        })
+        .to_string()
+        .as_bytes(),
+        &tripwire,
+        &runtime,
+    )
+    .await;
+    assert_eq!(res_total.exit_code, 0);
+    assert!(
+        mock.get_host_trace_json(&derive_trace_id(sid_total.as_str(), 1))
+            .is_none(),
+        "total drop must skip trace submission"
+    );
+    assert!(
+        res_total
+            .stderr_lines
+            .iter()
+            .any(|line| line == "dropped_event_lines=1"),
+        "total drop must not return silently; expected dropped_event_lines=1 on stderr, got {:?}",
+        res_total.stderr_lines
+    );
+    assert!(
+        !res_total.stderr_lines.join("\n").contains(&alnum36),
+        "stderr diagnostic must never include event content"
     );
 }
