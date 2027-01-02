@@ -19,7 +19,9 @@ import sys
 import time
 import uuid
 
-BACKUP_SCHEMA = "rsia.backup.v2"
+BACKUP_SCHEMA = "rsia.backup.v3"
+BACKUP_SCHEMA_V2 = "rsia.backup.v2"
+V2_MAX_MIGRATION = 8
 DELTA_SCHEMA = "rsia.revoke_delta.v1"
 KNOWN_MIGRATIONS = [1, 2, 4, 5, 6, 7, 8, 9, 10]
 # A backup may stop at a strict prefix of KNOWN_MIGRATIONS only once it holds the
@@ -558,6 +560,27 @@ def missing_migrations(versions):
         raise IsolationError("backup predates the root budget ledger (0005); protected facts cannot be verified")
     return KNOWN_MIGRATIONS[len(versions):]
 
+def valid_backup_schema_for_versions(schema_version, versions):
+    """Exact mirror of evo_storage::lifecycle::valid_backup_schema_for_versions (plan2:A1-03).
+
+    `versions` must be a non-empty contiguous prefix of KNOWN_MIGRATIONS;
+    rsia.backup.v2 accepts 0001..N with 5 <= N <= 8 and rsia.backup.v3 accepts
+    any contiguous prefix of the current set containing 0009."""
+    if (
+        not isinstance(versions, list)
+        or not versions
+        or not all(type(version) is int for version in versions)
+        or len(versions) > len(KNOWN_MIGRATIONS)
+        or versions != KNOWN_MIGRATIONS[:len(versions)]
+    ):
+        return False
+    last = versions[-1]
+    if schema_version == BACKUP_SCHEMA_V2:
+        return ROOT_BUDGET_MIGRATION <= last <= V2_MAX_MIGRATION
+    if schema_version == BACKUP_SCHEMA:
+        return last >= 9
+    return False
+
 def verify_backup_migrations(con, versions, expected):
     """The backup database holds exactly the manifest's ledger, every row successful
     with the current file's checksum, and passes the integrity check."""
@@ -572,7 +595,8 @@ def verify_manifest(backup):
     manifest, raw = load_json(safe_member(backup,"backup-manifest.json"))
     exact_object(manifest,("schema_version","complete","database","blobs","migrations",
         "watermarks","created_at"),"backup manifest")
-    if manifest.get("schema_version")!=BACKUP_SCHEMA or manifest.get("complete") is not True:
+    schema_version = manifest.get("schema_version")
+    if schema_version not in (BACKUP_SCHEMA, BACKUP_SCHEMA_V2) or manifest.get("complete") is not True:
         raise IsolationError("incomplete or unsupported backup")
     exact_int(manifest["created_at"],"backup created_at")
     verify_file_entry(manifest["database"],"database entry")
@@ -586,6 +610,12 @@ def verify_manifest(backup):
     versions = [m["version"] for m in migrations]
     # The current set, or a strict prefix the restore upgrades before publication.
     missing_migrations(versions)
+    if schema_version == BACKUP_SCHEMA_V2 and versions[-1] > V2_MAX_MIGRATION:
+        raise IsolationError("rsia.backup.v2 backup cannot carry migration 0009 or later")
+    if schema_version == BACKUP_SCHEMA and versions[-1] <= V2_MAX_MIGRATION:
+        raise IsolationError("rsia.backup.v3 backup requires migration 0009 or later")
+    if not valid_backup_schema_for_versions(schema_version, versions):
+        raise IsolationError("incomplete or unsupported backup")
     if any(m.get("success") is not True or m.get("checksum_hex")!=expected[m["version"]] for m in migrations):
         raise IsolationError("manifest migration checksums differ from current code")
     entries = [manifest["database"], *manifest["blobs"]]
@@ -656,6 +686,203 @@ UNCOMPARED_STORED_SCHEMAS = (
     "rsia.host_certification.v1",
 )
 
+# Immutable identity and digest columns of the 0009 read-only projection tables
+# compared before scrub; mutable `state` is verified post-scrub (plan2:AM-47, plan2:A1-03).
+PROJECTION_IMMUTABLE_TABLES = (
+    (
+        "view_candidate_index",
+        (
+            "namespace",
+            "seq",
+            "candidate_id",
+            "parent_digest",
+            "bundle_digest",
+            "edit_manifest_digest",
+            "report_id",
+            "report_digest",
+            "profile_id",
+            "proposer_actor",
+            "created_at_ms",
+        ),
+    ),
+    (
+        "view_report_index",
+        (
+            "namespace",
+            "seq",
+            "report_id",
+            "report_digest",
+            "record_kind",
+            "report_kind",
+            "verdict",
+            "grader_isolation",
+            "applicable_config_json",
+            "model_unverified",
+            "created_at_ms",
+        ),
+    ),
+)
+# The three 0010 routing and service registration tables included in
+# ControlPlaneFacts (plan2:A1-03).
+ROUTING_TABLES = (
+    "model_routing_policies",
+    "model_routing_bindings",
+    "model_service_registrations",
+)
+
+def revoke_cleanup_job_id(ns, source_kind, source_id, seq, digest):
+    identity = json.dumps([ns, source_kind, source_id, seq, digest], ensure_ascii=False, separators=(",", ":")).encode()
+    return "revoke-" + hashlib.sha256(identity).hexdigest()[:32]
+
+def is_lower_hex64(value):
+    return isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
+
+def is_nonempty_str(value):
+    return isinstance(value, str) and bool(value)
+
+def is_nonneg_int(value):
+    return type(value) is int and value >= 0
+
+def parse_source_revoke_candidate(ns, job_id, body):
+    """Validate an anchor-only monotonic source.revoke management_job.v2 before delta binding (plan2:AM-47, plan2:A1-03)."""
+    if not isinstance(body, dict):
+        return None
+    if (
+        body.get("id") != job_id
+        or body.get("schema_version") != "rsia.management_job.v2"
+        or body.get("operation") != "source.revoke"
+        or body.get("state") != "succeeded"
+        or body.get("step") != "source_revoked"
+        or body.get("error_code") is not None
+        or body.get("owner_role") != "admin"
+        or not is_nonempty_str(body.get("request_key"))
+        or not is_lower_hex64(body.get("payload_digest"))
+        or not is_nonempty_str(body.get("owner_actor"))
+        or not is_nonempty_str(body.get("private_input_ref"))
+        or not is_nonneg_int(body.get("created_at"))
+    ):
+        return None
+    result = body.get("result")
+    if not isinstance(result, dict) or set(result) != {
+        "result",
+        "source_kind",
+        "source_id",
+        "cleanup_job_id",
+        "watermark_seq",
+        "cleanup_state",
+    }:
+        return None
+    source_kind = result.get("source_kind")
+    source_id = result.get("source_id")
+    cleanup_job_id = result.get("cleanup_job_id")
+    watermark_seq = result.get("watermark_seq")
+    cleanup_state = result.get("cleanup_state")
+    if (
+        result.get("result") != "source_revoked"
+        or source_kind not in ("run", "artifact", "memory_record")
+        or not is_nonempty_str(source_id)
+        or not is_nonempty_str(cleanup_job_id)
+        or type(watermark_seq) is not int
+        or watermark_seq < 1
+        or cleanup_state not in ("pending", "running", "complete", "failed")
+    ):
+        return None
+    return (ns, source_kind, source_id, watermark_seq, cleanup_job_id)
+
+def is_exempt_backup_create_job(job_id, old_val, trusted_val, manifest_sha256):
+    """Exact five-condition exemption for the single backup.create job that produced this backup (plan2:D-119)."""
+    if not isinstance(old_val, dict) or not isinstance(trusted_val, dict):
+        return False
+    if (
+        old_val.get("schema_version") != "rsia.management_job.v2"
+        or trusted_val.get("schema_version") != "rsia.management_job.v2"
+        or old_val.get("operation") != "backup.create"
+        or trusted_val.get("operation") != "backup.create"
+        or old_val.get("id") != job_id
+        or trusted_val.get("id") != job_id
+    ):
+        return False
+    for field in ("request_key", "owner_actor", "owner_role", "private_input_ref"):
+        left = old_val.get(field)
+        if not is_nonempty_str(left) or trusted_val.get(field) != left:
+            return False
+    payload_digest = old_val.get("payload_digest")
+    if not is_lower_hex64(payload_digest) or trusted_val.get("payload_digest") != payload_digest:
+        return False
+    created_at = old_val.get("created_at")
+    if not is_nonneg_int(created_at) or type(trusted_val.get("created_at")) is not int or trusted_val.get("created_at") != created_at:
+        return False
+    # Condition (3): backup side is Running with backup.phase = Preparing.
+    old_backup = old_val.get("backup")
+    if (
+        old_val.get("state") != "running"
+        or old_val.get("result") is not None
+        or old_val.get("error_code") is not None
+        or not isinstance(old_backup, dict)
+        or old_backup.get("phase") != "preparing"
+    ):
+        return False
+    # Condition (4) & (5): trusted side is Succeeded with durability = Verified
+    # and result.manifest_sha256 equal to this backup manifest's SHA-256.
+    if trusted_val.get("state") != "succeeded" or trusted_val.get("error_code") is not None:
+        return False
+    result = trusted_val.get("result")
+    if (
+        not isinstance(result, dict)
+        or set(result) != {"result", "relative_name", "manifest_sha256", "durability"}
+        or result.get("result") != "backup_created"
+        or not is_nonempty_str(result.get("relative_name"))
+        or result.get("durability") != "verified"
+        or result.get("manifest_sha256") != manifest_sha256
+    ):
+        return False
+    trusted_backup = trusted_val.get("backup")
+    if trusted_backup is not None:
+        if not isinstance(trusted_backup, dict) or trusted_backup.get("durability") != "verified":
+            return False
+        backup_sha = trusted_backup.get("manifest_sha256")
+        if backup_sha is not None and backup_sha != manifest_sha256:
+            return False
+    return True
+
+PROJECTION_TABLE_NAMES = frozenset(table for table, _ in PROJECTION_IMMUTABLE_TABLES)
+
+def compare_protected_facts_pre_delta(old_facts, trusted_facts, manifest_sha256, *, compare_projections=True):
+    """Compare tables and protected objects, returning anchor-only source.revoke jobs for 1-to-1 delta binding."""
+    mismatch = "consumed query/alpha/dispatch/accounting facts changed; make a fresh backup"
+    old_objects = {(f[0], f[1], f[2]): f[3] for f in old_facts if len(f) == 4}
+    trusted_objects = {(f[0], f[1], f[2]): f[3] for f in trusted_facts if len(f) == 4}
+    old_tables = {f[0]: f[1] for f in old_facts if len(f) == 2}
+    trusted_tables = {f[0]: f[1] for f in trusted_facts if len(f) == 2}
+    if not compare_projections:
+        old_tables = {k: v for k, v in old_tables.items() if k not in PROJECTION_TABLE_NAMES}
+        trusted_tables = {k: v for k, v in trusted_tables.items() if k not in PROJECTION_TABLE_NAMES}
+    if old_tables != trusted_tables:
+        raise IsolationError(mismatch)
+    backup_exemptions = 0
+    pending_revoke_jobs = []
+    for key in sorted(set(old_objects) | set(trusted_objects)):
+        ns, kind, obj_id = key
+        in_old = key in old_objects
+        in_trusted = key in trusted_objects
+        if in_old and in_trusted:
+            if old_objects[key] == trusted_objects[key]:
+                continue
+            if kind == "job" and backup_exemptions == 0 and is_exempt_backup_create_job(obj_id, old_objects[key], trusted_objects[key], manifest_sha256):
+                backup_exemptions += 1
+                continue
+            raise IsolationError(mismatch)
+        if in_old:
+            raise IsolationError(mismatch)
+        # Only in trusted: only a valid source.revoke management_job.v2 may defer to 1-to-1 delta binding.
+        if kind == "job":
+            candidate = parse_source_revoke_candidate(ns, obj_id, trusted_objects[key])
+            if candidate is not None:
+                pending_revoke_jobs.append(candidate)
+                continue
+        raise IsolationError(mismatch)
+    return pending_revoke_jobs
+
 def database_namespaces(con):
     # The root_budget% tables need no entry here: protected_facts compares them whole.
     return {row[0] for row in con.execute("SELECT namespace FROM revoke_watermark UNION SELECT namespace FROM objects UNION SELECT namespace FROM audit")}
@@ -720,17 +947,25 @@ def protected_facts(con,namespaces):
             # Archiving a service run is not undone by a restore.
             "rsia.service_run_archive.v1") or trace_redacted:
             facts.append((ns,kind,id,value))
-    # Monetary state and irreversible dispatch counters must also agree.
+    # Monetary state, irreversible dispatch counters, 0009 immutable projection
+    # columns and 0010 routing/service tables must also agree.
+    all_tables={r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    has_ledger="_sqlx_migrations" in all_tables
     tables=[r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'root_budget%'")]
-    # 0008 adds the three root_budget_stage_plan% tables. A consistent backup on a
-    # strict 0005-0007 prefix legitimately has no such tables yet; treat their
-    # absence there as the same empty facts the upgraded anchor has. Once the DB
-    # records 0008, a missing table is a real difference and is not padded.
-    try:
+    # 0008 adds the three root_budget_stage_plan% tables; 0009 adds the two
+    # projection tables; 0010 adds the three model routing/service tables. A
+    # consistent backup on a strict prefix legitimately has no such tables yet;
+    # treat their absence there as empty facts. Once the DB records the migration,
+    # a missing table is a real difference and is not padded.
+    if has_ledger:
         has_stage_plan=con.execute("SELECT 1 FROM _sqlx_migrations WHERE version=8").fetchone() is not None
-    except sqlite3.OperationalError:
+        has_0009=con.execute("SELECT 1 FROM _sqlx_migrations WHERE version=9").fetchone() is not None
+        has_0010=con.execute("SELECT 1 FROM _sqlx_migrations WHERE version=10").fetchone() is not None
+    else:
         # Synthetic protection-shape tests have no migration ledger.
         has_stage_plan=True
+        has_0009=True
+        has_0010=True
     table_facts=[]
     if tables and not has_stage_plan:
         for table in ("root_budget_stage_plan_bindings","root_budget_stage_plan_controls","root_budget_stage_plan_calls"):
@@ -739,10 +974,23 @@ def protected_facts(con,namespaces):
     for table in sorted(tables):
         rows=con.execute('SELECT * FROM "'+table+'"').fetchall()
         table_facts.append((table,sorted(rows,key=repr)))
+    for table, columns in PROJECTION_IMMUTABLE_TABLES:
+        if table in all_tables:
+            cols_sql=",".join('"'+column+'"' for column in columns)
+            rows=con.execute(f'SELECT {cols_sql} FROM "{table}"').fetchall()
+            table_facts.append((table,sorted(rows,key=repr)))
+        elif has_ledger and not has_0009:
+            table_facts.append((table,[]))
+    for table in ROUTING_TABLES:
+        if table in all_tables:
+            rows=con.execute(f'SELECT * FROM "{table}"').fetchall()
+            table_facts.append((table,sorted(rows,key=repr)))
+        elif has_ledger and not has_0010:
+            table_facts.append((table,[]))
     facts.extend(sorted(table_facts,key=lambda entry:entry[0]))
     return facts
 
-def verify_delta(path,manifest_raw,base,anchor,backup,database=None):
+def verify_delta(path,manifest_raw,base,anchor,backup,database=None,*,backup_has_0009=True):
     if anchor is None:
         raise IsolationError("--trusted-revocations-db is required")
     anchor=Path(anchor)
@@ -751,7 +999,8 @@ def verify_delta(path,manifest_raw,base,anchor,backup,database=None):
     delta,_=load_json(path)
     exact_object(delta,("schema_version","base_manifest_sha256","namespaces"),"revoke delta")
     exact_hex(delta["base_manifest_sha256"],64,"delta base manifest digest")
-    if delta.get("schema_version")!=DELTA_SCHEMA or delta.get("base_manifest_sha256")!=hashlib.sha256(manifest_raw).hexdigest():
+    manifest_sha256 = hashlib.sha256(manifest_raw).hexdigest()
+    if delta.get("schema_version")!=DELTA_SCHEMA or delta.get("base_manifest_sha256")!=manifest_sha256:
         raise IsolationError("delta schema or backup binding differs")
     entries=delta.get("namespaces",[])
     if not isinstance(entries,list): raise IsolationError("delta namespaces must be an array")
@@ -774,8 +1023,12 @@ def verify_delta(path,manifest_raw,base,anchor,backup,database=None):
         verify_db_schema(trusted,current_migrations(),revocation_source=True)
         backed_up=database_namespaces(old);current=database_namespaces(trusted)
         accounting=protected_facts(trusted,backed_up|current)
-        if accounting!=protected_facts(old,backed_up|current):
-            raise IsolationError("consumed query/alpha/dispatch/accounting facts changed; make a fresh backup")
+        pending_revoke_jobs=compare_protected_facts_pre_delta(
+            protected_facts(old,backed_up|current),
+            accounting,
+            manifest_sha256,
+            compare_projections=backup_has_0009,
+        )
         # plan2:D-119: a namespace added after the backup passes only at revocation level 0.
         # Code point order is UTF-8 byte order.
         new_namespaces=sorted(current-backed_up)
@@ -852,12 +1105,53 @@ def verify_delta(path,manifest_raw,base,anchor,backup,database=None):
             if [e["seq"] for e in expected]!=list(range(seq+1,latest[0]+1)) or previous!=latest[1] or entry.get("events")!=expected:
                 raise IsolationError("delta is incomplete or differs from trusted revocation events")
             replay.extend({"namespace":ns,**event} for event in expected)
+        # Bind every deferred anchor-only source.revoke job 1-to-1 to a replayed delta tombstone.
+        available_replayed={(e["namespace"],e["source_kind"],e["source_id"],e["seq"]):e["digest"] for e in replay}
+        for ns,source_kind,source_id,seq,cleanup_job_id in pending_revoke_jobs:
+            digest=available_replayed.pop((ns,source_kind,source_id,seq),None)
+            if digest is None or cleanup_job_id!=revoke_cleanup_job_id(ns,source_kind,source_id,seq,digest):
+                raise IsolationError("consumed query/alpha/dispatch/accounting facts changed; make a fresh backup")
     snapshot={"watermarks":latest_watermarks,"tombstones":sorted(anchored_tombstones,key=lambda row:(row[0],row[1])),"accounting":accounting}
     snapshot_bytes=json.dumps(snapshot,sort_keys=True,separators=(",",":"),default=lambda v:bytes(v).hex()).encode()
     return replay,new_namespaces,{"path_local_only":str(anchor.resolve()),"watermarks":latest_watermarks,
         "control_plane_digest":hashlib.sha256(snapshot_bytes).hexdigest(),
         "verified_at":datetime.now(timezone.utc).isoformat(),
         "scope":"Operator designates this SQLite path as the current trusted control plane. Verification covers backup namespaces, all anchored revocations and non-rewound consumed facts at this observed snapshot. The source may carry later migrations than this program knows; what they added or changed is not compared. It cannot authenticate a stale copy falsely designated as current; administrator switching remains separate."}
+
+def read_projection_immutable_facts(database, *, immutable_uri=False):
+    """Read immutable columns of the 0009 projection tables for post-backfill verification (plan2:A1-03)."""
+    path = Path(database)
+    reject_path_links(path)
+    regular(path)
+    suffix = "?mode=ro&immutable=1" if immutable_uri else "?mode=ro"
+    con = sqlite3.connect(path.resolve().as_uri() + suffix, uri=True)
+    try:
+        con.execute("PRAGMA query_only=ON")
+        all_tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        result = []
+        for table, columns in PROJECTION_IMMUTABLE_TABLES:
+            if table not in all_tables:
+                raise IsolationError("projection index table missing after migration")
+            cols_sql = ",".join('"' + column + '"' for column in columns)
+            rows = con.execute(f'SELECT {cols_sql} FROM "{table}"').fetchall()
+            result.append((table, sorted(rows, key=repr)))
+        return result
+    finally:
+        con.close()
+
+def read_anchor_migration_timestamps(anchor):
+    """Read installed_on timestamps of migrations from the trusted anchor so untimed v2 backfill rows keep deterministic created_at_ms."""
+    if anchor is None:
+        return {}
+    with readonly(Path(anchor)) as con:
+        rows = con.execute(
+            "SELECT version, installed_on FROM _sqlx_migrations WHERE CAST(strftime('%s', installed_on) AS INTEGER) IS NOT NULL"
+        ).fetchall()
+    return {
+        version: installed_on
+        for version, installed_on in rows
+        if type(version) is int and isinstance(installed_on, str) and installed_on
+    }
 
 def replay_delta(database,events):
     con = sqlite3.connect(database, isolation_level=None)
@@ -867,8 +1161,7 @@ def replay_delta(database,events):
             body={"id":e["source_id"],"schema_version":"rsia.revoke_tombstone.v1","source_kind":e["source_kind"],"reason":e["reason"],"watermark_seq":e["seq"],"watermark_digest":e["digest"],"created_at":e["created_at"]}
             con.execute("INSERT INTO objects(namespace,kind,id,owner,body) VALUES(?,'tombstone',?,'restore',?) ON CONFLICT(namespace,kind,id) DO UPDATE SET body=excluded.body,revision=objects.revision+1",(e["namespace"],e["source_id"],json.dumps(body)))
             con.execute("UPDATE revoke_watermark SET seq=?,digest=? WHERE namespace=?",(e["seq"],e["digest"],e["namespace"]))
-            identity=json.dumps([e["namespace"],e["source_kind"],e["source_id"],e["seq"],e["digest"]],ensure_ascii=False,separators=(",",":")).encode()
-            job_id="revoke-"+hashlib.sha256(identity).hexdigest()[:32]
+            job_id=revoke_cleanup_job_id(e["namespace"],e["source_kind"],e["source_id"],e["seq"],e["digest"])
             con.execute("INSERT INTO revoke_cleanup_jobs(namespace,job_id,source_kind,source_id,watermark_seq,watermark_digest,state,created_at,updated_at) VALUES(?,?,?,?,?,?,'pending',?,?)",(e["namespace"],job_id,e["source_kind"],e["source_id"],e["seq"],e["digest"],e["created_at"],e["created_at"]))
             for kind in ("__budget_scan","__world_scan",e["source_kind"]):
                 con.execute("INSERT INTO revoke_cleanup_frontier(namespace,job_id,node_kind,node_id) VALUES(?,?,?,?)",(e["namespace"],job_id,kind,e["source_id"]))
@@ -893,7 +1186,7 @@ def replay_delta(database,events):
     finally:
         os.close(fd)
 
-def apply_missing_migrations(database,versions):
+def apply_missing_migrations(database,versions,anchor_installed_on=None):
     """Upgrade the private restore copy from a strict prefix to the current migration set.
 
     Does what sqlx 0.8.6 does when Store::open runs sqlx::migrate! (Migrator::run_direct,
@@ -921,7 +1214,11 @@ def apply_missing_migrations(database,versions):
                 con.executescript("BEGIN IMMEDIATE;\n"+sql)
                 if not con.in_transaction:
                     raise IsolationError(f"migration {version} ended its own transaction")
-                con.execute("INSERT INTO _sqlx_migrations ( version, description, success, checksum, execution_time ) VALUES ( ?, ?, TRUE, ?, -1 )",(version,description,bytes.fromhex(checksum)))
+                installed_on = anchor_installed_on.get(version) if anchor_installed_on else None
+                if isinstance(installed_on, str) and installed_on:
+                    con.execute("INSERT INTO _sqlx_migrations ( version, description, installed_on, success, checksum, execution_time ) VALUES ( ?, ?, ?, TRUE, ?, -1 )",(version,description,installed_on,bytes.fromhex(checksum)))
+                else:
+                    con.execute("INSERT INTO _sqlx_migrations ( version, description, success, checksum, execution_time ) VALUES ( ?, ?, TRUE, ?, -1 )",(version,description,bytes.fromhex(checksum)))
                 con.execute("COMMIT")
             except BaseException:
                 if con.in_transaction:
@@ -1107,7 +1404,8 @@ def main():
                         raise IsolationError("data_directory_insecure")
                     private_metadata(info)
         manifest,raw,base=verify_manifest(backup)
-        events,new_namespaces,anchor_receipt=verify_delta(Path(args.revoke_delta),raw,base,args.trusted_revocations_db,backup)
+        backup_has_0009=any(m["version"]==9 for m in manifest["migrations"])
+        events,new_namespaces,anchor_receipt=verify_delta(Path(args.revoke_delta),raw,base,args.trusted_revocations_db,backup,backup_has_0009=backup_has_0009)
         temp.mkdir(mode=0o700)
         for entry in [manifest["database"],*manifest["blobs"]]:
             source=safe_member(backup,entry["path"]);target=temp/entry["path"]
@@ -1127,23 +1425,46 @@ def main():
         # A backup on a strict migration prefix is upgraded here, inside the private copy,
         # before the anchor comparison, the delta replay and publication (plan §11).
         source_versions=[m["version"] for m in manifest["migrations"]]
-        applied=apply_missing_migrations(temp/"rsia.sqlite3",source_versions)
+        anchor_installed_on=read_anchor_migration_timestamps(args.trusted_revocations_db) if not backup_has_0009 else None
+        applied=apply_missing_migrations(temp/"rsia.sqlite3",source_versions,anchor_installed_on)
         # Re-read the independent anchor immediately before applying/publishing.
-        latest_events,latest_namespaces,latest_anchor=verify_delta(Path(args.revoke_delta),raw,base,args.trusted_revocations_db,backup,temp/"rsia.sqlite3")
+        latest_events,latest_namespaces,latest_anchor=verify_delta(Path(args.revoke_delta),raw,base,args.trusted_revocations_db,backup,temp/"rsia.sqlite3",backup_has_0009=backup_has_0009)
         if events!=latest_events or new_namespaces!=latest_namespaces or anchor_receipt["control_plane_digest"]!=latest_anchor["control_plane_digest"]:
             raise IsolationError("trusted anchor changed during restore")
         anchor_receipt=latest_anchor
         replay_delta(temp/"rsia.sqlite3",events)
+        upgraded_from=BACKUP_SCHEMA_V2 if manifest["schema_version"]==BACKUP_SCHEMA_V2 else None
+        receipt_doc={"schema_version":"rsia.restore_receipt.v3","backup_manifest_sha256":hashlib.sha256(raw).hexdigest(),"replayed_revoke_events":len(events),"isolated":False,"trusted_anchor":anchor_receipt,"receipt_scope":"local_only_not_for_export","new_namespaces":new_namespaces}
+        if upgraded_from is not None:
+            receipt_doc["upgraded_from"]=upgraded_from
         with os.fdopen(os.open(temp/"restore.json",os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600),"w") as receipt:
-            receipt.write(json.dumps({"schema_version":"rsia.restore_receipt.v3","backup_manifest_sha256":hashlib.sha256(raw).hexdigest(),"replayed_revoke_events":len(events),"isolated":False,"trusted_anchor":anchor_receipt,"receipt_scope":"local_only_not_for_export","new_namespaces":new_namespaces})+"\n")
+            receipt.write(json.dumps(receipt_doc)+"\n")
             receipt.flush();os.fsync(receipt.fileno())
         if applied:
             # Operator-facing side record; restore.json and the startup gate are unchanged.
+            migrations_doc={"schema":MIGRATIONS_RECORD_SCHEMA,"source_versions":source_versions,"applied":applied,"current_versions":KNOWN_MIGRATIONS}
+            if upgraded_from is not None:
+                migrations_doc["upgraded_from"]=upgraded_from
             with os.fdopen(os.open(temp/"restore.migrations.json",os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600),"w") as record:
-                record.write(json.dumps({"schema":MIGRATIONS_RECORD_SCHEMA,"source_versions":source_versions,"applied":applied,"current_versions":KNOWN_MIGRATIONS})+"\n")
+                record.write(json.dumps(migrations_doc)+"\n")
                 record.flush();os.fsync(record.fileno())
         if rsia_bin is not None:
             run_restore_scrub(rsia_bin, temp, args.trusted_revocations_db, scrub_timeout)
+        if args.trusted_revocations_db is not None:
+            # Verify 0009 projection immutable columns against the trusted anchor
+            # after Rust backfill and before publication (plan2:A1-03). When a v2
+            # backup skips backfill (--defer-scrub or a defective --rsia-bin),
+            # any non-empty projection table on the live anchor isolates here.
+            restored_projections = read_projection_immutable_facts(
+                temp / "rsia.sqlite3", immutable_uri=True
+            )
+            trusted_projections = read_projection_immutable_facts(
+                Path(args.trusted_revocations_db), immutable_uri=False
+            )
+            if restored_projections != trusted_projections:
+                raise IsolationError(
+                    "consumed query/alpha/dispatch/accounting facts changed; make a fresh backup"
+                )
         for directory,_,_ in os.walk(temp,topdown=False):
             directory_fd=os.open(directory,os.O_RDONLY|os.O_DIRECTORY)
             try: os.fsync(directory_fd)
