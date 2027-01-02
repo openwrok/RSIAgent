@@ -3858,6 +3858,7 @@ class TwoArmRunner:
         instances_parent: Path,
         expected_ksha: str,
         dispatch_recorded_ids: frozenset[str],
+        existing_exposure_ids: frozenset[str],
         related_aids: Sequence[str] = (),
     ) -> str:
         """Unified completed-arm verification used across manifest recovery, outcome preflight, and manifest preflight.
@@ -3867,17 +3868,28 @@ class TwoArmRunner:
         - If `aid` has ZERO dispatches (not even a WAL `begin`): allow ONLY when
           the outcome row's cost and every token/usage counter are 0 (or, for an
           exhausted `infra_failure` row, a related prior attempt has a recorded
-          dispatch) AND ledger binding + directory + `kernel_attempt.json` all
-          exist and match. Any non-zero cost/token or missing/mismatched binding,
-          directory, or record fails closed with `PreDispatchCheckError`.
+          dispatch) AND ledger binding matches. On-disk `kernel_attempt.json`
+          is required unless ALL four hold: `invalid_reason == "infra_failure"`,
+          `backend_pid is None`, zero dispatches for `aid`, and `aid` has no
+          exposure row (in which case a missing record file is allowed while
+          ledger binding and any present record file must still match). Any
+          non-zero cost/token or missing/mismatched binding, directory, or
+          record fails closed with `PreDispatchCheckError`.
         """
         has_dispatch = aid in dispatch_recorded_ids
+        allow_missing_record = (
+            isinstance(outcome_row, Mapping)
+            and outcome_row.get("invalid_reason") == "infra_failure"
+            and outcome_row.get("backend_pid") is None
+            and not has_dispatch
+            and aid not in existing_exposure_ids
+        )
         verified_ksha = self._verify_prior_used_attempt_kernel_digest(
             aid=aid,
             instances_parent=instances_parent,
             expected_ksha=expected_ksha,
             has_dispatch=has_dispatch,
-            has_exposure_or_outcome=True,
+            has_exposure_or_outcome=not allow_missing_record,
         )
         if not has_dispatch:
             if not isinstance(outcome_row, Mapping):
@@ -4111,6 +4123,7 @@ class TwoArmRunner:
                         instances_parent=eff_instances_parent,
                         expected_ksha=expected_ksha,
                         dispatch_recorded_ids=eff_dispatch_ids,
+                        existing_exposure_ids=existing_exposure_ids,
                         related_aids=tuple(a for _att, a in matched_attempts),
                     )
                 elif aid == final_aid and "kernel_binary_sha256" in row:
@@ -4345,6 +4358,7 @@ class TwoArmRunner:
                             instances_parent=instances_parent,
                             expected_ksha=expected_ksha,
                             dispatch_recorded_ids=dispatch_recorded_ids,
+                            existing_exposure_ids=existing_exposure_ids,
                             related_aids=tuple(valid_aids),
                         )
                     )
@@ -4390,6 +4404,7 @@ class TwoArmRunner:
                                 instances_parent=instances_parent,
                                 expected_ksha=expected_ksha,
                                 dispatch_recorded_ids=dispatch_recorded_ids,
+                                existing_exposure_ids=existing_exposure_ids,
                                 related_aids=m_att_aids,
                             )
                         )

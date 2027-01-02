@@ -11085,6 +11085,426 @@ with (
                 finally:
                     rb.VerifiedKernelHandle.close(h_o)
 
+    def test_r3_exhausted_enospc_missing_record_and_related_dispatched_attempt_resume(
+        self,
+    ) -> None:
+        """Exhausted zero-dispatch infra_failure row with backend_pid=None and no exposure resumes cleanly when kernel_attempt.json never committed (ENOSPC x3 -> 4th run writes exhausted row -> 5th run completes c2), while non-null backend_pid, exposure row, or tampered present record refuse; exhausted row whose earlier attempt dispatched and last attempt had zero dispatches also resumes cleanly via related_aids (plan2:LC-02a, plan2:P0-5, plan2:D-79)."""
+        import errno
+
+        rb = self.run_eval._active_rsia_backend()
+        root = self._make_owned_temp_base("rsia-r3-exhaust-")
+        task_repo, base_commit = _make_task_repo(root)
+        cfg_dir, hook_sha = _make_host_config_dir(root, self.sb)
+        agent_tok = root / "agent.tok"
+        agent_tok.write_text("unused\n", encoding="utf-8")
+        os.chmod(agent_tok, 0o600)
+        exp_ans = root / "expected" / "ans.txt"
+        exp_ans.parent.mkdir()
+        exp_ans.write_text("ok\n", encoding="utf-8")
+
+        bin_v1, sha_v1 = self._write_verified_kernel_stub(root / "bins" / "rsia-r3", salt="r3-exhaust")
+        subtask = self.runner.SubtaskSpec(
+            subtask_id="s1",
+            prompt="p1",
+            answer_file=Path("ans.txt"),
+            expected_answer_path=exp_ans,
+        )
+        upstream = _ScriptedUpstream([{"status": 200}] * 10)
+        self.addCleanup(upstream.close)
+
+        spec_c1 = self.runner.ArmRunSpec(
+            repo="repo-r3",
+            cluster_id="c1",
+            arm="No-Mem-Matched",
+            run_index=0,
+            repo_source=task_repo,
+            base_commit=base_commit,
+            subtasks=(subtask,),
+        )
+        spec_c2 = self.runner.ArmRunSpec(
+            repo="repo-r3",
+            cluster_id="c2",
+            arm="No-Mem-Matched",
+            run_index=0,
+            repo_source=task_repo,
+            base_commit=base_commit,
+            subtasks=(subtask,),
+        )
+
+        def _exec_ok(ctx: Any) -> Any:
+            self.assertEqual(_post_model_call(ctx.proxy_url, f"127.0.0.1:{upstream.port}"), 200)
+            (ctx.sandbox.worktree_dir / "ans.txt").write_text("ANSWER: ok\n", encoding="utf-8")
+            return self.runner.ExecutorSessionResult(transcript="ANSWER: ok\n", elapsed_ms=10)
+
+        with self._linux_exec_fd_seam(rb), mock.patch.object(rb, "REGISTERED_KERNEL_BINARY_SHA256", sha_v1):
+            # --- Test 1: ENOSPC x3 while writing kernel_attempt.json -> 4th run writes exhausted row -> 5th run completes c2 ---
+            reg_1 = "g0-r3-enospc3"
+            lb_repo_1, _, _ = _make_git_auth_repo(
+                root / "lb-enospc3", registration_id=reg_1, limit_total=10_045_000, part_main=500_000
+            )
+            lb_led_1 = root / "led-enospc3"
+            lb_led_1.mkdir(mode=0o700)
+            sdir_1 = lb_led_1 / "reports" / "gate0" / reg_1
+            hcfg_1 = self.dl.HardStopConfig(
+                budget_line="B-01",
+                registration_id=reg_1,
+                authorization_seq=1,
+                limit_total_usd_micros=10_045_000,
+                part_limits_usd_micros={"main": 500_000, "pilot": 4_000_000, "smoke": 2_000_000, "canary": 4_000_000},
+                dispatches_path=sdir_1 / "dispatches.jsonl",
+                inflight_log_path=sdir_1 / "inflight.jsonl",
+                ledger_root=lb_led_1,
+            )
+            eval_r1 = root / "eval-enospc3"
+            out_p1 = root / "out-enospc3" / "outcomes.jsonl"
+            man_p1 = root / "out-enospc3" / "manifest.json"
+            exp_p1 = root / "exp-enospc3.jsonl"
+
+            real_persist_rec = rb.persist_kernel_attempt_record
+
+            def _enospc_persist_rec(*args: Any, **kwargs: Any) -> Any:
+                def _enospc_write(_fd: int, _data: Any) -> int:
+                    raise OSError(errno.ENOSPC, "No space left on device")
+
+                with mock.patch.object(rb.os, "write", side_effect=_enospc_write):
+                    return real_persist_rec(*args, **kwargs)
+
+            with self.dl.HardStopDispatchLedger.initialize_new(hcfg_1) as led_1:
+                lb_sha_1 = _commit_marker_for_ledger(lb_repo_1, self.dl, led_1)
+
+                def _run_attempt_session(*, on_arm_complete: Any = None, exposure_path: Path | None = None) -> tuple[Any, int]:
+                    h = rb.verify_registered_kernel_binary_for_paid_entry(
+                        rsia_binary=bin_v1, expected_binary_sha256=sha_v1
+                    )
+                    try:
+                        pf = self.runner.make_loopback_test_proxy_factory(
+                            model_endpoint=f"http://127.0.0.1:{upstream.port}/v1/messages",
+                            network_allowlist=("127.0.0.1",),
+                            prices=_sample_prices(),
+                            profile_max_output_tokens=2000,
+                            ledger=led_1,
+                            repo_root=lb_repo_1,
+                            expected_main_commit=lb_sha_1,
+                            expected_model_version="syn-model-v1",
+                            allowed_request_body_keys=("model", "max_tokens"),
+                            allowed_request_headers=("content-type",),
+                            kernel_handle=h,
+                        )
+                        r = self.runner.TwoArmRunner(
+                            registration_id=reg_1,
+                            level="gate0",
+                            eval_root=eval_r1,
+                            outcomes_path=out_p1,
+                            transcript_manifest_path=man_p1,
+                            registration_repo_root=lb_repo_1,
+                            registration_commit=lb_sha_1,
+                            shared_host_config_dir=cfg_dir,
+                            expected_hook_config_sha256=hook_sha,
+                            proxy_factory=pf,
+                            kernel_handle=h,
+                            exposure_ledger_path=exposure_path,
+                            agent_token_source=agent_tok,
+                            budget_line="B-01",
+                            part="main",
+                            c_cap_usd_micros=500_000,
+                            price_snapshot=_sample_prices(),
+                            expected_model_version="syn-model-v1",
+                            executor_fn=_exec_ok,
+                            on_arm_complete=on_arm_complete,
+                            allow_resume=True,
+                        )
+                        summary = r.run_all([spec_c1, spec_c2])
+                        return summary, h.managed_launches
+                    finally:
+                        rb.VerifiedKernelHandle.close(h)
+
+                # Runs 1, 2, 3: ledger binding written, persist_kernel_attempt_record hits ENOSPC (attempts 0, 1, 2).
+                for _i in range(3):
+                    with mock.patch.object(
+                        rb, "persist_kernel_attempt_record", side_effect=_enospc_persist_rec
+                    ):
+                        with self.assertRaisesRegex(
+                            self.runner.PreDispatchCheckError, "No space left on device"
+                        ):
+                            _run_attempt_session(exposure_path=exp_p1)
+                self.assertEqual(upstream.call_count, 0)
+                self.assertFalse(out_p1.exists())
+                for att in range(3):
+                    aid_att = self.dl.derive_arm_run_id(
+                        registration_id=reg_1,
+                        cluster_id="c1",
+                        arm="No-Mem-Matched",
+                        candidate_id=None,
+                        run_index=0,
+                        attempt_no=att,
+                    )
+                    self.assertIsNotNone(led_1.kernel_attempt_binding(aid_att))
+                    self.assertFalse(
+                        (eval_r1 / reg_1 / "instances" / aid_att / rb.KERNEL_ATTEMPT_RECORD_NAME).exists()
+                    )
+
+                # Run 4: exhausts c1 (start_attempt=3 > max_infra_reruns=2), writes zero-cost infra_failure row with backend_pid=None, stops before c2.
+                s4, launches4 = _run_attempt_session(
+                    on_arm_complete=lambda _row: False, exposure_path=exp_p1
+                )
+                self.assertEqual(launches4, 0)
+                self.assertEqual(upstream.call_count, 0)
+                self.assertEqual(len(s4["outcomes"]), 1)
+                ex_row = s4["outcomes"][0]
+                ex_aid = ex_row["arm_run_id"]
+                self.assertEqual(ex_row["invalid_reason"], "infra_failure")
+                self.assertIsNone(ex_row["backend_pid"])
+                self.assertEqual(ex_row["cost_usd_micros"], 0)
+                self.assertEqual(ex_row["input_tokens"], 0)
+                self.assertEqual(ex_row["output_tokens"], 0)
+                self.assertFalse(
+                    (eval_r1 / reg_1 / "instances" / ex_aid / rb.KERNEL_ATTEMPT_RECORD_NAME).exists()
+                )
+
+                orig_out1 = out_p1.read_text(encoding="utf-8")
+                orig_man1 = man_p1.read_text(encoding="utf-8")
+
+                # Counterexample 1a: same exhausted row with non-null backend_pid while record is missing -> MUST REFUSE (manifest present AND deleted)!
+                bad_pid_row = dict(ex_row)
+                bad_pid_row["backend_pid"] = 42424
+                out_p1.write_text(json.dumps(bad_pid_row) + "\n", encoding="utf-8")
+                with self.assertRaisesRegex(
+                    self.runner.PreDispatchCheckError, "missing or invalid kernel digest record"
+                ):
+                    _run_attempt_session(exposure_path=exp_p1)
+                self.assertEqual(upstream.call_count, 0)
+                man_p1.unlink()
+                with self.assertRaisesRegex(
+                    self.runner.PreDispatchCheckError, "missing or invalid kernel digest record"
+                ):
+                    _run_attempt_session(exposure_path=exp_p1)
+                self.assertFalse(man_p1.exists())
+                self.assertEqual(upstream.call_count, 0)
+                out_p1.write_text(orig_out1, encoding="utf-8")
+                man_p1.write_text(orig_man1, encoding="utf-8")
+
+                # Counterexample 1b: same exhausted row (backend_pid=None, 0 dispatches) BUT exposure row exists for ex_aid while record missing -> MUST REFUSE!
+                exp_tamper_p = root / "exp-enospc3-tamper.jsonl"
+                self.runner.ExposureLedger(exp_tamper_p).record_before_launch(
+                    cluster_id="c1",
+                    registration_id=reg_1,
+                    level="gate0",
+                    arm="No-Mem-Matched",
+                    candidate_id=None,
+                    run_index=0,
+                    arm_run_id=ex_aid,
+                )
+                with self.assertRaisesRegex(
+                    self.runner.PreDispatchCheckError, "missing or invalid kernel digest record"
+                ):
+                    _run_attempt_session(exposure_path=exp_tamper_p)
+                self.assertEqual(upstream.call_count, 0)
+                man_p1.unlink()
+                with self.assertRaisesRegex(
+                    self.runner.PreDispatchCheckError, "missing or invalid kernel digest record"
+                ):
+                    _run_attempt_session(exposure_path=exp_tamper_p)
+                self.assertFalse(man_p1.exists())
+                self.assertEqual(upstream.call_count, 0)
+                man_p1.write_text(orig_man1, encoding="utf-8")
+
+                # Counterexample 1c: same row with non-infra invalid_reason ("") and backend_pid=None while record missing -> MUST REFUSE (kills dropping invalid_reason=="infra_failure")!
+                bad_reason_row = dict(ex_row)
+                bad_reason_row["invalid_reason"] = ""
+                bad_reason_row["y"] = 0
+                out_p1.write_text(json.dumps(bad_reason_row) + "\n", encoding="utf-8")
+                with self.assertRaisesRegex(
+                    self.runner.PreDispatchCheckError, "missing or invalid kernel digest record"
+                ):
+                    _run_attempt_session(exposure_path=exp_p1)
+                self.assertEqual(upstream.call_count, 0)
+                man_p1.unlink()
+                with self.assertRaisesRegex(
+                    self.runner.PreDispatchCheckError, "missing or invalid kernel digest record"
+                ):
+                    _run_attempt_session(exposure_path=exp_p1)
+                self.assertFalse(man_p1.exists())
+                self.assertEqual(upstream.call_count, 0)
+                out_p1.write_text(orig_out1, encoding="utf-8")
+                man_p1.write_text(orig_man1, encoding="utf-8")
+
+                # Counterexample 1d: if kernel_attempt.json IS present on disk for ex_aid but tampered -> MUST STILL REFUSE!
+                ex_rec_p = eval_r1 / reg_1 / "instances" / ex_aid / rb.KERNEL_ATTEMPT_RECORD_NAME
+                ex_rec_p.write_text(
+                    json.dumps(
+                        {
+                            "schema": rb.KERNEL_ATTEMPT_RECORD_SCHEMA,
+                            "arm_run_id": ex_aid,
+                            "kernel_binary_sha256": sha_v1,
+                            "ledger_instance_id": led_1.ledger_instance_id,
+                            "attempt_nonce": "f" * 64,
+                        },
+                        sort_keys=True,
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
+                try:
+                    with self.assertRaisesRegex(
+                        self.runner.PreDispatchCheckError, "missing or invalid kernel digest record"
+                    ):
+                        _run_attempt_session(exposure_path=exp_p1)
+                    self.assertEqual(upstream.call_count, 0)
+                finally:
+                    ex_rec_p.unlink(missing_ok=True)
+
+                # Run 5 (manifest present, stop after c1 check -> passes; then manifest deleted -> recovers manifest AND completes c2!).
+                s5a, launches5a = _run_attempt_session(
+                    on_arm_complete=lambda _row: False, exposure_path=exp_p1
+                )
+                self.assertEqual(launches5a, 0)
+                self.assertEqual(len(s5a["outcomes"]), 1)
+                man_p1.unlink()
+                s5b, launches5b = _run_attempt_session(exposure_path=exp_p1)
+                self.assertEqual(launches5b, 1)
+                self.assertEqual(upstream.call_count, 1)
+                self.assertEqual(len(s5b["outcomes"]), 2)
+                self.assertEqual(s5b["outcomes"][0]["invalid_reason"], "infra_failure")
+                self.assertIsNone(s5b["outcomes"][0]["y"])
+                self.assertEqual(s5b["outcomes"][1]["cluster_id"], "c2")
+                self.assertEqual(s5b["outcomes"][1]["y"], 1)
+                self.assertTrue(man_p1.is_file())
+
+            # --- Test 2: Earlier attempt dispatched (cost>0) + last attempt zero-dispatch exhausted row resumes cleanly (kills related_aids=() mutation!) ---
+            class _SimulatedProcessCrash(BaseException):
+                pass
+
+            reg_2 = "g0-r3-rel-disp"
+            lb_repo_2, _, _ = _make_git_auth_repo(
+                root / "lb-reldisp", registration_id=reg_2, limit_total=10_045_000, part_main=500_000
+            )
+            lb_led_2 = root / "led-reldisp"
+            lb_led_2.mkdir(mode=0o700)
+            sdir_2 = lb_led_2 / "reports" / "gate0" / reg_2
+            hcfg_2 = self.dl.HardStopConfig(
+                budget_line="B-01",
+                registration_id=reg_2,
+                authorization_seq=1,
+                limit_total_usd_micros=10_045_000,
+                part_limits_usd_micros={"main": 500_000, "pilot": 4_000_000, "smoke": 2_000_000, "canary": 4_000_000},
+                dispatches_path=sdir_2 / "dispatches.jsonl",
+                inflight_log_path=sdir_2 / "inflight.jsonl",
+                ledger_root=lb_led_2,
+            )
+            eval_r2 = root / "eval-reldisp"
+            out_p2 = root / "out-reldisp" / "outcomes.jsonl"
+            man_p2 = root / "out-reldisp" / "manifest.json"
+            calls_before_t2 = upstream.call_count
+
+            def _exec_dispatch_then_crash(ctx: Any) -> Any:
+                self.assertEqual(_post_model_call(ctx.proxy_url, f"127.0.0.1:{upstream.port}"), 200)
+                raise _SimulatedProcessCrash("crash after first dispatch before outcome")
+
+            def _exec_zero_dispatch_crash(_ctx: Any) -> Any:
+                raise _SimulatedProcessCrash("crash before any dispatch on final attempt")
+
+            with self.dl.HardStopDispatchLedger.initialize_new(hcfg_2) as led_2:
+                lb_sha_2 = _commit_marker_for_ledger(lb_repo_2, self.dl, led_2)
+
+                def _run_rel_session(
+                    *, exec_fn: Any, on_arm_complete: Any = None
+                ) -> tuple[Any, int, frozenset[str]]:
+                    h = rb.verify_registered_kernel_binary_for_paid_entry(
+                        rsia_binary=bin_v1, expected_binary_sha256=sha_v1
+                    )
+                    try:
+                        pf = self.runner.make_loopback_test_proxy_factory(
+                            model_endpoint=f"http://127.0.0.1:{upstream.port}/v1/messages",
+                            network_allowlist=("127.0.0.1",),
+                            prices=_sample_prices(),
+                            profile_max_output_tokens=2000,
+                            ledger=led_2,
+                            repo_root=lb_repo_2,
+                            expected_main_commit=lb_sha_2,
+                            expected_model_version="syn-model-v1",
+                            allowed_request_body_keys=("model", "max_tokens"),
+                            allowed_request_headers=("content-type",),
+                            kernel_handle=h,
+                        )
+                        r = self.runner.TwoArmRunner(
+                            registration_id=reg_2,
+                            level="gate0",
+                            eval_root=eval_r2,
+                            outcomes_path=out_p2,
+                            transcript_manifest_path=man_p2,
+                            registration_repo_root=lb_repo_2,
+                            registration_commit=lb_sha_2,
+                            shared_host_config_dir=cfg_dir,
+                            expected_hook_config_sha256=hook_sha,
+                            proxy_factory=pf,
+                            kernel_handle=h,
+                            agent_token_source=agent_tok,
+                            budget_line="B-01",
+                            part="main",
+                            c_cap_usd_micros=500_000,
+                            price_snapshot=_sample_prices(),
+                            expected_model_version="syn-model-v1",
+                            executor_fn=exec_fn,
+                            on_arm_complete=on_arm_complete,
+                            max_infra_reruns=1,
+                            allow_resume=True,
+                        )
+                        summary = r.run_all([spec_c1, spec_c2])
+                        return summary, h.managed_launches, frozenset(pf.recorded_arm_run_ids())
+                    finally:
+                        rb.VerifiedKernelHandle.close(h)
+
+                # Attempt 0: dispatches 1 call (cost > 0), then crashes before outcome row.
+                with self.assertRaises(_SimulatedProcessCrash):
+                    _run_rel_session(exec_fn=_exec_dispatch_then_crash)
+                self.assertEqual(upstream.call_count, calls_before_t2 + 1)
+
+                # Attempt 1 (last attempt): starts kernel (record written), makes 0 dispatches, then crashes.
+                with self.assertRaises(_SimulatedProcessCrash):
+                    _run_rel_session(exec_fn=_exec_zero_dispatch_crash)
+                self.assertEqual(upstream.call_count, calls_before_t2 + 1)
+
+                # Resume 1: writes exhausted infra_failure row for c1 (arm_run_id=attempt 1, 0 dispatches on attempt 1, cost>0 from attempt 0!).
+                sr1, _, rec_aids_1 = _run_rel_session(
+                    exec_fn=_exec_ok, on_arm_complete=lambda _row: False
+                )
+                self.assertEqual(len(sr1["outcomes"]), 1)
+                rel_row = sr1["outcomes"][0]
+                rel_last_aid = rel_row["arm_run_id"]
+                rel_first_aid = self.dl.derive_arm_run_id(
+                    registration_id=reg_2,
+                    cluster_id="c1",
+                    arm="No-Mem-Matched",
+                    candidate_id=None,
+                    run_index=0,
+                    attempt_no=0,
+                )
+                self.assertNotEqual(rel_last_aid, rel_first_aid)
+                self.assertEqual(rel_row["invalid_reason"], "infra_failure")
+                self.assertIsNone(rel_row["backend_pid"])
+                self.assertGreater(rel_row["cost_usd_micros"], 0)
+                self.assertIn(rel_first_aid, rec_aids_1)
+                self.assertNotIn(rel_last_aid, rec_aids_1)
+
+                # Resume 2a (manifest present -> exercises existing_rows preflight related_aids) passes!
+                sr2a, launches_r2a, _ = _run_rel_session(
+                    exec_fn=_exec_ok, on_arm_complete=lambda _row: False
+                )
+                self.assertEqual(launches_r2a, 0)
+                self.assertEqual(len(sr2a["outcomes"]), 1)
+
+                # Resume 2b (manifest deleted -> exercises _recover_missing_manifest_entries related_aids AND completes c2!) passes!
+                man_p2.unlink()
+                sr2b, launches_r2b, _ = _run_rel_session(exec_fn=_exec_ok)
+                self.assertEqual(launches_r2b, 1)
+                self.assertEqual(upstream.call_count, calls_before_t2 + 2)
+                self.assertEqual(len(sr2b["outcomes"]), 2)
+                self.assertEqual(sr2b["outcomes"][0]["invalid_reason"], "infra_failure")
+                self.assertGreater(sr2b["outcomes"][0]["cost_usd_micros"], 0)
+                self.assertEqual(sr2b["outcomes"][1]["cluster_id"], "c2")
+                self.assertEqual(sr2b["outcomes"][1]["y"], 1)
+                self.assertTrue(man_p2.is_file())
+
     def test_zzz_real_host_fixed_roots_untouched_after_suite(self) -> None:
         """Test (k): real /var/lib/rsia-eval-ledger, /var/lib/rsia-eval-ledger-init, and /var/tmp/rsia-eval-root/ledger existence matches pre-suite snapshot."""
         after = {p: os.path.lexists(p) for p in self._REAL_HOST_GUARDED_PATHS}
