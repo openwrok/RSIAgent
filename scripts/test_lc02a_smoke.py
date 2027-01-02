@@ -2496,12 +2496,19 @@ class Lc02aLoopbackSmokeTests(unittest.TestCase):
                 with self.assertRaises(rsia_backend.PaidKernelIdentityError):
                     rsia_backend.require_registered_kernel_binary_for_paid_entry(built_info)
 
-                # Paid entry MUST STILL refuse built_from_tag even when a non-empty registered digest is configured.
-                with self.assertRaises(rsia_backend.PaidKernelIdentityError) as ctx_bft:
-                    rsia_backend.require_registered_kernel_binary_for_paid_entry(
+                # Caller override parameter registered_binary_sha256 MUST NOT be accepted on paid entry APIs.
+                with self.assertRaises(TypeError):
+                    rsia_backend.require_registered_kernel_binary_for_paid_entry(  # type: ignore[call-arg]
                         built_info,
                         registered_binary_sha256=tag_build.binary_sha256,
                     )
+
+                # Paid entry MUST STILL refuse built_from_tag even when module constant REGISTERED_KERNEL_BINARY_SHA256 is set.
+                with mock.patch.object(
+                    rsia_backend, "REGISTERED_KERNEL_BINARY_SHA256", tag_build.binary_sha256
+                ):
+                    with self.assertRaises(rsia_backend.PaidKernelIdentityError) as ctx_bft:
+                        rsia_backend.require_registered_kernel_binary_for_paid_entry(built_info)
                 self.assertIn("built_from_tag", str(ctx_bft.exception))
                 self.assertIn("registered_digest", str(ctx_bft.exception))
 
@@ -2516,34 +2523,34 @@ class Lc02aLoopbackSmokeTests(unittest.TestCase):
                 self.assertEqual(reg_info["backend_identity"], "registered_digest")
                 self.assertTrue(reg_info["matches_v1_0_1_kernel_tag"])
                 self.assertTrue(reg_info["paid_entry_eligible"])
-                self.assertEqual(
-                    rsia_backend.require_registered_kernel_binary_for_paid_entry(
-                        reg_info, registered_binary_sha256=tag_build.binary_sha256
-                    ),
-                    tag_build.binary_sha256,
-                )
+                with mock.patch.object(
+                    rsia_backend, "REGISTERED_KERNEL_BINARY_SHA256", tag_build.binary_sha256
+                ):
+                    self.assertEqual(
+                        rsia_backend.require_registered_kernel_binary_for_paid_entry(reg_info),
+                        tag_build.binary_sha256,
+                    )
                 with self.assertRaises(rsia_backend.PaidKernelIdentityError) as ctx_empty_reg:
                     rsia_backend.require_registered_kernel_binary_for_paid_entry(reg_info)
                 self.assertIn("REGISTERED_KERNEL_BINARY_SHA256 is empty", str(ctx_empty_reg.exception))
 
                 # Tampered or missing fields in backend_binary_info must also be refused by paid entry.
-                for field_k, bad_v in (
-                    ("paid_entry_eligible", False),
-                    ("git_sha_matches", False),
-                    ("schema_digests_match", False),
-                    ("binary_sha256_matches_registered", False),
-                    ("binary_sha256", "0" * 64),
+                with mock.patch.object(
+                    rsia_backend, "REGISTERED_KERNEL_BINARY_SHA256", tag_build.binary_sha256
                 ):
-                    with self.subTest(paid_tamper=field_k):
-                        tampered = {**reg_info, field_k: bad_v}
-                        with self.assertRaises(rsia_backend.PaidKernelIdentityError):
-                            rsia_backend.require_registered_kernel_binary_for_paid_entry(
-                                tampered, registered_binary_sha256=tag_build.binary_sha256
-                            )
-                with self.assertRaises(rsia_backend.PaidKernelIdentityError):
-                    rsia_backend.require_registered_kernel_binary_for_paid_entry(
-                        None, registered_binary_sha256=tag_build.binary_sha256
-                    )
+                    for field_k, bad_v in (
+                        ("paid_entry_eligible", False),
+                        ("git_sha_matches", False),
+                        ("schema_digests_match", False),
+                        ("binary_sha256_matches_registered", False),
+                        ("binary_sha256", "0" * 64),
+                    ):
+                        with self.subTest(paid_tamper=field_k):
+                            tampered = {**reg_info, field_k: bad_v}
+                            with self.assertRaises(rsia_backend.PaidKernelIdentityError):
+                                rsia_backend.require_registered_kernel_binary_for_paid_entry(tampered)
+                    with self.assertRaises(rsia_backend.PaidKernelIdentityError):
+                        rsia_backend.require_registered_kernel_binary_for_paid_entry(None)
 
     def test_built_from_tag_lc02a_complete_cross_mismatches_and_no_external_proof(self) -> None:
         """lc02a_complete accepts built_from_tag; no external proof or cache flag is accepted; disk tamper and cross-mismatches fail."""

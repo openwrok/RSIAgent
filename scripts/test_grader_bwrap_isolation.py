@@ -744,103 +744,266 @@ class GraderBwrapIsolationOfflineTests(unittest.TestCase):
                 )
             ]
 
-        common_kw: dict[str, Any] = {
-            "level": "gate0",
-            "eval_root": eval_root,
-            "outcomes_path": outcomes_path,
-            "transcript_manifest_path": manifest_path,
-            "registration_repo_root": reg_repo,
-            "registration_commit": reg_commit,
-            "shared_host_config_dir": host_cfg_dir,
-            "expected_hook_config_sha256": hook_sha,
-            "proxy_factory": lambda _bound: _FakeNonLoopbackProxy(),
-            "arm_loopback_port": 19090,
-            "agent_token_source": agent_tok,
-            "budget_line": "B-01",
-            "part": "main",
-            "c_cap_usd_micros": 10_000_000,
-            "price_snapshot": price_snap,
-            "expected_model_version": "model-v1",
-            "bwrap_executor_argv": ("/usr/bin/true",),
+        import contextlib, ctypes, fcntl, hashlib, stat
+
+        rb = self.runner._active_rsia_backend()
+        mig_dir = ROOT / "crates" / "evo-storage" / "migrations"
+        real_digests = {
+            m: hashlib.sha256((mig_dir / m).read_bytes()).hexdigest()
+            for m in sorted(rb.REQUIRED_KERNEL_SCHEMA_MIGRATIONS)
         }
-
-        # 1) require_bwrap_isolation=True enables grader bwrap isolation by default.
-        runner_on = self.runner.TwoArmRunner(
-            registration_id="g0-gbw-1",
-            require_bwrap_isolation=True,
-            **common_kw,
+        stub_health_json = json.dumps(
+            {
+                "version": "0.2.0",
+                "git_sha": rb.REQUIRED_KERNEL_COMMIT_SHA,
+                "schema_digests": real_digests,
+                "guarantee_tier": "default_local_single_tenant",
+                "bank_epoch_id": None,
+            },
+            separators=(",", ":"),
         )
-        self.assertTrue(runner_on._grader_isolation_enabled)
-        # Non-loopback interlock MUST allow plan with test_command when grader bwrap is enabled.
-        runner_on._check_non_loopback_interlock(_FakeNonLoopbackProxy(), plan_has_test_command=True)
-
-        # 2) Explicitly setting require_grader_bwrap_isolation=False still trips non-loopback interlock!
-        runner_off = self.runner.TwoArmRunner(
-            registration_id="g0-gbw-2",
-            require_bwrap_isolation=True,
-            require_grader_bwrap_isolation=False,
-            **common_kw,
+        c_esc = lambda s: s.replace("\\", "\\\\").replace('"', '\\"')
+        stub_c = root / "rsia_gbw_stub.c"
+        stub_bin = root / "rsia-gbw-stub"
+        stub_c.write_text(
+            "#define _POSIX_C_SOURCE 200809L\n"
+            "#include <arpa/inet.h>\n"
+            "#include <ctype.h>\n"
+            "#include <errno.h>\n"
+            "#include <fcntl.h>\n"
+            "#include <netinet/in.h>\n"
+            "#include <signal.h>\n"
+            "#include <stdio.h>\n"
+            "#include <stdlib.h>\n"
+            "#include <string.h>\n"
+            "#include <sys/socket.h>\n"
+            "#include <unistd.h>\n"
+            "static volatile sig_atomic_t g_stop = 0;\n"
+            "static void on_sig(int s) { (void)s; g_stop = 1; }\n"
+            "static void send_json(int fd, const char *st, const char *body) {\n"
+            "  char hdr[512];\n"
+            "  size_t blen = strlen(body);\n"
+            '  int n = snprintf(hdr, sizeof(hdr), "HTTP/1.1 %s\\r\\nContent-Type: application/json\\r\\nContent-Length: %zu\\r\\nConnection: close\\r\\n\\r\\n", st, blen);\n'
+            "  if (n > 0) { ssize_t _w1 = write(fd, hdr, (size_t)n); (void)_w1; }\n"
+            "  ssize_t _w2 = write(fd, body, blen); (void)_w2;\n"
+            "}\n"
+            "static int check_auth(const char *req, const char *tok) {\n"
+            "  char want[256];\n"
+            '  snprintf(want, sizeof(want), "Bearer %s", tok);\n'
+            "  const char *p = req;\n"
+            '  while ((p = strstr(p, "\\r\\n")) != NULL) {\n'
+            "    p += 2;\n"
+            "    if (p[0] == '\\r' && p[1] == '\\n') break;\n"
+            "    const char *col = strchr(p, ':');\n"
+            '    const char *eol = strstr(p, "\\r\\n");\n'
+            "    if (!col || !eol || col > eol) continue;\n"
+            "    if ((size_t)(col - p) == 13) {\n"
+            "      char k[14];\n"
+            "      for (int i = 0; i < 13; i++) k[i] = (char)tolower((unsigned char)p[i]);\n"
+            "      k[13] = '\\0';\n"
+            '      if (strcmp(k, "authorization") == 0) {\n'
+            "        const char *v = col + 1;\n"
+            "        while (v < eol && (*v == ' ' || *v == '\\t')) v++;\n"
+            "        return ((size_t)(eol - v) == strlen(want) && memcmp(v, want, strlen(want)) == 0);\n"
+            "      }\n"
+            "    }\n"
+            "  }\n"
+            "  return 0;\n"
+            "}\n"
+            "int main(int argc, char **argv) {\n"
+            '  if (argc >= 2 && strcmp(argv[1], "--version") == 0) { puts("rsia 0.2.0"); return 0; }\n'
+            '  if (argc >= 2 && strcmp(argv[1], "mcp") == 0) {\n'
+            "    char line[4096];\n"
+            "    while (fgets(line, sizeof(line), stdin)) {\n"
+            '      if (strstr(line, "\\"initialize\\"")) { puts("{\\"jsonrpc\\":\\"2.0\\",\\"id\\":1,\\"result\\":{\\"protocolVersion\\":\\"2025-06-18\\",\\"capabilities\\":{},\\"serverInfo\\":{\\"name\\":\\"rsia\\",\\"version\\":\\"0.2.0\\"}}}"); fflush(stdout); }\n'
+            '      else if (strstr(line, "\\"tools/list\\"")) { puts("{\\"jsonrpc\\":\\"2.0\\",\\"id\\":2,\\"result\\":{\\"tools\\":[{\\"name\\":\\"evo_prepare\\"}]}}"); fflush(stdout); }\n'
+            "    }\n"
+            "    return 0;\n"
+            "  }\n"
+            '  if (argc >= 2 && strcmp(argv[1], "serve") == 0) {\n'
+            "    int port = 0;\n"
+            "    const char *dbp = NULL;\n"
+            "    for (int i = 2; i + 1 < argc; i++) {\n"
+            '      if (strcmp(argv[i], "--bind") == 0) { const char *c = strrchr(argv[i+1], \':\'); if (c) port = atoi(c + 1); }\n'
+            '      if (strcmp(argv[i], "--data") == 0) { dbp = argv[i+1]; }\n'
+            "    }\n"
+            "    if (dbp) { int df = open(dbp, O_CREAT | O_WRONLY, 0600); if (df >= 0) close(df); }\n"
+            "    struct sigaction sa; memset(&sa, 0, sizeof(sa)); sa.sa_handler = on_sig; sigaction(SIGTERM, &sa, NULL);\n"
+            '    const char *tok = getenv("RSIA_HTTP_TOKEN"); if (!tok) tok = "";\n'
+            "    int sfd = socket(AF_INET, SOCK_STREAM, 0);\n"
+            "    int one = 1; setsockopt(sfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));\n"
+            "    struct sockaddr_in addr; memset(&addr, 0, sizeof(addr));\n"
+            "    addr.sin_family = AF_INET; addr.sin_port = htons((uint16_t)port); addr.sin_addr.s_addr = htonl(0x7f000001u);\n"
+            "    if (bind(sfd, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(sfd, 16) != 0) return 3;\n"
+            "    while (!g_stop) {\n"
+            "      int cfd = accept(sfd, NULL, NULL);\n"
+            "      if (cfd < 0) { if (errno == EINTR) continue; break; }\n"
+            "      char req[8192]; ssize_t n = read(cfd, req, sizeof(req) - 1);\n"
+            "      if (n > 0) {\n"
+            "        req[n] = '\\0'; char m[16] = {0}, path[256] = {0}; sscanf(req, \"%15s %255s\", m, path);\n"
+            '        if (strcmp(path, "/healthz") == 0) send_json(cfd, "200 OK", "{\\"ok\\":true}");\n'
+            '        else if (!check_auth(req, tok)) send_json(cfd, "401 Unauthorized", "{\\"error\\":\\"unauthorized\\"}");\n'
+            f'        else if (strcmp(path, "/v1/health") == 0) send_json(cfd, "200 OK", "{c_esc(stub_health_json)}");\n'
+            '        else send_json(cfd, "404 Not Found", "{\\"error\\":\\"not_found\\"}");\n'
+            "      }\n"
+            "      shutdown(cfd, SHUT_WR);\n"
+            "      close(cfd);\n"
+            "    }\n"
+            "    close(sfd); return 0;\n"
+            "  }\n"
+            "  return 2;\n"
+            "}\n",
+            encoding="utf-8",
         )
-        self.assertFalse(runner_off._grader_isolation_enabled)
-        with self.assertRaisesRegex(self.runner.PreDispatchCheckError, "grader"):
-            runner_off._check_non_loopback_interlock(
-                _FakeNonLoopbackProxy(), plan_has_test_command=True
+        subprocess.run(["cc", "-O1", "-Wall", "-Wextra", "-o", str(stub_bin), str(stub_c)], check=True)
+        os.chmod(stub_bin, 0o755)
+        stub_sha = rb.sha256_file(stub_bin)
+
+        @contextlib.contextmanager
+        def _linux_seam() -> Any:
+            if sys.platform.startswith("linux"):
+                yield
+                return
+            lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+            lib.proc_pidpath.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32]
+            lib.proc_pidpath.restype = ctypes.c_int
+
+            def _mac_spawn(exec_fd: int, argv_tail: Any, *, env: Any, stdin: Any = subprocess.DEVNULL, stdout: Any = None, stderr: Any = None) -> subprocess.Popen[bytes]:
+                fd_st = os.fstat(exec_fd)
+                if not stat.S_ISREG(fd_st.st_mode) or fd_st.st_uid != os.geteuid() or stat.S_IMODE(fd_st.st_mode) != 0o500:
+                    raise rb.PaidKernelIdentityError("invalid staged fd")
+                p_bytes = fcntl.fcntl(exec_fd, 50, b"\x00" * 1024).split(b"\x00", 1)[0]
+                return subprocess.Popen(["rsia", *argv_tail], executable=p_bytes.decode("utf-8"), stdin=stdin, stdout=stdout, stderr=stderr, env=dict(env))
+
+            def _mac_stat_exe(pid: int) -> tuple[int, int]:
+                buf = ctypes.create_string_buffer(4096)
+                if lib.proc_pidpath(int(pid), buf, 4096) <= 0:
+                    raise FileNotFoundError(f"pid {pid} gone")
+                st = os.stat(buf.value.decode("utf-8"))
+                return int(st.st_dev), int(st.st_ino)
+
+            with (
+                mock.patch.object(sys, "platform", "linux"),
+                mock.patch.object(rb, "_spawn_from_exec_fd", _mac_spawn),
+                mock.patch.object(rb, "_stat_proc_pid_exe", _mac_stat_exe),
+            ):
+                yield
+
+        with _linux_seam(), mock.patch.object(rb, "REGISTERED_KERNEL_BINARY_SHA256", stub_sha):
+            gbw_handle = rb.verify_registered_kernel_binary_for_paid_entry(
+                rsia_binary=stub_bin, expected_binary_sha256=stub_sha
             )
+            try:
+                common_kw: dict[str, Any] = {
+                    "level": "gate0",
+                    "eval_root": eval_root,
+                    "outcomes_path": outcomes_path,
+                    "transcript_manifest_path": manifest_path,
+                    "registration_repo_root": reg_repo,
+                    "registration_commit": reg_commit,
+                    "shared_host_config_dir": host_cfg_dir,
+                    "expected_hook_config_sha256": hook_sha,
+                    "proxy_factory": lambda _bound: _FakeNonLoopbackProxy(),
+                    "kernel_handle": gbw_handle,
+                    "agent_token_source": agent_tok,
+                    "budget_line": "B-01",
+                    "part": "main",
+                    "c_cap_usd_micros": 10_000_000,
+                    "price_snapshot": price_snap,
+                    "expected_model_version": "model-v1",
+                    "bwrap_executor_argv": ("/usr/bin/true",),
+                }
 
-        # 3) Running TwoArmRunner with require_grader_bwrap_isolation=True passes use_bwrap=True
-        #    and every forbidden path (eval_root, outcomes_path, shared_host_config_dir, ledger,
-        #    and BOTH hidden_a and hidden_b across the entire plan) to grade_worktree_copy!
-        grade_kwargs_log: list[dict[str, Any]] = []
-        fake_env_rec = self.bi.BwrapEnvironmentRecord(
-            schema=self.bi.BWRAP_ENV_RECORD_SCHEMA,
-            bwrap_path="/usr/bin/bwrap",
-            bwrap_version="bubblewrap 0.9.0",
-            bwrap_sha256="c" * 64,
-            platform="linux",
-            self_check_ok=True,
-        )
+                # 1) require_bwrap_isolation=True enables grader bwrap isolation by default.
+                runner_on = self.runner.TwoArmRunner(
+                    registration_id="g0-gbw-1",
+                    require_bwrap_isolation=True,
+                    **common_kw,
+                )
+                self.assertTrue(runner_on._grader_isolation_enabled)
+                # Non-loopback interlock MUST allow plan with test_command when grader bwrap is enabled AND handle child is live.
+                gbw_handle.start_arm_attempt(
+                    arm_run_id="gbw-il-check",
+                    instance_dir=root / "gbw-il-inst" / "gbw-il-check",
+                    arm="No-Mem-Matched",
+                    namespace="ns-gbw-il",
+                    actor="arm-gbw-il",
+                )
+                runner_on._check_non_loopback_interlock(_FakeNonLoopbackProxy(), plan_has_test_command=True)
+                gbw_handle.stop_arm_attempt()
 
-        def _capture_grade(**kwargs: Any) -> Any:
-            grade_kwargs_log.append(dict(kwargs))
-            return self.grader.GradeOutcome(passed=True, returncode=0, duration_ms=11)
+                # 2) Explicitly setting require_grader_bwrap_isolation=False still trips non-loopback interlock!
+                runner_off = self.runner.TwoArmRunner(
+                    registration_id="g0-gbw-2",
+                    require_bwrap_isolation=True,
+                    require_grader_bwrap_isolation=False,
+                    **common_kw,
+                )
+                self.assertFalse(runner_off._grader_isolation_enabled)
+                with self.assertRaisesRegex(self.runner.PreDispatchCheckError, "grader"):
+                    runner_off._check_non_loopback_interlock(
+                        _FakeNonLoopbackProxy(), plan_has_test_command=True
+                    )
 
-        fake_raw = self.bi.BwrapRunResult(
-            returncode=0,
-            stdout=b"done\n",
-            stderr=b"",
-            duration_ms=25,
-            bwrap_env=fake_env_rec,
-        )
+                # 3) Running TwoArmRunner with require_grader_bwrap_isolation=True passes use_bwrap=True
+                #    and every forbidden path (eval_root, outcomes_path, shared_host_config_dir, ledger,
+                #    stage_dir, and BOTH hidden_a and hidden_b across the entire plan) to grade_worktree_copy!
+                grade_kwargs_log: list[dict[str, Any]] = []
+                fake_env_rec = self.bi.BwrapEnvironmentRecord(
+                    schema=self.bi.BWRAP_ENV_RECORD_SCHEMA,
+                    bwrap_path="/usr/bin/bwrap",
+                    bwrap_version="bubblewrap 0.9.0",
+                    bwrap_sha256="c" * 64,
+                    platform="linux",
+                    self_check_ok=True,
+                )
 
-        with (
-            mock.patch.object(self.runner.bwrap_mod, "self_check_bwrap", return_value=fake_env_rec) as m_sc,
-            mock.patch.object(
-                self.runner.bwrap_mod,
-                "run_in_bwrap_sandbox",
-                return_value=fake_raw,
-            ) as m_sess_bwrap,
-            mock.patch.object(self.runner.grader_mod, "grade_worktree_copy", side_effect=_capture_grade),
-        ):
-            summary = runner_on.run_all(_make_plan())
+                def _capture_grade(**kwargs: Any) -> Any:
+                    grade_kwargs_log.append(dict(kwargs))
+                    return self.grader.GradeOutcome(passed=True, returncode=0, duration_ms=11)
 
-        self.assertIsNone(summary["result"])
-        self.assertIsNone(summary["stopped_reason"])
-        self.assertEqual(len(summary["outcomes"]), 1)
-        self.assertEqual(summary["outcomes"][0]["y"], 1)
-        self.assertGreaterEqual(m_sc.call_count, 1)
-        self.assertEqual(m_sess_bwrap.call_count, 2)
-        self.assertEqual(len(grade_kwargs_log), 2)
-        for gk in grade_kwargs_log:
-            self.assertTrue(gk["use_bwrap"])
-            forb = set(gk["bwrap_forbidden_paths"])
-            self.assertIn(eval_root, forb)
-            self.assertIn(outcomes_path, forb)
-            self.assertIn(outcomes_path.parent, forb)
-            self.assertIn(host_cfg_dir, forb)
-            self.assertIn(hidden_a, forb)
-            self.assertIn(hidden_b, forb)
-            self.assertIn(root / "ledger" / "dispatches.jsonl", forb)
-            self.assertIn(agent_tok, forb)
+                fake_raw = self.bi.BwrapRunResult(
+                    returncode=0,
+                    stdout=b"done\n",
+                    stderr=b"",
+                    duration_ms=25,
+                    bwrap_env=fake_env_rec,
+                )
+
+                with (
+                    mock.patch.object(self.runner.bwrap_mod, "self_check_bwrap", return_value=fake_env_rec) as m_sc,
+                    mock.patch.object(
+                        self.runner.bwrap_mod,
+                        "run_in_bwrap_sandbox",
+                        return_value=fake_raw,
+                    ) as m_sess_bwrap,
+                    mock.patch.object(self.runner.grader_mod, "grade_worktree_copy", side_effect=_capture_grade),
+                ):
+                    summary = runner_on.run_all(_make_plan())
+
+                self.assertIsNone(summary["result"])
+                self.assertIsNone(summary["stopped_reason"])
+                self.assertEqual(len(summary["outcomes"]), 1)
+                self.assertEqual(summary["outcomes"][0]["y"], 1)
+                self.assertEqual(summary["outcomes"][0]["kernel_binary_sha256"], stub_sha)
+                self.assertEqual(summary["backend_identity"], "registered_digest")
+                self.assertGreaterEqual(m_sc.call_count, 1)
+                self.assertEqual(m_sess_bwrap.call_count, 2)
+                self.assertEqual(len(grade_kwargs_log), 2)
+                for gk in grade_kwargs_log:
+                    self.assertTrue(gk["use_bwrap"])
+                    forb = set(gk["bwrap_forbidden_paths"])
+                    self.assertIn(eval_root, forb)
+                    self.assertIn(outcomes_path, forb)
+                    self.assertIn(outcomes_path.parent, forb)
+                    self.assertIn(host_cfg_dir, forb)
+                    self.assertIn(hidden_a, forb)
+                    self.assertIn(hidden_b, forb)
+                    self.assertIn(root / "ledger" / "dispatches.jsonl", forb)
+                    self.assertIn(agent_tok, forb)
+                    self.assertIn(gbw_handle.stage_dir, forb)
+            finally:
+                gbw_handle.close()
 
         # 4) require_bwrap_isolation=False + require_grader_bwrap_isolation=True STILL runs self_check_bwrap
         #    and passes use_bwrap=True to grade_worktree_copy!

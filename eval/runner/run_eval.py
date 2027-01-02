@@ -417,6 +417,11 @@ def build_hard_stop_config_from_run_config(
         )
 
     is_loopback = _is_loopback_model_endpoint(cfg.get("model_endpoint"))
+    if (not is_loopback) and ("arm_loopback_port" in cfg):
+        raise runner_mod.PreDispatchCheckError(
+            "non-loopback run configuration must not specify 'arm_loopback_port'; "
+            "kernel backend and surrogate ports are managed internally by VerifiedKernelHandle"
+        )
     fixed_eval_root, ledger_root, dispatches_path, inflight_log_path = (
         derive_fixed_ledger_paths(budget_line, registration_id, is_loopback=is_loopback)
     )
@@ -736,16 +741,29 @@ def run_production_evaluation(
             raise runner_mod.PreDispatchCheckError(
                 "non-loopback production runs require pinned bwrap_executor_argv"
             )
+        if arm_loopback_port is not None:
+            raise runner_mod.PreDispatchCheckError(
+                "non-loopback production runs must not specify arm_loopback_port"
+            )
     _validate_eval_root_for_endpoint(eval_root=eval_root, is_loopback=is_loopback)
 
     kernel_handle: Any | None = None
     if not is_loopback:
         rb_mod = _active_rsia_backend()
+        stage_forbidden_roots: list[Path] = [
+            Path(eval_root),
+            Path(shared_host_config_dir),
+            Path(repo_root),
+            *(Path(p) for p in bwrap_extra_ro_paths),
+        ]
+        if bwrap_executor_argv:
+            stage_forbidden_roots.append(Path(bwrap_executor_argv[0]))
         try:
             kernel_handle = rb_mod.verify_registered_kernel_binary_for_paid_entry(
                 rsia_binary=rsia_binary,
                 expected_binary_sha256=rsia_binary_sha256,
                 backend_binary_info=backend_binary_info,
+                forbidden_roots=tuple(stage_forbidden_roots),
             )
         except rb_mod.PaidKernelIdentityError as exc:
             raise runner_mod.PreDispatchCheckError(str(exc)) from exc
