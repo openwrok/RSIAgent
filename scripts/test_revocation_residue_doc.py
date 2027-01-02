@@ -8,6 +8,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 HEADING = "## What a revocation leaves behind"
 SCRUB_HEADING = "## Physical erasure boundary of `rsia restore-scrub`"
+ARCHIVE_BACKUP_HEADING = "## Fresh backup after service-run archiving"
 
 # Each paragraph and every name it puts in backticks.
 TABLES = {
@@ -94,6 +95,8 @@ class RevocationResidueDoc(unittest.TestCase):
         doc = (ROOT / "docs/operations.md").read_text(encoding="utf-8")
         self.section = section(doc, HEADING)
         self.scrub_section = section(doc, SCRUB_HEADING)
+        self.archive_backup_section = section(doc, ARCHIVE_BACKUP_HEADING)
+        self.known_limits = (ROOT / "docs/known-limits.md").read_text(encoding="utf-8")
 
     def test_each_paragraph_names_its_tables_and_columns_and_no_others(self):
         want = {
@@ -169,6 +172,7 @@ class RevocationResidueDoc(unittest.TestCase):
         self.assertIn("`--scrub-timeout <seconds>`", text)
         self.assertIn("rsia restore-scrub --data-dir <restored-dir> --trusted-revocations-db <trusted-anchor-db>", text)
         self.assertIn("`.dest.restore-*`", text)
+        self.assertIn("older intermediate build that includes migration `0010`", text)
 
         known_limits = " ".join((ROOT / "docs/known-limits.md").read_text(encoding="utf-8").split())
         self.assertIn("including restores with zero new revocations", known_limits)
@@ -181,6 +185,26 @@ class RevocationResidueDoc(unittest.TestCase):
             "rsia restore-scrub --data-dir <restored-dir> --trusted-revocations-db <trusted-anchor-db>",
             known_limits,
         )
+
+    def test_fresh_backup_after_service_run_archiving_is_documented(self):
+        ops = " ".join(self.archive_backup_section.split())
+        limits = " ".join(self.known_limits.split())
+        for text in (ops, limits):
+            self.assertNotIn("cleanup or", text.lower())
+            self.assertIn("`rsia.service_run_archive.v1`", text)
+            self.assertIn(
+                "passing `run_archive_after_days` to `memory.cleanup.run` still returns HTTP 400 `management_operation_not_wired`, so no command currently produces `rsia.service_run_archive.v1` records",
+                text,
+            )
+            self.assertIn(
+                "in any namespace that has a revocation watermark in the backup, if any service run was archived after the backup",
+                text,
+            )
+            self.assertIn(
+                "namespaces without a watermark in the backup are outside this check",
+                text,
+            )
+            self.assertIn("fresh backup", text.lower())
 
     def test_a_lost_or_foreign_name_is_seen(self):
         for old, new in [
