@@ -3262,7 +3262,7 @@ async fn oversized_budget_call_ref_with_unredacted_request_fails_closed_for_dire
         run_ids: &[&str],
         call_id: &str,
         source_ids: &[String],
-        sentinel: &str,
+        sentinel: Option<&str>,
     ) -> (FormalHarness, String) {
         let h = FormalHarness::new(name).await;
         for id in run_ids {
@@ -3305,13 +3305,13 @@ async fn oversized_budget_call_ref_with_unredacted_request_fails_closed_for_dire
                     dispatch_group_id: format!("grp-{name}"),
                     stage: BudgetStage::TaskExecution,
                     actual_input_digest: d(&format!("in-{name}")),
-                    request_artifact: Some(
+                    request_artifact: sentinel.map(|text| {
                         BudgetArtifact::from_serializable(
                             "rsia.formal_task_request.v1",
-                            &json!({"prompt": sentinel}),
+                            &json!({"prompt": text}),
                         )
-                        .unwrap(),
-                    ),
+                        .unwrap()
+                    }),
                     max_cost_micros: 50,
                     lease_token: format!("lease-{name}"),
                     lease_until: 10_000,
@@ -3348,15 +3348,19 @@ async fn oversized_budget_call_ref_with_unredacted_request_fails_closed_for_dire
     }
 
     // (i) Direct source revocation: ref has edge directly to S-over-direct and
-    //     names S-over-direct; request_artifact is unredacted -> must fail closed
-    //     at the frontier node (`blocked_unknown_scope:budget_call_ref_binding`).
+    //     names S-over-direct; request_artifact is an unredacted formal task
+    //     request. `__budget_scan` marks the job `Failed` with
+    //     `unreadable_budget_call_ref:rsia.formal_task_request.v1`, frontier
+    //     traversal records the `__oversized_budget_ref` sentinel for `ref_id`,
+    //     and the already-failed job preserves that earlier `last_error`
+    //     without appending duplicate `blocked_unknown_scope` events.
     {
         let (h, ref_id) = setup_oversized_ref(
             "over-direct",
             &["S-over-direct"],
             "call-over-direct",
             &["S-over-direct".into()],
-            "SENTINEL_OVER_DIRECT_REQ",
+            Some("SENTINEL_OVER_DIRECT_REQ"),
         )
         .await;
         let job = LifecycleStore::begin_revoke(
@@ -3373,45 +3377,57 @@ async fn oversized_budget_call_ref_with_unredacted_request_fails_closed_for_dire
         .unwrap();
         let status = drive_cleanup(&h.store, &h.admin, &job.job_id, 16, 51).await;
         assert_eq!(status.state, CleanupState::Failed, "{status:?}");
-        assert!(
-            matches!(
-                status.last_error.as_deref(),
-                Some("blocked_unknown_scope:budget_call_ref_binding")
-                    | Some("unreadable_budget_call_ref:rsia.formal_task_request.v1")
-            ),
+        assert_eq!(
+            status.last_error.as_deref(),
+            Some("unreadable_budget_call_ref:rsia.formal_task_request.v1"),
             "unexpected direct oversized error: {status:?}"
         );
         let mut conn = open_ro(&h.path).await;
-        let binding_fail_events: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM revoke_cleanup_events
-             WHERE namespace='n' AND job_id=? AND node_id=?
-               AND details LIKE '%blocked_unknown_scope:budget_call_ref_binding%'",
+        let frontier_sentinels: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM revoke_cleanup_frontier
+             WHERE namespace='n' AND job_id=?
+               AND node_kind='__oversized_budget_ref' AND node_id=?",
         )
         .bind(&job.job_id)
         .bind(&ref_id)
         .fetch_one(&mut conn)
         .await
         .unwrap();
+        let blocked_events: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM revoke_cleanup_events
+             WHERE namespace='n' AND job_id=? AND node_id=?
+               AND event_kind='blocked_unknown_scope'
+               AND details LIKE '%unreadable_budget_call_ref:rsia.formal_task_request.v1%'",
+        )
+        .bind(&job.job_id)
+        .bind("call-over-direct")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
         conn.close().await.unwrap();
+        assert_eq!(
+            frontier_sentinels, 1,
+            "direct oversized budget_call_ref must record __oversized_budget_ref sentinel at frontier node"
+        );
         assert!(
-            binding_fail_events >= 1,
-            "direct oversized budget_call_ref must record blocked_unknown_scope:budget_call_ref_binding at frontier node"
+            blocked_events >= 1,
+            "direct oversized call must record blocked_unknown_scope event for unreadable_budget_call_ref"
         );
         h.store.close().await;
     }
 
-    // (ii) Indirect source revocation: ref names ["S-live-other"] (padded > 256 KiB),
-    //      request_artifact is unredacted, and ref -> mid-over -> S-over-indirect.
-    //      Must fail closed with `blocked_unknown_scope:budget_call_ref_binding`
-    //      (removing the 256 KiB cap from `verified_call_for_budget_ref_in_tx`
-    //      would let it decode as Verified and falsely complete!).
+    // (ii) Indirect source revocation with an unredacted formal task request:
+    //      ref names ["S-live-other"] (padded > 256 KiB), and
+    //      ref -> mid-over -> S-over-indirect. `__budget_scan` marks `Failed`
+    //      with `unreadable_budget_call_ref:rsia.formal_task_request.v1` and
+    //      frontier traversal records the `__oversized_budget_ref` sentinel.
     {
         let (h, ref_id) = setup_oversized_ref(
             "over-indirect",
             &["S-live-other", "S-over-indirect"],
             "call-over-indirect",
             &["S-live-other".into()],
-            "SENTINEL_OVER_INDIRECT_REQ",
+            Some("SENTINEL_OVER_INDIRECT_REQ"),
         )
         .await;
         {
@@ -3449,7 +3465,101 @@ async fn oversized_budget_call_ref_with_unredacted_request_fails_closed_for_dire
         assert_eq!(status.state, CleanupState::Failed, "{status:?}");
         assert_eq!(
             status.last_error.as_deref(),
+            Some("unreadable_budget_call_ref:rsia.formal_task_request.v1")
+        );
+        let mut conn = open_ro(&h.path).await;
+        let frontier_sentinels: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM revoke_cleanup_frontier
+             WHERE namespace='n' AND job_id=?
+               AND node_kind='__oversized_budget_ref' AND node_id=?",
+        )
+        .bind(&job.job_id)
+        .bind(&ref_id)
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        conn.close().await.unwrap();
+        assert_eq!(
+            frontier_sentinels, 1,
+            "indirect oversized budget_call_ref must record __oversized_budget_ref sentinel at frontier node"
+        );
+        h.store.close().await;
+    }
+
+    // (ii-b) Indirect source revocation with `request_artifact: None`:
+    //        `__budget_scan` skips rows without a request artifact, so ONLY
+    //        frontier `cleanup_node_content` visits `ref_id` via
+    //        `ref_id -> mid-over-noreq -> S-over-indirect-noreq`. Must fail
+    //        closed with `blocked_unknown_scope:budget_call_ref_binding` at
+    //        `node_id = ref_id` (removing the 256 KiB check from frontier
+    //        handling would let it decode as Verified and falsely Complete).
+    {
+        let (h, ref_id) = setup_oversized_ref(
+            "over-indirect-noreq",
+            &["S-live-other", "S-over-indirect-noreq"],
+            "call-over-indirect-noreq",
+            &["S-live-other".into()],
+            None,
+        )
+        .await;
+        {
+            let mut s = h.store.session().await.unwrap();
+            s.put(
+                &h.host,
+                "artifact",
+                "mid-over-noreq",
+                h.host.actor(),
+                &json!({"id":"mid-over-noreq","schema_version":"rsia.optimization.stage_fact.v1","kind":"terminal_rejected","state":"failed","payload":"mid"}),
+            )
+            .await
+            .unwrap();
+            s.put_edge(
+                &h.host,
+                "artifact",
+                "mid-over-noreq",
+                "run",
+                "S-over-indirect-noreq",
+            )
+            .await
+            .unwrap();
+            s.put_edge(&h.host, "artifact", &ref_id, "artifact", "mid-over-noreq")
+                .await
+                .unwrap();
+            s.commit().await.unwrap();
+        }
+        let job = LifecycleStore::begin_revoke(
+            &h.admin,
+            &h.store,
+            TypedObjectRef {
+                kind: "run".into(),
+                id: "S-over-indirect-noreq".into(),
+            },
+            "oversized_indirect_noreq",
+            65,
+        )
+        .await
+        .unwrap();
+        let status = drive_cleanup(&h.store, &h.admin, &job.job_id, 16, 66).await;
+        assert_eq!(status.state, CleanupState::Failed, "{status:?}");
+        assert_eq!(
+            status.last_error.as_deref(),
             Some("blocked_unknown_scope:budget_call_ref_binding")
+        );
+        let mut conn = open_ro(&h.path).await;
+        let binding_fail_events: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM revoke_cleanup_events
+             WHERE namespace='n' AND job_id=? AND node_id=?
+               AND details LIKE '%blocked_unknown_scope:budget_call_ref_binding%'",
+        )
+        .bind(&job.job_id)
+        .bind(&ref_id)
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        conn.close().await.unwrap();
+        assert!(
+            binding_fail_events >= 1,
+            "indirect oversized budget_call_ref without request_artifact must record blocked_unknown_scope:budget_call_ref_binding at frontier node"
         );
         h.store.close().await;
     }
@@ -3465,7 +3575,7 @@ async fn oversized_budget_call_ref_with_unredacted_request_fails_closed_for_dire
             &["S-live-other", "S-over-scan"],
             "call-over-neighbor",
             &["S-live-other".into()],
-            "SENTINEL_OVER_NEIGHBOR_REQ",
+            Some("SENTINEL_OVER_NEIGHBOR_REQ"),
         )
         .await;
         let job = LifecycleStore::begin_revoke(
