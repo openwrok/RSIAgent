@@ -56,13 +56,16 @@ pub(crate) fn run_with_io(
     stderr: &mut dyn Write,
 ) -> i32 {
     match render_args(args) {
-        Ok(rendered) => {
+        Ok((tool, part, rendered)) => {
             if stdout.write_all(rendered.as_bytes()).is_err() || stdout.flush().is_err() {
                 let _ = writeln!(
                     stderr,
                     "stdout_write_failed: unable to write mcp-config output"
                 );
                 return 2;
+            }
+            if let Some(notice) = mcp_config::hooks_stderr_notice(tool, part) {
+                let _ = writeln!(stderr, "{notice}");
             }
             0
         }
@@ -73,7 +76,7 @@ pub(crate) fn run_with_io(
     }
 }
 
-fn render_args(args: McpConfigArgs) -> Result<String, Error> {
+fn render_args(args: McpConfigArgs) -> Result<(Tool, Part, String), Error> {
     let tool = Tool::from_str(&args.tool).map_err(|_| Error::UnknownTool)?;
     let part = Part::from_str(&args.part)?;
     let opencode_generation = args
@@ -93,5 +96,6 @@ fn render_args(args: McpConfigArgs) -> Result<String, Error> {
         bank_id: args.bank_id,
         scopes: args.scopes,
     };
-    mcp_config::render(&request)
+    let rendered = mcp_config::render(&request)?;
+    Ok((tool, part, rendered))
 }
