@@ -460,9 +460,22 @@ pub fn wrap_tool_stdout(tool: Tool, context: &str) -> String {
             }
         })
         .to_string(),
-        Tool::Generic | Tool::OpenCode | Tool::Antigravity | Tool::Cursor | Tool::Pi => {
-            context.to_owned()
-        }
+        Tool::Antigravity => json!({
+            "injectSteps": [
+                {
+                    "systemMessage": {
+                        "systemMessage": context,
+                    }
+                }
+            ],
+            "terminationBehavior": "",
+        })
+        .to_string(),
+        Tool::Cursor => json!({
+            "additional_context": context,
+        })
+        .to_string(),
+        Tool::Generic | Tool::OpenCode | Tool::Pi => context.to_owned(),
     }
 }
 
@@ -518,6 +531,9 @@ enum ParsedRecallInput {
     Compaction {
         host_session_id: String,
     },
+    SkipTurnFollowup {
+        host_session_id: String,
+    },
     Prompt {
         host_session_id: String,
         goal: String,
@@ -527,11 +543,38 @@ enum ParsedRecallInput {
     },
 }
 
+fn format_model_field(val: Option<&Value>) -> Option<String> {
+    match val {
+        Some(Value::String(s)) if !s.is_empty() && s.len() <= 128 => Some(s.clone()),
+        Some(Value::Object(map)) => {
+            let provider = map
+                .get("providerID")
+                .or_else(|| map.get("provider"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
+            let model_id = map
+                .get("modelID")
+                .or_else(|| map.get("id"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
+            match (provider, model_id) {
+                (Some(p), Some(m)) => {
+                    let combined = format!("{p}/{m}");
+                    (combined.len() <= 128).then_some(combined)
+                }
+                (None, Some(m)) if m.len() <= 128 => Some(m.to_owned()),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 fn parse_tool_recall_input(
     tool: Tool,
     raw_stdin: &[u8],
 ) -> Result<ParsedRecallInput, RecallArgError> {
-    if matches!(tool, Tool::Generic | Tool::Pi) {
+    if tool == Tool::Generic {
         let parsed = parse_generic_hook_input(raw_stdin)?;
         return Ok(match parsed.event {
             GenericRecallEvent::PostCompact => ParsedRecallInput::Compaction {
@@ -569,12 +612,186 @@ fn parse_tool_recall_input(
         .as_object()
         .ok_or(RecallArgError("hook_input_schema_invalid"))?;
 
-    let host_session_id = obj
-        .get("session_id")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty() && s.len() <= 256)
-        .ok_or(RecallArgError("hook_input_missing_session_id"))?
-        .to_owned();
+    if matches!(tool, Tool::Pi | Tool::OpenCode)
+        && obj.get("schema").and_then(Value::as_str) == Some(HOOK_INPUT_SCHEMA)
+    {
+        let parsed = parse_generic_hook_input(raw_stdin)?;
+        return Ok(match parsed.event {
+            GenericRecallEvent::PostCompact => ParsedRecallInput::Compaction {
+                host_session_id: parsed.session_id,
+            },
+            GenericRecallEvent::SessionStart if parsed.prompt.is_empty() => {
+                ParsedRecallInput::Prompt {
+                    host_session_id: parsed.session_id,
+                    goal: "session_start".to_owned(),
+                    mode_recent: true,
+                    cwd: Some(parsed.cwd),
+                    host_model: parsed.host_model,
+                }
+            }
+            GenericRecallEvent::SessionStart | GenericRecallEvent::UserPrompt => {
+                ParsedRecallInput::Prompt {
+                    host_session_id: parsed.session_id,
+                    goal: parsed.prompt,
+                    mode_recent: false,
+                    cwd: Some(parsed.cwd),
+                    host_model: parsed.host_model,
+                }
+            }
+        });
+    }
+
+    if tool == Tool::Antigravity {
+        let host_session_id = obj
+            .get("conversationId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty() && s.len() <= 256)
+            .ok_or(RecallArgError("hook_input_missing_session_id"))?
+            .to_owned();
+        let hook_event = obj
+            .get("hookEventName")
+            .and_then(Value::as_str)
+            .ok_or(RecallArgError("hook_input_schema_invalid"))?;
+        if hook_event != "PreInvocation" {
+            return Err(RecallArgError("hook_input_schema_invalid"));
+        }
+        if obj
+            .get("invocationNum")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            > 0
+        {
+            return Ok(ParsedRecallInput::SkipTurnFollowup { host_session_id });
+        }
+        let cwd = obj
+            .get("cwd")
+            .and_then(Value::as_str)
+            .or_else(|| {
+                obj.get("workspacePaths")
+                    .and_then(Value::as_array)
+                    .and_then(|arr| arr.first())
+                    .and_then(Value::as_str)
+            })
+            .map(str::to_owned);
+        let host_model = format_model_field(obj.get("modelName"));
+        let prompt = obj
+            .get("lastUserInput")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        if prompt.is_empty() {
+            return Ok(ParsedRecallInput::Prompt {
+                host_session_id,
+                goal: "session_start".to_owned(),
+                mode_recent: true,
+                cwd,
+                host_model,
+            });
+        }
+        return Ok(ParsedRecallInput::Prompt {
+            host_session_id,
+            goal: prompt,
+            mode_recent: false,
+            cwd,
+            host_model,
+        });
+    }
+
+    if tool == Tool::Pi {
+        let host_session_id = obj
+            .get("sessionId")
+            .or_else(|| obj.get("session_id"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty() && s.len() <= 256)
+            .ok_or(RecallArgError("hook_input_missing_session_id"))?
+            .to_owned();
+        let event = obj
+            .get("event")
+            .and_then(Value::as_str)
+            .ok_or(RecallArgError("hook_input_schema_invalid"))?;
+        if matches!(event, "session_compact" | "post_compact") {
+            return Ok(ParsedRecallInput::Compaction { host_session_id });
+        }
+        if !matches!(
+            event,
+            "before_agent_start" | "user_prompt" | "session_start"
+        ) {
+            return Err(RecallArgError("hook_input_schema_invalid"));
+        }
+        let cwd = match obj.get("cwd").and_then(Value::as_str) {
+            Some(p) if p.starts_with('/') => Some(p.to_owned()),
+            Some(_) => return Err(RecallArgError("hook_input_relative_cwd")),
+            None => None,
+        };
+        let host_model = format_model_field(obj.get("host_model").or_else(|| obj.get("model")));
+        let prompt = obj
+            .get("prompt")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let mode_recent = prompt.is_empty();
+        let goal = if mode_recent {
+            "session_start".to_owned()
+        } else {
+            prompt
+        };
+        return Ok(ParsedRecallInput::Prompt {
+            host_session_id,
+            goal,
+            mode_recent,
+            cwd,
+            host_model,
+        });
+    }
+
+    if tool == Tool::OpenCode {
+        let host_session_id = obj
+            .get("sessionID")
+            .or_else(|| obj.get("session_id"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty() && s.len() <= 256)
+            .ok_or(RecallArgError("hook_input_missing_session_id"))?
+            .to_owned();
+        let event = obj.get("event").and_then(Value::as_str).unwrap_or("");
+        if matches!(event, "session.compacted" | "post_compact") {
+            return Ok(ParsedRecallInput::Compaction { host_session_id });
+        }
+        let cwd = obj
+            .get("cwd")
+            .or_else(|| obj.get("directory"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let host_model = format_model_field(obj.get("host_model").or_else(|| obj.get("model")));
+        let prompt = obj
+            .get("prompt")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let mode_recent = prompt.is_empty();
+        let goal = if mode_recent {
+            "session_start".to_owned()
+        } else {
+            prompt
+        };
+        return Ok(ParsedRecallInput::Prompt {
+            host_session_id,
+            goal,
+            mode_recent,
+            cwd,
+            host_model,
+        });
+    }
+
+    let host_session_id = if tool == Tool::Cursor {
+        obj.get("conversation_id")
+            .or_else(|| obj.get("session_id"))
+            .and_then(Value::as_str)
+    } else {
+        obj.get("session_id").and_then(Value::as_str)
+    }
+    .filter(|s| !s.is_empty() && s.len() <= 256)
+    .ok_or(RecallArgError("hook_input_missing_session_id"))?
+    .to_owned();
 
     let hook_event = obj
         .get("hook_event_name")
@@ -587,12 +804,21 @@ fn parse_tool_recall_input(
         return Ok(ParsedRecallInput::Compaction { host_session_id });
     }
 
-    let cwd = obj.get("cwd").and_then(Value::as_str).map(str::to_owned);
-    let host_model = obj
-        .get("host_model")
-        .or_else(|| obj.get("model"))
+    let cwd = obj
+        .get("cwd")
         .and_then(Value::as_str)
+        .or_else(|| {
+            if tool == Tool::Cursor {
+                obj.get("workspace_roots")
+                    .and_then(Value::as_array)
+                    .and_then(|arr| arr.first())
+                    .and_then(Value::as_str)
+            } else {
+                None
+            }
+        })
         .map(str::to_owned);
+    let host_model = format_model_field(obj.get("host_model").or_else(|| obj.get("model")));
 
     let prompt = obj
         .get("prompt")
@@ -760,6 +986,7 @@ pub async fn run_recall(
 
     let host_sid = match &parsed_input {
         ParsedRecallInput::Compaction { host_session_id }
+        | ParsedRecallInput::SkipTurnFollowup { host_session_id }
         | ParsedRecallInput::Prompt {
             host_session_id, ..
         } => host_session_id.as_str(),
@@ -775,6 +1002,10 @@ pub async fn run_recall(
             Some("invalid_session_id"),
         );
     };
+
+    if matches!(parsed_input, ParsedRecallInput::SkipTurnFollowup { .. }) {
+        return finish_result(opts.tool, 0, String::new(), stderr_lines, "empty", None);
+    }
 
     let paths = StatePaths::new(&opts.state_dir, opts.tool, &sid);
     if ensure_state_dir(&opts.state_dir).is_err() || ensure_state_dir(&paths.tool_dir).is_err() {

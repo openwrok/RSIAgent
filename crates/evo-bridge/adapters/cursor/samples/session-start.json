@@ -1,0 +1,8 @@
+{
+  "conversation_id": "cursor-sample-session-001",
+  "hook_event_name": "sessionStart",
+  "workspace_roots": [
+    "/tmp/sample-repo"
+  ],
+  "model": "model-fixture-v1"
+}

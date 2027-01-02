@@ -1,0 +1,20 @@
+{
+  "event": "tool_result",
+  "sessionId": "pi-sample-session-001",
+  "cwd": "/tmp/sample-repo",
+  "toolName": "bash",
+  "toolCallId": "call_pi_01",
+  "input": {
+    "command": "cargo test --lib"
+  },
+  "content": [
+    {
+      "type": "text",
+      "text": "test failed in /tmp/sample-repo/src/lib.rs"
+    }
+  ],
+  "details": {
+    "exitCode": 101
+  },
+  "isError": true
+}

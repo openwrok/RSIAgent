@@ -1,0 +1,16 @@
+{
+  "mcpServers": {
+    "rsiagent": {
+      "command": "rsia",
+      "args": [
+        "mcp-bridge",
+        "--tool",
+        "gemini-cli",
+        "--endpoint",
+        "http://127.0.0.1:7788",
+        "--token-file",
+        "/tmp/fake dir/fake agent token.txt"
+      ]
+    }
+  }
+}

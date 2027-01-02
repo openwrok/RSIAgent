@@ -1,0 +1,19 @@
+{
+  "mcp": {
+    "servers": {
+      "rsiagent": {
+        "type": "local",
+        "command": [
+          "rsia",
+          "mcp-bridge",
+          "--tool",
+          "opencode",
+          "--endpoint",
+          "http://127.0.0.1:7788",
+          "--token-file",
+          "/tmp/fake dir/fake agent token.txt"
+        ]
+      }
+    }
+  }
+}

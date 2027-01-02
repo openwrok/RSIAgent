@@ -19,7 +19,7 @@ use crate::capture::buffer::{
 };
 use crate::capture::convert::{
     BufferEvent, CaptureError, GenericEventKind, MAX_HOOK_INPUT_BYTES, Outcome, TraceEvent,
-    parse_generic_hook_event,
+    convert_pi_hook_event, parse_generic_hook_event,
 };
 use crate::capture::normalize::truncate_utf8_bytes;
 use crate::capture::tripwire::TripwireSet;
@@ -226,7 +226,7 @@ pub fn parse_capture_cli_args(args: &[String]) -> Result<CaptureCliOptions, Capt
         validate_loopback_endpoint(ep).map_err(|_| CaptureArgError("invalid_endpoint"))?;
     }
 
-    if tool != Tool::Generic && phase.is_none() {
+    if !matches!(tool, Tool::Generic | Tool::Pi) && phase.is_none() {
         return Err(CaptureArgError("missing_phase"));
     }
 
@@ -238,7 +238,8 @@ pub fn parse_capture_cli_args(args: &[String]) -> Result<CaptureCliOptions, Capt
         let needs_network_config = matches!(
             phase,
             Some(CapturePhase::Start | CapturePhase::Flush | CapturePhase::End)
-        ) || (tool == Tool::Pi && phase == Some(CapturePhase::Event));
+        ) || (tool == Tool::Pi
+            && matches!(phase, None | Some(CapturePhase::Event)));
         if needs_network_config {
             if endpoint.is_none() {
                 return Err(CaptureArgError("missing_endpoint"));
@@ -489,6 +490,16 @@ pub struct CaptureRunResult {
     pub stderr_lines: Vec<String>,
 }
 
+fn antigravity_capture_stdout(phase: Option<CapturePhase>, print_request: bool) -> String {
+    if print_request {
+        return String::new();
+    }
+    match phase {
+        Some(CapturePhase::Flush) => "{\"decision\":\"allow\"}\n".to_owned(),
+        _ => "{}\n".to_owned(),
+    }
+}
+
 fn finish_capture(
     tool: Tool,
     exit_code: i32,
@@ -514,6 +525,30 @@ fn finish_capture(
     }
 }
 
+fn finish_capture_for_phase(
+    opts: &CaptureCliOptions,
+    phase: Option<CapturePhase>,
+    exit_code: i32,
+    stdout: String,
+    stderr_lines: Vec<String>,
+    generic_status: &'static str,
+    generic_error_class: Option<&str>,
+) -> CaptureRunResult {
+    let final_stdout = if opts.tool == Tool::Antigravity && stdout.is_empty() && exit_code == 0 {
+        antigravity_capture_stdout(phase, opts.print_request)
+    } else {
+        stdout
+    };
+    finish_capture(
+        opts.tool,
+        exit_code,
+        final_stdout,
+        stderr_lines,
+        generic_status,
+        generic_error_class,
+    )
+}
+
 struct ParsedPhaseMeta {
     phase: CapturePhase,
     host_session_id: String,
@@ -525,12 +560,8 @@ fn parse_phase_meta(
     cli_phase: Option<CapturePhase>,
     raw_stdin: &[u8],
 ) -> Result<ParsedPhaseMeta, (i32, &'static str)> {
-    if matches!(tool, Tool::Generic | Tool::Pi) {
-        let parsed = parse_generic_hook_event(raw_stdin).map_err(|err| {
-            let code = err.code();
-            let exit = if tool == Tool::Generic { 1 } else { 0 };
-            (exit, code)
-        })?;
+    if tool == Tool::Generic {
+        let parsed = parse_generic_hook_event(raw_stdin).map_err(|err| (1, err.code()))?;
         let inferred = match parsed.event {
             GenericEventKind::SessionStart => CapturePhase::Start,
             GenericEventKind::ToolResult => CapturePhase::Event,
@@ -550,6 +581,25 @@ fn parse_phase_meta(
         });
     }
 
+    if tool == Tool::Pi {
+        let (inferred, payload) =
+            convert_pi_hook_event(raw_stdin).map_err(|err| (0, err.code()))?;
+        if let Some(explicit) = cli_phase
+            && explicit != inferred
+        {
+            return Err((1, "phase_event_mismatch"));
+        }
+        return Ok(ParsedPhaseMeta {
+            phase: cli_phase.unwrap_or(inferred),
+            host_session_id: payload.host_session_id,
+            cwd: payload.cwd,
+        });
+    }
+
+    if matches!(tool, Tool::GeminiCli | Tool::Cursor) {
+        return Err((0, "payload_schema_changed"));
+    }
+
     let phase = cli_phase.ok_or((1, "missing_phase"))?;
     if raw_stdin.len() > MAX_HOOK_INPUT_BYTES {
         return Err((0, "payload_schema_changed"));
@@ -557,12 +607,81 @@ fn parse_phase_meta(
     let text = std::str::from_utf8(raw_stdin).map_err(|_| (0, "payload_schema_changed"))?;
     let val: Value = serde_json::from_str(text).map_err(|_| (0, "payload_schema_changed"))?;
     let obj = val.as_object().ok_or((0, "payload_schema_changed"))?;
+
+    if tool == Tool::Antigravity {
+        let host_session_id = obj
+            .get("conversationId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty() && s.len() <= 256)
+            .ok_or((0, "payload_schema_changed"))?
+            .to_owned();
+        let hook_event = obj
+            .get("hookEventName")
+            .and_then(Value::as_str)
+            .ok_or((0, "payload_schema_changed"))?;
+        let event_ok = match phase {
+            CapturePhase::Start => hook_event == "SessionStart",
+            CapturePhase::Event => hook_event == "PostToolUse",
+            CapturePhase::Flush => hook_event == "Stop",
+            CapturePhase::End => hook_event == "SessionEnd",
+            CapturePhase::Compact => matches!(hook_event, "PreCompact" | "Compact"),
+        };
+        if !event_ok {
+            return Err((0, "payload_schema_changed"));
+        }
+        let cwd = obj
+            .get("cwd")
+            .and_then(Value::as_str)
+            .or_else(|| {
+                obj.get("workspacePaths")
+                    .and_then(Value::as_array)
+                    .and_then(|arr| arr.first())
+                    .and_then(Value::as_str)
+            })
+            .map(str::to_owned);
+        return Ok(ParsedPhaseMeta {
+            phase,
+            host_session_id,
+            cwd,
+        });
+    }
+
+    if tool == Tool::OpenCode {
+        let host_session_id = obj
+            .get("sessionID")
+            .or_else(|| obj.get("session_id"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty() && s.len() <= 256)
+            .ok_or((0, "payload_schema_changed"))?
+            .to_owned();
+        let cwd = obj
+            .get("cwd")
+            .or_else(|| obj.get("directory"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        return Ok(ParsedPhaseMeta {
+            phase,
+            host_session_id,
+            cwd,
+        });
+    }
+
     let host_session_id = obj
         .get("session_id")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty() && s.len() <= 256)
         .ok_or((0, "payload_schema_changed"))?
         .to_owned();
+    if tool == Tool::Codex
+        && phase == CapturePhase::Start
+        && obj.get("hook_event_name").and_then(Value::as_str) == Some("SessionStart")
+        && matches!(
+            obj.get("source").and_then(Value::as_str),
+            Some("compact" | "resume")
+        )
+    {
+        return Err((0, "payload_schema_changed"));
+    }
     let cwd = obj.get("cwd").and_then(Value::as_str).map(str::to_owned);
     Ok(ParsedPhaseMeta {
         phase,
@@ -2780,8 +2899,9 @@ pub async fn run_capture(
         Ok(m) => m,
         Err((exit, code)) => {
             stderr_lines.push(code.into());
-            return finish_capture(
-                opts.tool,
+            return finish_capture_for_phase(
+                opts,
+                opts.phase,
                 exit,
                 String::new(),
                 stderr_lines,
@@ -2793,8 +2913,9 @@ pub async fn run_capture(
 
     if opts.print_request && meta.phase != CapturePhase::End {
         stderr_lines.push("print_request_requires_end_phase".into());
-        return finish_capture(
-            opts.tool,
+        return finish_capture_for_phase(
+            opts,
+            Some(meta.phase),
             1,
             String::new(),
             stderr_lines,
@@ -2805,8 +2926,9 @@ pub async fn run_capture(
 
     let Ok(sid) = scope::derive_session_id(opts.tool, &meta.host_session_id) else {
         stderr_lines.push("invalid_session_id".into());
-        return finish_capture(
-            opts.tool,
+        return finish_capture_for_phase(
+            opts,
+            Some(meta.phase),
             0,
             String::new(),
             stderr_lines,
@@ -2818,8 +2940,9 @@ pub async fn run_capture(
 
     if ensure_state_tree(&opts.state_dir, &paths.tool_dir).is_err() {
         stderr_lines.push("state_dir_invalid".into());
-        return finish_capture(
-            opts.tool,
+        return finish_capture_for_phase(
+            opts,
+            Some(meta.phase),
             0,
             String::new(),
             stderr_lines,
@@ -2833,8 +2956,9 @@ pub async fn run_capture(
             if let Err(err) = run_compact_phase(&opts.state_dir, opts.tool) {
                 let code = err.code();
                 stderr_lines.push(code.into());
-                return finish_capture(
-                    opts.tool,
+                return finish_capture_for_phase(
+                    opts,
+                    Some(meta.phase),
                     0,
                     String::new(),
                     stderr_lines,
@@ -2842,7 +2966,15 @@ pub async fn run_capture(
                     Some(code),
                 );
             }
-            finish_capture(opts.tool, 0, String::new(), stderr_lines, "buffered", None)
+            finish_capture_for_phase(
+                opts,
+                Some(meta.phase),
+                0,
+                String::new(),
+                stderr_lines,
+                "buffered",
+                None,
+            )
         }
 
         CapturePhase::Event => {
@@ -2859,8 +2991,9 @@ pub async fn run_capture(
                 Err(err) => {
                     let code = err.code();
                     stderr_lines.push(code.into());
-                    return finish_capture(
-                        opts.tool,
+                    return finish_capture_for_phase(
+                        opts,
+                        Some(meta.phase),
                         0,
                         String::new(),
                         stderr_lines,
@@ -2925,8 +3058,9 @@ pub async fn run_capture(
                 .await
                 {
                     Ok(status) => {
-                        return finish_capture(
-                            opts.tool,
+                        return finish_capture_for_phase(
+                            opts,
+                            Some(meta.phase),
                             0,
                             String::new(),
                             stderr_lines,
@@ -2936,8 +3070,9 @@ pub async fn run_capture(
                     }
                     Err(code) => {
                         stderr_lines.push(code.into());
-                        return finish_capture(
-                            opts.tool,
+                        return finish_capture_for_phase(
+                            opts,
+                            Some(meta.phase),
                             0,
                             String::new(),
                             stderr_lines,
@@ -2948,7 +3083,15 @@ pub async fn run_capture(
                 }
             }
 
-            finish_capture(opts.tool, 0, String::new(), stderr_lines, "buffered", None)
+            finish_capture_for_phase(
+                opts,
+                Some(meta.phase),
+                0,
+                String::new(),
+                stderr_lines,
+                "buffered",
+                None,
+            )
         }
 
         CapturePhase::Flush => {
@@ -2985,13 +3128,20 @@ pub async fn run_capture(
                     )
                     .await
                     {
-                        Ok(status) => {
-                            finish_capture(opts.tool, 0, String::new(), stderr_lines, status, None)
-                        }
+                        Ok(status) => finish_capture_for_phase(
+                            opts,
+                            Some(meta.phase),
+                            0,
+                            String::new(),
+                            stderr_lines,
+                            status,
+                            None,
+                        ),
                         Err(code) => {
                             stderr_lines.push(code.into());
-                            finish_capture(
-                                opts.tool,
+                            finish_capture_for_phase(
+                                opts,
+                                Some(meta.phase),
                                 0,
                                 String::new(),
                                 stderr_lines,
@@ -3001,14 +3151,21 @@ pub async fn run_capture(
                         }
                     }
                 }
-                Ok(false) => {
-                    finish_capture(opts.tool, 0, String::new(), stderr_lines, "skipped", None)
-                }
+                Ok(false) => finish_capture_for_phase(
+                    opts,
+                    Some(meta.phase),
+                    0,
+                    String::new(),
+                    stderr_lines,
+                    "skipped",
+                    None,
+                ),
                 Err(err) => {
                     let code = err.code();
                     stderr_lines.push(code.into());
-                    finish_capture(
-                        opts.tool,
+                    finish_capture_for_phase(
+                        opts,
+                        Some(meta.phase),
                         0,
                         String::new(),
                         stderr_lines,
@@ -3075,7 +3232,15 @@ pub async fn run_capture(
                 }
             }
 
-            finish_capture(opts.tool, 0, String::new(), stderr_lines, "buffered", None)
+            finish_capture_for_phase(
+                opts,
+                Some(meta.phase),
+                0,
+                String::new(),
+                stderr_lines,
+                "buffered",
+                None,
+            )
         }
 
         CapturePhase::End if opts.print_request => {
@@ -3164,13 +3329,20 @@ pub async fn run_capture(
             )
             .await
             {
-                Ok(status) => {
-                    finish_capture(opts.tool, 0, String::new(), stderr_lines, status, None)
-                }
+                Ok(status) => finish_capture_for_phase(
+                    opts,
+                    Some(meta.phase),
+                    0,
+                    String::new(),
+                    stderr_lines,
+                    status,
+                    None,
+                ),
                 Err(code) => {
                     stderr_lines.push(code.into());
-                    finish_capture(
-                        opts.tool,
+                    finish_capture_for_phase(
+                        opts,
+                        Some(meta.phase),
                         0,
                         String::new(),
                         stderr_lines,

@@ -1,0 +1,6 @@
+{
+  "session_id": "codex-sample-session-001",
+  "hook_event_name": "SessionStart",
+  "source": "compact",
+  "cwd": "/tmp/sample-repo"
+}

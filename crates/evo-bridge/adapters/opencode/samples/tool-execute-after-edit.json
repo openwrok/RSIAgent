@@ -1,0 +1,12 @@
+{
+  "sessionID": "oc-sample-session-001",
+  "cwd": "/tmp/sample-repo",
+  "tool": "edit",
+  "callID": "call_oc_02",
+  "args": {
+    "filePath": "/tmp/sample-repo/src/lib.rs"
+  },
+  "title": "edit file",
+  "output": "applied edit to /tmp/sample-repo/src/lib.rs",
+  "metadata": {}
+}

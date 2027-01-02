@@ -1,0 +1,13 @@
+{
+  "session_id": "cc-sample-session-001",
+  "hook_event_name": "PostToolUse",
+  "cwd": "/tmp/sample-repo",
+  "tool_name": "Read",
+  "tool_use_id": "toolu_cc_04",
+  "tool_input": {
+    "file_path": "/tmp/sample-repo/src/lib.rs"
+  },
+  "tool_response": {
+    "stdout": "pub fn add(a: i32, b: i32) -> i32 { a + b }"
+  }
+}
