@@ -1957,6 +1957,7 @@ fn the_formats_the_restore_knows_but_does_not_compare_are_in_no_protected_list()
         [
             PRIVATE_INPUT_SCHEMA_V2,
             evo_storage::views::FINDING_ACK_SCHEMA,
+            "rsia.release_candidate.v3",
             evo_engine::delivery_surface::DELIVERY_SURFACE_SCHEMA,
             evo_engine::delivery_surface::DELIVERY_SURFACE_SELECTION_SCHEMA,
         ]
