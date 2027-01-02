@@ -587,3 +587,296 @@ async fn a_memory_record_is_revoked_and_its_text_is_cleared() {
     assert_eq!(state, "revoked");
     assert_ne!(summary.as_deref(), Some("summary"));
 }
+
+/// Extracts the brace-delimited body of a named `fn` item from Rust source.
+fn extract_fn_block(source: &str, signature_prefix: &str) -> Result<String, String> {
+    let start = source
+        .find(signature_prefix)
+        .ok_or_else(|| format!("missing function signature `{signature_prefix}`"))?;
+    let brace_rel = source[start..]
+        .find('{')
+        .ok_or_else(|| format!("missing opening brace for `{signature_prefix}`"))?;
+    let body_start = start + brace_rel;
+    let bytes = source.as_bytes();
+    let mut depth = 0usize;
+    let mut i = body_start;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Ok(source[start..=i].to_owned());
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    Err(format!("unbalanced braces for `{signature_prefix}`"))
+}
+
+/// Machine-verifies the exact two `main@df5fc78` refusal predicates in
+/// `crates/evo-storage/src/lifecycle.rs` (plan2:A1-19, plan2:D-114):
+///
+/// 1. `validate_source` accepted only `source.kind == "run"` or `"artifact"`
+///    and returned `Error::Invalid(...)` (mapped to HTTP 400 `invalid_input`)
+///    for `"memory_record"`.
+/// 2. `begin_revoke_in_session` looked up sources only in `objects` and for
+///    `source.kind == "artifact"` accepted only strict E16 `import_source`
+///    artifacts (`registered_import_source`), returning `Error::Invalid(...)`
+///    for a `trusted_host_snapshot` service run.
+fn verify_df5fc78_lifecycle_baseline(source: &str) -> Result<(), String> {
+    let compact = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+
+    if source.contains("\"memory_record\"") {
+        return Err("baseline lifecycle.rs unexpectedly mentions \"memory_record\"".into());
+    }
+    if source.contains("registered_memory_record_in_tx")
+        || source.contains("valid_service_run_source")
+        || source.contains("ServiceRunStrict")
+    {
+        return Err(
+            "baseline lifecycle.rs unexpectedly contains Phase-2 revocation helpers".into(),
+        );
+    }
+
+    let validate_fn = compact(&extract_fn_block(source, "fn validate_source(")?);
+    if !validate_fn.contains("if source.kind != \"run\" && source.kind != \"artifact\"") {
+        return Err("baseline validate_source guard differs from run|artifact allowlist".into());
+    }
+    if !validate_fn.contains(
+        "return Err(Error::Invalid( \"initial E08 revoke source must be a run or strict E16 import_source artifact\".into(), ));",
+    ) {
+        return Err("baseline validate_source did not return expected Error::Invalid".into());
+    }
+
+    let begin_fn = compact(&extract_fn_block(
+        source,
+        "pub async fn begin_revoke_in_session(",
+    )?);
+    if !begin_fn
+        .contains("let existing_source = session.object_row(ctx, &source.kind, &source.id).await?;")
+    {
+        return Err(
+            "baseline begin_revoke_in_session did not look up source only in objects".into(),
+        );
+    }
+    if !begin_fn.contains("if source.kind == \"artifact\"") {
+        return Err("baseline begin_revoke_in_session missing artifact guard".into());
+    }
+    if !begin_fn.contains("registered_import_source(ctx.namespace(), &source, value)") {
+        return Err(
+            "baseline begin_revoke_in_session missing strict E16 import_source check".into(),
+        );
+    }
+    if !begin_fn.contains(
+        "return Err(Error::Invalid( \"only a strict E16 import_source artifact is a revocable source\".into(), ));",
+    ) {
+        return Err(
+            "baseline begin_revoke_in_session did not return expected Error::Invalid for non-E16 artifact"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn baseline_df5fc78_predicate_checker_rejects_drifted_source() {
+    let valid_baseline = r#"
+        pub async fn begin_revoke_in_session(ctx: &Context, session: &mut Session, source: TypedObjectRef) -> Result<()> {
+            let existing_source = session.object_row(ctx, &source.kind, &source.id).await?;
+            if source.kind == "artifact" {
+                let row = existing_source.ok_or(Error::NotFound)?;
+                if !parse_strict_json(&row.body).ok().as_ref().is_some_and(|value| registered_import_source(ctx.namespace(), &source, value)) {
+                    return Err(Error::Invalid(
+                        "only a strict E16 import_source artifact is a revocable source".into(),
+                    ));
+                }
+            }
+            Ok(())
+        }
+        fn validate_source(source: &TypedObjectRef) -> Result<()> {
+            if source.kind != "run" && source.kind != "artifact" {
+                return Err(Error::Invalid(
+                    "initial E08 revoke source must be a run or strict E16 import_source artifact".into(),
+                ));
+            }
+            identifier(&source.id)
+        }
+    "#;
+    verify_df5fc78_lifecycle_baseline(valid_baseline).unwrap();
+
+    for (label, mutated) in [
+        (
+            "allows_memory_record",
+            valid_baseline.replace(
+                "source.kind != \"artifact\"",
+                "source.kind != \"artifact\" && source.kind != \"memory_record\"",
+            ),
+        ),
+        (
+            "uses_service_run_helper",
+            valid_baseline.replace(
+                "registered_import_source(ctx.namespace(), &source, value)",
+                "valid_service_run_source(value)",
+            ),
+        ),
+        (
+            "returns_not_found_instead_of_invalid",
+            valid_baseline.replace(
+                "Err(Error::Invalid(\n                    \"initial E08",
+                "Err(Error::NotFound); // \"initial E08",
+            ),
+        ),
+        (
+            "accepts_service_run_in_artifact_error",
+            valid_baseline.replace(
+                "only a strict E16 import_source artifact is a revocable source",
+                "only a strict E16 import_source artifact or a service run is a revocable source",
+            ),
+        ),
+    ] {
+        assert!(
+            verify_df5fc78_lifecycle_baseline(&mutated).is_err(),
+            "baseline checker failed to reject mutation `{label}`"
+        );
+    }
+}
+
+/// Automated `main@df5fc78` baseline comparison for direct `source.revoke`
+/// entries (plan2:A1-19, plan2:D-114).
+///
+/// Rationale for git-object verification instead of building a second binary at
+/// `df5fc78` inside `cargo test`: offline test execution cannot fetch crates,
+/// shares the active Cargo lock, and compiling a second historical workspace
+/// target tree would consume multi-GiB disk on constrained hosts. Because every
+/// workspace checkout and CI job (`fetch-depth: 0`) preserves full commit
+/// ancestry, this test machine-verifies the exact `df5fc78` refusal predicates
+/// from local git object storage and contrasts them against live `HEAD`
+/// behavior on the same two source types.
+#[tokio::test]
+async fn baseline_df5fc78_refused_direct_memory_record_and_service_run_revoke() {
+    use std::path::Path;
+    use std::process::Command;
+
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let ancestor = Command::new("git")
+        .current_dir(&repo_root)
+        .args(["merge-base", "--is-ancestor", "df5fc78", "HEAD"])
+        .status()
+        .expect("run git merge-base");
+    assert!(
+        ancestor.success(),
+        "expected df5fc78 to be an ancestor of HEAD in full-history checkout"
+    );
+
+    let baseline_file = Command::new("git")
+        .current_dir(&repo_root)
+        .args(["show", "df5fc78:crates/evo-storage/src/lifecycle.rs"])
+        .output()
+        .expect("run git show df5fc78:crates/evo-storage/src/lifecycle.rs");
+    assert!(
+        baseline_file.status.success(),
+        "git show df5fc78 failed: {}",
+        String::from_utf8_lossy(&baseline_file.stderr)
+    );
+    let baseline_src = String::from_utf8(baseline_file.stdout).expect("UTF-8 lifecycle.rs");
+    verify_df5fc78_lifecycle_baseline(&baseline_src)
+        .expect("df5fc78 lifecycle.rs baseline predicates must hold");
+
+    // Live HEAD contrast on ManagementDispatcher:
+    // 1. Unknown source_kind still fails with Error::Invalid (HTTP 400 invalid_input),
+    //    matching the error variant df5fc78 returned for `memory_record`.
+    let fixture = Fixture::new().await;
+    let before = fixture.snapshot();
+    let unknown_err = fixture
+        .dispatcher
+        .submit(
+            &fixture.admin,
+            OPERATION,
+            revoke_payload("bad-kind", "unknown_kind", "id-1"),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(unknown_err, Error::Invalid(_)),
+        "expected Error::Invalid (400 invalid_input), got {unknown_err:?}"
+    );
+    assert_eq!(fixture.snapshot(), before);
+
+    // 2. On HEAD, both `memory_record` and a `trusted_host_snapshot` service
+    //    run (`source_kind = "artifact"`) succeed and complete cleanup.
+    let record_id = format!("rec_{}", "b".repeat(32));
+    put_memory_record(&fixture.store, &fixture.database, &record_id).await;
+    let rec_status = fixture
+        .run_job(
+            OPERATION,
+            revoke_payload("head-revoke-mem", "memory_record", &record_id),
+        )
+        .await;
+    let (rec_kind, rec_got, rec_cleanup_id, _, _) = revoked(&rec_status);
+    assert_eq!(rec_kind, ManagementRevocationSourceKind::MemoryRecord);
+    assert_eq!(rec_got, record_id);
+
+    let service_run_id = "svc-run-baseline-contrast-1";
+    {
+        let mut session = fixture.store.session().await.unwrap();
+        session
+            .put(
+                &fixture.admin,
+                "artifact",
+                service_run_id,
+                fixture.admin.actor(),
+                &json!({
+                    "id": service_run_id,
+                    "owner": "agent",
+                    "goal": "baseline contrast goal",
+                    "snapshot_id": "snap-baseline-1",
+                    "improver_version": "unavailable",
+                    "capabilities": ["fs_read"],
+                    "status": "prepared",
+                    "source": "trusted_host_snapshot",
+                    "created_at": 1
+                }),
+            )
+            .await
+            .unwrap();
+        session
+            .put_edge(
+                &fixture.admin,
+                "artifact",
+                service_run_id,
+                "artifact",
+                "snap-baseline-1",
+            )
+            .await
+            .unwrap();
+        session.commit().await.unwrap();
+    }
+    let run_status = fixture
+        .run_job(
+            OPERATION,
+            revoke_payload("head-revoke-svc-run", "artifact", service_run_id),
+        )
+        .await;
+    let (run_kind, run_got, run_cleanup_id, _, _) = revoked(&run_status);
+    assert_eq!(run_kind, ManagementRevocationSourceKind::Artifact);
+    assert_eq!(run_got, service_run_id);
+
+    for (prefix, job_id) in [("rec", rec_cleanup_id), ("svc", run_cleanup_id)] {
+        let mut last = Value::Null;
+        for step in 0..20 {
+            last = fixture
+                .run_job(
+                    "cleanup.continue",
+                    continue_payload(&format!("contrast-{prefix}-{step}"), &job_id, 16),
+                )
+                .await;
+            if last["result"]["cleanup_state"] == json!("complete") {
+                break;
+            }
+        }
+        assert_eq!(last["result"]["cleanup_state"], json!("complete"), "{last}");
+    }
+}

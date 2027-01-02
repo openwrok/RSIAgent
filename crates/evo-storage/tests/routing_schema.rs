@@ -143,7 +143,7 @@ async fn the_routing_tables_match_the_snapshot() {
 
 #[test]
 fn every_routing_time_column_is_registered() {
-    assert_eq!(OCCURRENCE_TIME_COLUMNS.len(), 39);
+    assert_eq!(OCCURRENCE_TIME_COLUMNS.len(), 41);
     for (table, column) in TABLES {
         let registered: Vec<&str> = OCCURRENCE_TIME_COLUMNS
             .iter()

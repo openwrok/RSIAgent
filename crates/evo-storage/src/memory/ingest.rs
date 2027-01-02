@@ -14,7 +14,9 @@ use crate::revocation::{
     valid_service_run_source,
 };
 use crate::{CLOSURE_FROM_ROOTS, Session, Store, internal};
-use evo_core::capacity::{MAX_CODE_ROUND_PATCH_BYTES, MAX_CODE_ROUNDS, MemoryLimit};
+use evo_core::capacity::{
+    MAX_CODE_ROUND_PATCH_BYTES, MAX_CODE_ROUNDS, MAX_ECHO_SPANS_BYTES, MemoryLimit,
+};
 use evo_core::evidence::RevocableSourceKind;
 use evo_core::extraction_permit::ExtractionPermit;
 use evo_core::{Context, Error, Result, Role, identifier};
@@ -366,6 +368,33 @@ fn inherited_block(previous_summary: &str) -> String {
     block
 }
 
+/// Validates `echo_spans_json` as a JSON array and bounds it to
+/// `MAX_ECHO_SPANS_BYTES` by dropping whole trailing elements deterministically
+/// (plan2:A1-05, plan2:A1-13).
+fn bound_echo_spans_json(raw: &str, already_truncated: bool) -> Result<(String, bool)> {
+    let items: Vec<Value> = serde_json::from_str(raw)
+        .map_err(|_| Error::Invalid("echo_spans_json: expected a JSON array".into()))?;
+    if raw.len() <= MAX_ECHO_SPANS_BYTES {
+        return Ok((raw.to_owned(), already_truncated));
+    }
+    let mut out = String::from("[");
+    let mut truncated = already_truncated;
+    for item in items {
+        let element = serde_json::to_string(&item).map_err(internal)?;
+        let comma = usize::from(out.len() > 1);
+        if out.len() + comma + element.len() + 1 > MAX_ECHO_SPANS_BYTES {
+            truncated = true;
+            break;
+        }
+        if comma == 1 {
+            out.push(',');
+        }
+        out.push_str(&element);
+    }
+    out.push(']');
+    Ok((out, truncated))
+}
+
 impl Session {
     /// Persist extracted memory records in one short write transaction
     /// (`plan2:D-36`, `plan2:D-37`, `plan2:D-38`, `plan2:D-40`, `plan2:A1-08`).
@@ -434,6 +463,8 @@ impl Session {
         if let Some(round) = &input.code_round {
             check_code_round(round)?;
         }
+        let (echo_spans_json, echo_spans_truncated) =
+            bound_echo_spans_json(&input.echo_spans_json, input.echo_spans_truncated)?;
 
         // Single-identity mode (runs without host_class) cannot write memory
         // until the actor_host_class contract is settled; keep returning 404.
@@ -487,8 +518,16 @@ impl Session {
         let planned = self
             .plan_records(ctx, &bank, input, &mut gap_reasons)
             .await?;
-        self.write_ingest(ctx, input, source_ingress, planned, gap_reasons)
-            .await
+        self.write_ingest(
+            ctx,
+            input,
+            source_ingress,
+            planned,
+            gap_reasons,
+            &echo_spans_json,
+            echo_spans_truncated,
+        )
+        .await
     }
 
     async fn first_ingest_response(
@@ -805,6 +844,7 @@ impl Session {
         Ok(planned)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn write_ingest(
         &mut self,
         ctx: &Context,
@@ -812,6 +852,8 @@ impl Session {
         source_ingress: Option<&str>,
         planned: Vec<Planned<'_>>,
         mut gap_reasons: Vec<String>,
+        echo_spans_json: &str,
+        echo_spans_truncated: bool,
     ) -> MemoryResult<IngestResponse> {
         let now = self.now_millis()?;
         let mut commit_seq_range = None;
@@ -859,7 +901,7 @@ impl Session {
             thread_id,
             round_seq,
             redactions: input.redactions.clone(),
-            echo_spans_truncated: input.echo_spans_truncated,
+            echo_spans_truncated,
             gap_reasons,
             replayed: false,
         };
@@ -888,8 +930,8 @@ impl Session {
         .bind(&input.role_tag)
         .bind(&input.payload_sha256)
         .bind(serde_json::to_string(&written).map_err(internal)?)
-        .bind(&input.echo_spans_json)
-        .bind(input.echo_spans_truncated)
+        .bind(echo_spans_json)
+        .bind(echo_spans_truncated)
         .bind(if response.records.is_empty() {
             "no_candidates"
         } else {

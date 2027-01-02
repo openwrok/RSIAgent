@@ -4238,7 +4238,7 @@ impl IndependentEvaluationControl {
             evo_storage::projection::formal_verdict(
                 evo_storage::projection::FormalOutcome::CompleteBatch(report.verdict),
             ),
-            None,
+            crate::formal_authority::FormalReportSignatureMode::CompleteBatch,
         )
         .await?;
         let candidate_id = latest
@@ -4253,6 +4253,16 @@ impl IndependentEvaluationControl {
             session
                 .project_candidate_report(ctx, &latest.candidate_digest, ticket_id, &report_digest)
                 .await?;
+        }
+        if control.evidence_scope == EvaluationEvidenceScope::RegisteredExternalHost {
+            crate::formal_authority::assert_complete_batch_environment_signature_in_session(
+                &mut session,
+                ctx,
+                &latest,
+                ticket_id,
+                &report_digest,
+            )
+            .await?;
         }
         session.commit().await?;
         Ok(formal)
@@ -8832,7 +8842,7 @@ async fn invalidate_in_session(
         &ticket.id,
         &report_digest,
         evo_storage::projection::formal_verdict(evo_storage::projection::FormalOutcome::Invalid),
-        None,
+        crate::formal_authority::FormalReportSignatureMode::Invalid,
     )
     .await?;
     Ok(formal)
@@ -8921,7 +8931,9 @@ async fn maybe_store_early_formal(
             evo_storage::projection::formal_verdict(
                 evo_storage::projection::FormalOutcome::EarlyStopped,
             ),
-            prior_early_report_digest.as_deref(),
+            crate::formal_authority::FormalReportSignatureMode::EarlyStopped {
+                prior_early_report_digest: prior_early_report_digest.as_deref(),
+            },
         )
         .await?;
     }
@@ -11234,6 +11246,19 @@ impl IndependentEvaluationControl {
         } else {
             None
         };
+        let sig_mode = match outcome {
+            evo_storage::projection::FormalOutcome::CompleteBatch(_) => {
+                crate::formal_authority::FormalReportSignatureMode::CompleteBatch
+            }
+            evo_storage::projection::FormalOutcome::EarlyStopped => {
+                crate::formal_authority::FormalReportSignatureMode::EarlyStopped {
+                    prior_early_report_digest: None,
+                }
+            }
+            evo_storage::projection::FormalOutcome::Invalid => {
+                crate::formal_authority::FormalReportSignatureMode::Invalid
+            }
+        };
         crate::formal_authority::record_formal_report_signature_and_projection_in_session(
             &mut session,
             ctx,
@@ -11244,7 +11269,7 @@ impl IndependentEvaluationControl {
             &logical_id,
             &report_digest,
             evo_storage::projection::formal_verdict(outcome),
-            None,
+            sig_mode,
         )
         .await?;
         if complete_batch {

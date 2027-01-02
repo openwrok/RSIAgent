@@ -65,6 +65,19 @@ Every entry point that opens the database moves a phase-1 database to the draft 
 `0009` and `0010`, one way: the phase-1 kernel no longer opens it, and a later build
 whose draft has changed refuses it too. Only `rsia serve` warns about this, on stderr.
 
+## Instance kind
+
+`rsia serve --instance-kind persistent_dev|ephemeral_eval` (default `persistent_dev`) is fixed by
+the first start of a data directory (`plan2:D-36`). Every start compares it with the stored record
+and with the `data_use` of every memory bank in the database. On a difference the service exits
+with code **`2`** before it writes or listens, and the last line on stderr is
+`instance_kind_mismatch` or `data_use_instance_mismatch`.
+
+There is no command that changes or repairs the kind. An evaluation directory whose first start
+was interrupted before the record was written is refused too: delete that directory and start again
+with an empty one. An `ephemeral_eval` instance answers every formal socket command with
+`eval_arm_mode_forbids_formal`; `rsia mcp` opens `persistent_dev` directories only.
+
 ## Stopping the service
 
 Stop `rsia serve` with `SIGTERM` or `Ctrl-C` (`SIGINT`) (`plan2:RV-39`, `plan2:A0A-08`).
@@ -216,6 +229,118 @@ revocation watermark in the backup, if any service run was archived after the ba
 trusted database (namespaces without a watermark in the backup are outside this check). Take a
 fresh backup after service-run archiving runs in a watermarked namespace.
 
+## Cross-version upgrade and restore verification from `rsia-v1.0.1-kernel`
+
+Cross-version upgrade compatibility against the pinned phase-one kernel tag `rsia-v1.0.1-kernel`
+(tag object `f6f46229e2067334383351199476c664627c2589`, commit
+`e96a11bf66333f7a8c9c839571ef38033e375813`) is verified in two layers (`plan2:A1-21`,
+`plan2:MT-22`, `plan2:AM-59`, `plan2:D-119`, `plan2:D-124`).
+
+### 1. Default `cargo test` coverage (runs automatically)
+
+- `cargo test --locked -p rsia --test kernel_v101_upgrade_compat` extracts the verbatim tagged
+  `scripts/restore_backup.py` and phase-one SQL migration set directly from `rsia-v1.0.1-kernel`,
+  creates a two-namespace phase-one database (one namespace without a revocation watermark row and
+  one namespace with an existing watermark row, both holding multiple legacy role authorization and
+  content audit witnesses), runs the current `rsia upgrade-snapshot` (`--check` and live snapshot),
+  executes the tagged `scripts/restore_backup.py` twice consecutively verifying zero added files in
+  the snapshot directory, runs the current `scripts/restore_backup.py` plus `rsia restore-scrub`,
+  starts the current `rsia serve` on both the upgraded live database and the restored directory,
+  and verifies legacy role audit witnesses (`has_role_audit_witness` and `resolve_compiler_inputs`)
+  with a tamper counterexample.
+- `cargo test --locked -p evo-engine --lib v1_legacy_referenced_profile_refuses_in_place_append_zero_writes`
+  verifies that a referenced unversioned phase-one `rsia.frozen_compiler_profile.v1` profile
+  refuses in-place version-2 append over the formal operator socket with `formal_state_conflict` /
+  `profile_append_unsupported` and zero writes across all SQLite tables while preserving legacy
+  compiler inputs and release content witnesses.
+
+### 2. Real `rsia-v1.0.1-kernel` binary bidirectional verification (not run in default `cargo test` or CI)
+
+Compiling the tagged `rsia-v1.0.1-kernel` workspace is marked `#[ignore]` in default
+`cargo test --workspace --locked` because the tagged `Cargo.lock` pins historical dependency
+versions outside the current workspace lockfile and requires building a second workspace checkout.
+Verifying that the real `rsia-v1.0.1-kernel` binary starts cleanly and reads legacy audit witnesses
+without error lives exclusively in this `#[ignore]` layer: CI does not run it, so operators must
+execute it manually once and retain the console output before cutting a release.
+
+Prerequisites:
+
+1. Full git clone with the pinned tag present:
+
+   ```sh
+   git rev-parse refs/tags/rsia-v1.0.1-kernel
+   # Expected: f6f46229e2067334383351199476c664627c2589
+   git rev-parse 'refs/tags/rsia-v1.0.1-kernel^{commit}'
+   # Expected: e96a11bf66333f7a8c9c839571ef38033e375813
+   ```
+
+2. Rust toolchain `1.98.1` and Python 3. If running in an offline environment, prefetch the tagged
+   lockfile's crates once into `CARGO_HOME` from a temporary detached worktree at
+   `e96a11bf66333f7a8c9c839571ef38033e375813` (`cargo fetch --locked`), then export
+   `RSIA_V101_REQUIRE_OFFLINE=1` to forbid network fallback.
+
+Trigger command (non-root, cleans up its temporary worktree and build target directory on exit):
+
+```sh
+CARGO_INCREMENTAL=0 cargo test --locked -p rsia --test kernel_v101_upgrade_compat -- --ignored --nocapture --test-threads=1
+```
+
+Expected output:
+
+- The test compiles the tagged `rsia-v1.0.1-kernel` `rsia` binary and tagged engine driver in an
+  isolated temporary worktree, seeds a live phase-one database exclusively through tagged kernel
+  APIs and tagged `rsia serve`, runs current `rsia upgrade-snapshot` (`status == "ok"`), restores
+  the snapshot twice with the tagged `scripts/restore_backup.py` (zero added snapshot files),
+  starts tagged `rsia serve` on both the backfilled live database and the kernel-restored directory
+  (`/v1/health` HTTP `200` with `git_sha == "e96a11bf66333f7a8c9c839571ef38033e375813"`), verifies
+  legacy role audit witnesses in both locations using tagged `has_role_audit_witness` and
+  `resolve_compiler_inputs` with zero `audit chain or payload mismatch` errors, then runs the
+  current `scripts/restore_backup.py` + `rsia restore-scrub`, starts the current `rsia serve` on
+  both the upgraded live database and the restored directory (`/healthz`, `/v1/health`,
+  `/v2/health`, and `/v1/tools/prepare` HTTP `200`), and verifies all legacy witnesses under the
+  current build (plus a 1-byte tamper negative check).
+- Console completion lines:
+
+  ```text
+  A1_21_1B_REAL_KERNEL_V101_OK
+  test real_v101_kernel_binary_builds_db_and_passes_bidirectional_upgrade_restore_startup_and_witnesses ... ok
+  ```
+
+### 3. Root multi-UID phase-one release fixture and `plan2:MT-22` real-fixture check (local `root` only; not run in CI)
+
+Generating a multi-principal `formal_local_host` release fixture requires `root` (distinct OS UIDs
+`61001` through `61004`), `gh` authentication, and live verification of the repository owner's
+approval comment on `rsia-v1.0.1-kernel`, so neither the generator nor the two `#[ignore]`
+fixture tests below run in default `cargo test` or CI.
+
+Note on `.github/workflows/phase1-fixture-manual.yml`: that manual workflow only runs
+`fixtures/kernel-v1.0.1/generate.py`, uploads `fixture-evidence/` (`manifest.json`, `digests.json`,
+and `SHA256SUMS`), and deletes the temporary fixture directory on exit. It does **not** run
+`v101_real_fixture_reserialization_and_witness_check` or `mt22_real_fixture`. To execute those two
+`#[ignore]` checks before cutting a release (and retain the console output), use the local `root`
+procedure below:
+
+```sh
+python3 fixtures/kernel-v1.0.1/generate.py --out /var/tmp/rsia-v101-fixture --candidates 3
+RSIA_KERNEL_V101_FIXTURE_DIR=/var/tmp/rsia-v101-fixture \
+  CARGO_INCREMENTAL=0 cargo test --locked -p evo-engine --test v1_forward_compat \
+  v101_real_fixture_reserialization_and_witness_check -- --ignored --nocapture
+RSIA_KERNEL_V101_FIXTURE_DIR=/var/tmp/rsia-v101-fixture \
+  CARGO_INCREMENTAL=0 cargo test --locked -p evo-engine --test mt22_real_fixture \
+  -- --ignored --nocapture --test-threads=1
+```
+
+Expected output:
+
+- `manifest.json` pins `tag == "rsia-v1.0.1-kernel"`,
+  `tag_object == "f6f46229e2067334383351199476c664627c2589"`,
+  `commit == "e96a11bf66333f7a8c9c839571ef38033e375813"`, `releases == 3` (`superseded`,
+  `rolled_back`, `active`), and one `uncertain` closed budget call.
+- Both ignored tests exit `0` with `test result: ok.` confirming byte-exact re-serialization,
+  Admin content witness verification without `rsia.environment_signature.v1`, exit-2 zero-write
+  refusal of the old-build authority window, `profile_append_unsupported` zero-write refusal on
+  the referenced phase-one profile, and versioned `v1` -> `v2` rollback/stale-activate checks.
+
 ## Memory cleanup (`memory.cleanup.run`)
 
 - **Idle archiving and prior receipt cleanup (`plan2:AM-16`, `plan2:D-84`):** Within a single `memory.cleanup.run`, `idle_archive_after_days` may not exceed `receipt_retention_days` and idle archiving runs before old recall receipts are deleted. However, if an earlier cleanup ran with a shorter `receipt_retention_days`, idle archiving only sees the recall receipts that still remain.
@@ -225,6 +350,7 @@ fresh backup after service-run archiving runs in a watermarked namespace.
 - **Incomplete trailing line:** The last line of an export file may be incomplete; discard a trailing line that fails to parse.
 - **Leftover export file on failed job:** When a cleanup job fails and its result omits `export_file`, a file for that job id (`cleanup-<job_id>.jsonl`) may still remain under `exports/`.
 - **Unwired service-run archiving parameter:** Supplying `run_archive_after_days` currently returns HTTP 400 `management_operation_not_wired`; do not pass `run_archive_after_days` until service-run archiving is wired.
+- **Concurrent writer wait during one receipt-export page:** Each receipt-cleanup page (up to 500 deleted rows) holds the single SQLite write transaction open across deleting the page from `memory_recall_receipts`, appending and `fsync`-ing `exports/cleanup-<job_id>.jsonl` and `exports/`, and committing SQLite, releasing the write lock between pages. Measured locally on macOS APFS NVMe SSD (bundled SQLite WAL `synchronous=FULL`, 10 full 500-receipt pages = 5,000 receipts without receipt items, with 90 concurrent writes), total cleanup took ~369 ms (~37 ms per full page) and concurrent writer waits were 0.12 ms median, 34.3 ms P95, and 51.4 ms max; slower rotational or network-backed storage increases per-page writer wait proportionally to `fsync` latency.
 
 ## Phase-2 plan pin
 
@@ -391,12 +517,42 @@ WantedBy=timers.target
 - **Transport safety for OS keychain credentials:** for non-loopback `http://` URLs, `rsia manage` does not read the OS keychain and only uses the token from `RSIA_MANAGEMENT_TOKEN` (exiting `2` with `use https:// or a loopback address` before invoking any keychain helper when `RSIA_MANAGEMENT_TOKEN` is unset).
 - **Request digest canonicalization:** `--expect-digest` verifies `SHA-256(JCS(body))` per RFC 8785 before reading credentials or opening network connections (exiting `5` on mismatch); integer literals outside the RFC 8785 safe integer range (`-(2^53 - 1)` to `2^53 - 1`) are rejected.
 
+## Startup OS keychain self-test (`rsia serve`)
+
+Every `rsia serve` startup performs a read-only check of both OS keychain entries `rsia-admin:<namespace>` and `rsia-formal:<namespace>` (macOS `/usr/bin/security find-generic-password -s <entry> -w`, Linux `/usr/bin/secret-tool lookup service <entry>`) and emits one `startup_keychain_selfcheck` JSON line on `stderr` with fixed classification strings and zero secret bytes (plan2:D-49, plan2:MT-13, plan2:UV-34).
+
+- **System prompts and timeouts:** `rsia serve` does not actively drive user interaction (it passes no stdin and omits `DISPLAY`, `WAYLAND_DISPLAY`, and `XAUTHORITY` on Linux), but neither `/usr/bin/security ... -w` nor `/usr/bin/secret-tool lookup` has a dialog-suppression flag, and clearing `DISPLAY` / `WAYLAND_DISPLAY` / `XAUTHORITY` cannot prevent an OS keychain or Secret Service prompt agent from opening a system dialog. On an interactive desktop session, entries configured to require user presence may open a system prompt on every `rsia serve` startup; if unanswered, each entry times out after 5 seconds and records `timed_out` (failing the self-test).
+- **Startup latency:** because both entries are checked sequentially before the HTTP listener starts serving, startup can wait up to approximately 10 seconds (5 seconds per entry) before serving requests.
+- **Unverified on physical machines:** physical-machine behavior across macOS Keychain and Linux Secret Service has not been verified (`plan2:UV-34`), and `PRESENCE_VERIFIED_PLATFORMS` remains empty, so `GET /v2/health` reports `self_approval_prevented: false` until physical verification closes.
+
 ## Optimization step terminal staging failures, retries, and upgrades
 
 - An `optimization.step` job that fails while staging its terminal candidate finishes `blocked` with `error_code` `"blocked_partial_commit"`: its reflection, ranking, and development evaluation calls have already been dispatched and charged to the root budget without producing a staged candidate (`fee_knowledge` reports `"state": "trusted_calls"` with non-empty `"calls"` and recorded root budget calls). Because `"step_error_conflict"` can occur either after paid calls in-step or before any reservation, determine whether spend occurred from the job's `fee_knowledge` field and root budget call count rather than from `error_code` alone: pre-reservation skill capacity exhaustion reports `fee_knowledge` `{"state": "known_none"}` and zero budget calls (plan2:D-122, plan2:H2-11).
 - Re-submitting `optimization.step` with the same `request_key` is idempotent and returns that recorded terminal job record without re-running the step, staging a candidate, or incurring additional charges.
 - Retrying with a new `request_key` starts a fresh `optimization.step` job that executes and pays for the entire step again.
 - Drain all queued and in-flight management jobs to terminal states before stopping and upgrading `rsia`: legacy `v1` `optimization.step` jobs left queued across an upgrade are blocked without running (`"optimization_backend_unconfigured"`), and jobs bound to development controls or provider registrations from an earlier build are refused by build-digest checks (plan2:D-123, plan2:D-124).
+
+## Pre-release benchmark verification commands
+
+Run the 1,000-skill uncapped tokenization and scoring microbenchmark in release mode before cutting a release to verify `p99 <= 200 ms` across 100 samples of 1,000 distinct worst-case 3-byte CJK skills (1,365 CJK characters / 4,095 bytes each, 85-character / 255-byte query; plan2:D-45, plan2:D-60, plan2:H1-10):
+
+```bash
+cargo run --release --locked -p rsia-bench -- skills-search
+cargo test --release --locked -p evo-core --lib search_tokens::tests::bench_1000_skills_p99_under_200ms -- --ignored --exact --nocapture
+```
+
+CI only runs debug-profile functional smoke checks under a relaxed `10,000 ms` ceiling (`apps/rsia-bench/tests/skills_search_bench.rs`) and does **not** enforce the `p99 <= 200 ms` performance gate. The `200 ms` gate is enforced by manual pre-release execution of the `--release` commands above.
+
+Reference pre-release measurement (recorded on base commit `a898266cfbb66e5f6d956eb4cf04c67d41f93dad` with runtime corpus validation enabled):
+
+- Hardware and toolchain: `Apple M6` (`aarch64`, 12 logical cores), `16 GiB` RAM (`17,179,869,184` bytes), `macOS 27.0.1`, `rustc 1.98.1`.
+- Command: `cargo run --release --locked -p rsia-bench -- skills-search`
+- Measured corpus: `1,000` distinct skills (`distinct_contents=1000`), `1,365` CJK characters (`4,095` bytes) per skill, `85`-character (`255`-byte) query, `100` samples, `hits=1000`.
+- Latency result: `p50_ms=35.445`, `p95_ms=38.172`, `p99_ms=39.07`, `max_ms=39.234`, `thresholds_met=true`.
+
+## Formal evaluation finalization failure recovery
+
+`Finalize` fails closed with zero writes when a `CompleteBatch` report's environment signature cannot be collected or recorded (`plan2:AM-52`, `plan2:D-87`, `plan2:D-113`), leaving the ticket in `ready_for_final`. If the underlying cause cannot be repaired, invalidate the ticket: invalidation records the `Invalid` report without requiring an environment signature and always settles the ticket cleanly.
 
 ## Formal local host pure-socket client (`formal_local_host`)
 
@@ -418,5 +574,4 @@ Operational and security boundaries:
   1. Any `root`-owned ancestor directory that is group-writable or world-writable without the sticky bit (`01000`), such as Debian `/usr/local` (`02775`) or default Kubernetes `emptyDir` mounts.
   2. Any ancestor directory owned by a third OS account other than `root` (`0`) or `serving_principal.uid`.
   3. Any directory mapped to unmapped/overflow UID `65534` (`nobody`) inside a Linux user namespace.
-
 

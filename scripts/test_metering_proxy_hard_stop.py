@@ -4493,6 +4493,7 @@ class FollowUpHardeningLedgerTests(unittest.TestCase):
             ("registration_id", "reg-wrong"),
             ("authorization_seq", 99),
             ("prior_targets", []),
+            ("ledger_instance_id", "not-64-hex"),
         ]
         for field, bad_val in mismatches:
             with self.subTest(sentinel_field=field):
@@ -4533,6 +4534,51 @@ class FollowUpHardeningLedgerTests(unittest.TestCase):
                     lm.recover()
                 lm.close()
                 self.assertEqual(sentinel_p.read_bytes(), raw_bad)
+
+    def test_wal_header_ledger_instance_id_persistence_uniqueness_and_missing_refusal(self) -> None:
+        """WAL header always persists a unique 64-hex ledger_instance_id across recover/resume and refuses missing/invalid IDs."""
+        base = (self.root / "wal-instance-id").resolve()
+        dir_a = base / "reports" / "gate0" / "reg-inst-a"
+        dir_b = base / "reports" / "gate0" / "reg-inst-b"
+        cfg_a = self.dl.HardStopConfig(
+            budget_line="B-01",
+            registration_id="reg-inst-a",
+            authorization_seq=1,
+            limit_total_usd_micros=10_000,
+            part_limits_usd_micros={"main": 10_000},
+            dispatches_path=dir_a / "dispatches.jsonl",
+            inflight_log_path=dir_a / "inflight.jsonl",
+            ledger_root=base,
+        )
+        cfg_b = self.dl.HardStopConfig(
+            budget_line="B-01",
+            registration_id="reg-inst-b",
+            authorization_seq=1,
+            limit_total_usd_micros=10_000,
+            part_limits_usd_micros={"main": 10_000},
+            dispatches_path=dir_b / "dispatches.jsonl",
+            inflight_log_path=dir_b / "inflight.jsonl",
+            ledger_root=base,
+        )
+        with self.dl.HardStopDispatchLedger.initialize_new(cfg_a) as la:
+            inst_a = la.ledger_instance_id
+            self.assertTrue(self.dl.is_valid_ledger_instance_id(inst_a))
+        with self.dl.HardStopDispatchLedger.initialize_new(cfg_b) as lb:
+            inst_b = lb.ledger_instance_id
+            self.assertTrue(self.dl.is_valid_ledger_instance_id(inst_b))
+            self.assertNotEqual(inst_a, inst_b)
+        # Reopen via recover() preserves exact ledger_instance_id.
+        with self.dl.HardStopDispatchLedger(cfg_a) as la2:
+            la2.recover()
+            self.assertEqual(la2.ledger_instance_id, inst_a)
+        # Removing ledger_instance_id from WAL header MUST fail closed as LedgerDamagedError!
+        wal_path = dir_a / "inflight.jsonl"
+        hdr = json.loads(wal_path.read_text(encoding="utf-8").splitlines()[0])
+        hdr.pop("ledger_instance_id")
+        wal_path.write_text(json.dumps(hdr, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8")
+        with self.dl.HardStopDispatchLedger(cfg_a) as la3:
+            with self.assertRaisesRegex(self.dl.LedgerDamagedError, "ledger_instance_id"):
+                la3.recover()
 
     def test_isolated_relative_inflight_and_prior_paths_refused(self) -> None:
         """Relative inflight_log_path, prior dispatches_path, and prior inflight_log_path are each individually refused."""

@@ -662,6 +662,8 @@ def verify_manifest(backup):
 # - `rsia.management_private_input.v2` is cleared by revocation cleanup.
 # - `rsia.finding_ack.v1` is non-ledger watcher acknowledgement state restored
 #   verbatim and garbage-collected at capacity.
+# - `rsia.release_candidate.v3` is not written by this build; the two earlier
+#   candidate versions are not compared either.
 # - `rsia.delivery_surface.v1` and `rsia.delivery_surface_selection.v1` hold
 #   neither source content nor consumed budget/alpha/holdout/dispatch accounting
 #   (`cleanup = keep_metadata`, `occurrence_time = none`). `rsia serve` writes
@@ -675,15 +677,23 @@ def verify_manifest(backup):
 NOT_PROTECTED_SCHEMAS = (
     "rsia.management_private_input.v2",
     "rsia.finding_ack.v1",
+    "rsia.release_candidate.v3",
     "rsia.delivery_surface.v1",
     "rsia.delivery_surface_selection.v1",
 )
-# These formats are restored with the database and are not compared item-by-item against the trusted store.
+# These formats are restored with the database and are not compared item-by-item against the trusted store:
+# - `rsia.instance_kind.v1` is written once, on the first start, before any backup can exist (plan2:D-36).
+# - `rsia.environment_signature.v1` holds only public attribution metadata (`cleanup = keep_metadata`)
+#   persisted atomically with its protected `formal_evaluation_v2` report and checked through the
+#   immutable attribution columns of `view_report_index` in `PROJECTION_IMMUTABLE_TABLES`, while the
+#   external trusted store does not separately mirror raw `rsia.environment_signature.v1` artifact rows
+#   (plan2:AM-52, plan2:D-87, plan2:AM-47).
 UNCOMPARED_STORED_SCHEMAS = (
     "rsia.registered_formal_host.v3",
     "rsia.formal_principal_set_observation.v2",
     "rsia.formal_registration_version.v1",
     "rsia.host_certification.v1",
+    "rsia.instance_kind.v1",
     "rsia.environment_signature.v1",
 )
 

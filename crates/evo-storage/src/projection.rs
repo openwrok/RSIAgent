@@ -183,6 +183,7 @@ pub async fn backfill_projections(store: &Store) -> Result<BackfillReport> {
         .map_err(internal)?;
     let mut sources = collect(&mut tx).await?;
     read_audit_times(&mut tx, &mut sources).await?;
+    verify_environment_signature_witnesses(&mut tx, &store.audit_chain, &mut sources).await?;
     bind_authority_digests(&mut tx, &mut sources).await?;
     let migrated = migration_time(&mut tx).await?;
     let mut report = sources.report();
@@ -320,6 +321,7 @@ struct FormalReport {
 
 struct ReportEnvironmentSignature {
     physical_id: String,
+    body_digest: String,
     subject_digest: String,
     grader_isolation: Option<String>,
     applicable_config_json: String,
@@ -725,7 +727,10 @@ fn parse_environment_signature(
     id: &str,
     body: &str,
 ) -> Option<(String, ReportEnvironmentSignature)> {
-    let value: Value = serde_json::from_str(body).ok()?;
+    let value: Value = serde_json::from_str::<evo_core::contract::StrictJsonValue>(body)
+        .ok()?
+        .0;
+    let body_digest = canonical_fingerprint(&value).ok()?;
     let map = value.as_object()?;
     if map.get("schema_version").and_then(Value::as_str) != Some(ENVIRONMENT_SIGNATURE) {
         return None;
@@ -780,6 +785,7 @@ fn parse_environment_signature(
         report_id.to_owned(),
         ReportEnvironmentSignature {
             physical_id: id.to_owned(),
+            body_digest,
             subject_digest: subject_digest.to_owned(),
             grader_isolation,
             applicable_config_json,
@@ -788,6 +794,46 @@ fn parse_environment_signature(
             revoked: false,
         },
     ))
+}
+
+/// Drops any stored `rsia.environment_signature.v1` whose body lacks an
+/// authenticated `Role::Evaluator` content witness in the verified audit chain
+/// (`plan2:AM-52`, `plan2:D-87`, `plan2:H1-03`). Audit-chain integrity errors
+/// propagate rather than being silently ignored.
+async fn verify_environment_signature_witnesses(
+    tx: &mut Transaction<'_, Sqlite>,
+    audit_chain: &crate::AuditChainCache,
+    sources: &mut Sources,
+) -> Result<()> {
+    let mut unwitnessed = Vec::new();
+    for (key, sig) in &sources.environment_signatures {
+        let operation = format!(
+            "formal.evaluator.content.v1.{}",
+            fingerprint(&(key.0.as_str(), "artifact", sig.physical_id.as_str()))?
+        );
+        let entity = fingerprint(&(
+            key.0.as_str(),
+            "artifact",
+            sig.physical_id.as_str(),
+            sig.body_digest.as_str(),
+        ))?;
+        if !crate::has_role_audit_witness_in_tx(
+            tx,
+            audit_chain,
+            &key.0,
+            evo_core::Role::Evaluator,
+            &operation,
+            &entity,
+        )
+        .await?
+        {
+            unwitnessed.push(key.clone());
+        }
+    }
+    for key in unwitnessed {
+        sources.environment_signatures.remove(&key);
+    }
+    Ok(())
 }
 
 fn classify(sources: &mut Sources, namespace: String, kind: &str, id: String, body: &str) {

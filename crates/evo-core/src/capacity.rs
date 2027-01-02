@@ -310,6 +310,8 @@ pub const FINDING_ACKS_LIMIT_NAME: &str = "finding_acks";
 pub const MAX_DEV_PROFILE_RECORDS_PER_NAMESPACE: u64 = 1;
 pub const MAX_DEV_PARENT_SELECTIONS: u64 = 1_200;
 pub const MAX_INSTANCE_KIND_RECORDS: u64 = 1;
+/// Registered capacity bound name for `rsia.instance_kind.v1` (`plan2:D-36`, `plan2:D-81`).
+pub const INSTANCE_KIND_RECORDS_LIMIT_NAME: &str = "instance_kind_records";
 pub const MAX_DELIVERY_SURFACE_RECORDS: u64 = 10_000;
 pub const MAX_DELIVERY_SURFACE_SELECTIONS_PER_POINTER: u64 = 1;
 pub const DELIVERY_SURFACE_RECORDS_CAPACITY_NAME: &str = "delivery_surface_records";

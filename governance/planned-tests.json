@@ -10,7 +10,7 @@
       "asserts": [
         "with the count one below 100, one more write succeeds"
       ],
-      "state": "planned",
+      "state": "present",
       "stage": "A-1"
     },
     {
@@ -23,7 +23,7 @@
         "details.limit_name is bank_count",
         "no row is written"
       ],
-      "state": "planned",
+      "state": "present",
       "stage": "A-1"
     },
     {
@@ -34,7 +34,7 @@
       "asserts": [
         "at 1999 active records a new signal is written"
       ],
-      "state": "planned",
+      "state": "present",
       "stage": "A-1"
     },
     {
@@ -46,7 +46,7 @@
         "at 2000 a superseding candidate is written and a new signal is skipped as active_capacity_skipped",
         "if only new signals remain: 409 memory_capacity_exceeded, limit_name active_records_shared, zero writes"
       ],
-      "state": "planned",
+      "state": "present",
       "stage": "A-1"
     },
     {
@@ -58,7 +58,7 @@
         "at 2000, new signals together with candidates left unwritten for another reason (byte-identical to the old version), nothing written in total: 409 memory_capacity_exceeded, limit_name active_records_shared",
         "zero writes"
       ],
-      "state": "planned",
+      "state": "present",
       "stage": "A-1"
     },
     {
@@ -69,7 +69,7 @@
       "asserts": [
         "with the count one below 1000, one more write succeeds"
       ],
-      "state": "planned",
+      "state": "present",
       "stage": "A-1"
     },
     {
@@ -82,7 +82,7 @@
         "if only new signals remain: 409 memory_capacity_exceeded, limit_name active_records_session, zero writes",
         "a project-layer write still succeeds"
       ],
-      "state": "planned",
+      "state": "present",
       "stage": "A-1"
     },
     {
@@ -93,7 +93,7 @@
       "asserts": [
         "with the count one below 500000, one more write succeeds"
       ],
-      "state": "planned",
+      "state": "present",
       "stage": "A-1"
     },
     {
@@ -106,7 +106,7 @@
         "details.limit_name is records_total",
         "no row is written"
       ],
-      "state": "planned",
+      "state": "present",
       "stage": "A-1"
     },
     {
@@ -117,7 +117,7 @@
       "asserts": [
         "with the count one below 1000000, one more write succeeds"
       ],
-      "state": "planned",
+      "state": "present",
       "stage": "A-1"
     },
     {
@@ -128,7 +128,7 @@
       "asserts": [
         "at 1000000 an ingest answers 409 memory_capacity_exceeded, limit_name diff_events, zero writes"
       ],
-      "state": "planned",
+      "state": "present",
       "stage": "A-1"
     },
     {
@@ -140,7 +140,7 @@
         "at 1000000 events memory.records.archive and memory.cleanup.run still complete",
         "their events, revocation cleanup events included, are written and counted"
       ],
-      "state": "planned",
+      "state": "present",
       "stage": "A-1"
     },
     {
@@ -151,7 +151,7 @@
       "asserts": [
         "a successor whose closure is within 9000 nodes inherits the old version"
       ],
-      "state": "planned",
+      "state": "present",
       "stage": "A-1"
     },
     {
@@ -163,7 +163,7 @@
         "over 9000 nodes ingest_trace writes the record without inheriting the old version",
         "gap_reasons records lineage_restarted"
       ],
-      "state": "planned",
+      "state": "present",
       "stage": "A-1"
     },
     {
@@ -293,7 +293,7 @@
       "asserts": [
         "with the count one below 50000, one more write succeeds"
       ],
-      "state": "planned",
+      "state": "present",
       "stage": "A-1"
     },
     {
@@ -306,7 +306,7 @@
         "details.limit_name is ingests",
         "no row is written"
       ],
-      "state": "planned",
+      "state": "present",
       "stage": "A-1"
     },
     {
@@ -317,7 +317,7 @@
       "asserts": [
         "spans of 16384 bytes are stored whole"
       ],
-      "state": "planned",
+      "state": "present",
       "stage": "A-1"
     },
     {
@@ -328,7 +328,7 @@
       "asserts": [
         "longer spans are truncated deterministically and echo_spans_truncated is 1"
       ],
-      "state": "planned",
+      "state": "present",
       "stage": "A-1"
     },
     {
@@ -339,7 +339,7 @@
       "asserts": [
         "with the count one below 20000, one more write succeeds"
       ],
-      "state": "planned",
+      "state": "present",
       "stage": "A-1"
     },
     {
@@ -350,7 +350,7 @@
       "asserts": [
         "at 20000 the write succeeds, no patch is stored and code_round_skipped is reported"
       ],
-      "state": "planned",
+      "state": "present",
       "stage": "A-1"
     },
     {
@@ -361,7 +361,7 @@
       "asserts": [
         "with the count one below 20000, one more write succeeds"
       ],
-      "state": "planned",
+      "state": "present",
       "stage": "A-1"
     },
     {
@@ -372,7 +372,7 @@
       "asserts": [
         "at 20000 the write succeeds, no patch is stored and code_round_skipped is reported"
       ],
-      "state": "planned",
+      "state": "present",
       "stage": "A-1"
     },
     {
@@ -383,7 +383,7 @@
       "asserts": [
         "a patch of 1048576 bytes is stored"
       ],
-      "state": "planned",
+      "state": "present",
       "stage": "A-1"
     },
     {
@@ -394,7 +394,7 @@
       "asserts": [
         "a patch one byte longer is not stored"
       ],
-      "state": "planned",
+      "state": "present",
       "stage": "A-1"
     },
     {
@@ -452,7 +452,7 @@
         "maximal fields yield at most 5712 posting rows",
         "there is no separate refusal"
       ],
-      "state": "planned",
+      "state": "present",
       "stage": "A-1"
     },
     {
@@ -464,7 +464,7 @@
         "before and after each A-1 case the three counter columns of memory_banks equal the actual row counts",
         "the query log shows no COUNT(*) on memory tables inside the write transaction"
       ],
-      "state": "planned",
+      "state": "present",
       "stage": "A-1"
     },
     {
@@ -487,7 +487,7 @@
       "asserts": [
         "rows of the new memory and routing tables are removed only by the three deletion paths and postings upkeep"
       ],
-      "state": "planned",
+      "state": "present",
       "stage": "A-1"
     },
     {
