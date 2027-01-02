@@ -6614,6 +6614,7 @@ async fn ensure_budget_call_ref_typed(
         call_id: call.call_id.clone(),
         source_ids,
     };
+    let body = serde_json::to_string(&reference).map_err(internal)?;
     let old: Option<String> = sqlx::query_scalar(
         "SELECT body FROM objects WHERE namespace=? AND kind='artifact' AND id=?",
     )
@@ -6623,18 +6624,26 @@ async fn ensure_budget_call_ref_typed(
     .await
     .map_err(internal)?;
     if let Some(old) = old {
+        if old.len() > MAX_BUDGET_CALL_REF_BYTES {
+            return Err(Error::Internal);
+        }
         let old: BudgetCallRef = serde_json::from_str(&old).map_err(internal)?;
         if old != reference {
             return Ok(Err(BudgetPreDispatchRefusal::SourceClosureChanged));
         }
         return Ok(Ok(old));
     }
+    if body.len() > MAX_BUDGET_CALL_REF_BYTES {
+        return Ok(Err(BudgetPreDispatchRefusal::InvalidRequest {
+            message: format!("budget call reference exceeds {MAX_BUDGET_CALL_REF_BYTES} bytes"),
+        }));
+    }
     crate::ensure_level0_revoke_watermark_for_write(tx, ctx.namespace()).await?;
     sqlx::query("INSERT INTO objects(namespace,kind,id,owner,body) VALUES(?,'artifact',?,?,?)")
         .bind(ctx.namespace())
         .bind(&reference.id)
         .bind(ctx.actor())
-        .bind(serde_json::to_string(&reference).map_err(internal)?)
+        .bind(&body)
         .execute(&mut **tx)
         .await
         .map_err(internal)?;
@@ -7374,4 +7383,297 @@ async fn insert_event(
     .await
     .map_err(internal)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod budget_call_ref_limit_tests {
+    use super::*;
+    use crate::Store;
+    use evo_core::{Context, Error, Role, hash};
+    use serde_json::json;
+
+    fn sources_for_exact_ref_bytes(
+        namespace: &str,
+        billing_scope: &str,
+        call_id: &str,
+        target_bytes: usize,
+    ) -> Vec<String> {
+        let digest =
+            fingerprint(&("rsia.budget_call_ref.v1", namespace, billing_scope, call_id)).unwrap();
+        let ref_id = format!("budget-ref-{}", &digest[..32]);
+        let measure = |source_ids: &[String]| {
+            let candidate = BudgetCallRef {
+                id: ref_id.clone(),
+                schema_version: "rsia.budget_call_ref.v1".into(),
+                namespace: namespace.into(),
+                billing_scope: billing_scope.into(),
+                call_id: call_id.into(),
+                source_ids: source_ids.to_vec(),
+            };
+            serde_json::to_string(&candidate).unwrap().len()
+        };
+        let mut ids = Vec::new();
+        let mut current = measure(&ids);
+        let mut idx = 0_usize;
+        while target_bytes - current > 131 {
+            let prefix = format!("s{idx:04}-");
+            let item = format!("{prefix}{}", "a".repeat(100 - prefix.len()));
+            current += item.len() + 2 + usize::from(!ids.is_empty());
+            ids.push(item);
+            idx += 1;
+        }
+        let comma = usize::from(!ids.is_empty());
+        let last_len = target_bytes - current - comma - 2;
+        assert!(
+            (8..=128).contains(&last_len),
+            "unexpected trailing source id length {last_len}"
+        );
+        let prefix = format!("z{idx:04}-");
+        let last = format!("{prefix}{}", "b".repeat(last_len - prefix.len()));
+        ids.push(last);
+        ids.sort();
+        assert_eq!(measure(&ids), target_bytes);
+        ids
+    }
+
+    async fn table_row_snapshot(store: &Store, billing_scope: &str) -> (Vec<i64>, (i64, i64)) {
+        let counts = vec![
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM root_budget_calls")
+                .fetch_one(&store.pool)
+                .await
+                .unwrap(),
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM root_budget_events")
+                .fetch_one(&store.pool)
+                .await
+                .unwrap(),
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM root_budget_dispatch_groups")
+                .fetch_one(&store.pool)
+                .await
+                .unwrap(),
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM root_budget_stage_plan_calls")
+                .fetch_one(&store.pool)
+                .await
+                .unwrap(),
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM objects")
+                .fetch_one(&store.pool)
+                .await
+                .unwrap(),
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM dependencies")
+                .fetch_one(&store.pool)
+                .await
+                .unwrap(),
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM revoke_watermark")
+                .fetch_one(&store.pool)
+                .await
+                .unwrap(),
+        ];
+        let budget_row = sqlx::query(
+            "SELECT spent_micros, reserved_micros FROM root_budgets WHERE billing_scope=?",
+        )
+        .bind(billing_scope)
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+        let money = (
+            budget_row.try_get::<i64, _>("spent_micros").unwrap(),
+            budget_row.try_get::<i64, _>("reserved_micros").unwrap(),
+        );
+        (counts, money)
+    }
+
+    #[tokio::test]
+    async fn budget_call_ref_enforces_256k_cap_at_reservation_and_settles_at_exact_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("budget-ref-cap.sqlite3"))
+            .await
+            .unwrap();
+        let ns = "ns-ref-cap";
+        let scope = "scope-ref-cap";
+        let admin = Context::new(ns, "admin", Role::Admin).unwrap();
+        let host = Context::new(ns, "host", Role::Host).unwrap();
+        store
+            .authorize_root_budget(
+                &admin,
+                &RootBudgetAuthorization {
+                    root_budget_id: "root-ref-cap".into(),
+                    billing_scope: scope.into(),
+                    allowed_namespaces: vec![ns.into()],
+                    currency: "USD".into(),
+                    pricing_version: "price-v1".into(),
+                    payment_subject: "payer-ref-cap".into(),
+                    authorization_receipt_digest: hash(b"auth-ref-cap"),
+                    per_call_cap_micros: 100,
+                    total_limit_micros: 1_000,
+                    created_at: 1,
+                },
+            )
+            .await
+            .unwrap();
+
+        let make_reservation = |call_id: &str| {
+            let req = BudgetArtifact::from_serializable(
+                "rsia.model_request.v1",
+                &json!({"call_id": call_id}),
+            )
+            .unwrap();
+            BudgetCallReservation {
+                billing_scope: scope.into(),
+                call_id: call_id.into(),
+                dispatch_group_id: "grp-ref-cap".into(),
+                stage: BudgetStage::Reflection,
+                actual_input_digest: hash(call_id.as_bytes()),
+                request_artifact: Some(req),
+                max_cost_micros: 50,
+                lease_token: format!("lease-{call_id}"),
+                lease_until: 500,
+                now: 10,
+            }
+        };
+
+        // 1) Over limit by +1 byte (MAX_BUDGET_CALL_REF_BYTES + 1): refused at
+        //    reservation with existing pre-dispatch refusal and zero DB writes.
+        let before = table_row_snapshot(&store, scope).await;
+        let over_call_id = "call-over-by-one";
+        let over_sources =
+            sources_for_exact_ref_bytes(ns, scope, over_call_id, MAX_BUDGET_CALL_REF_BYTES + 1);
+        let over_req = make_reservation(over_call_id);
+
+        let typed_over = store
+            .reserve_budget_call_with_sources_typed(&host, &over_req, &over_sources)
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                typed_over,
+                Err(BudgetPreDispatchRefusal::InvalidRequest { .. })
+            ),
+            "expected pre-dispatch InvalidRequest refusal for +1 byte ref, got {typed_over:?}"
+        );
+        assert_eq!(
+            table_row_snapshot(&store, scope).await,
+            before,
+            "Store typed reservation refusal must write zero database rows"
+        );
+
+        let untyped_over = store
+            .reserve_budget_call_with_sources(&host, &over_req, &over_sources)
+            .await;
+        assert!(
+            matches!(untyped_over, Err(Error::Invalid(_))),
+            "expected Error::Invalid for +1 byte ref, got {untyped_over:?}"
+        );
+        assert_eq!(
+            table_row_snapshot(&store, scope).await,
+            before,
+            "Store untyped reservation refusal must write zero database rows"
+        );
+
+        {
+            let mut session = store.session().await.unwrap();
+            let session_over = session
+                .reserve_budget_call_with_stage_plan_typed(
+                    &host,
+                    &over_req,
+                    &over_sources,
+                    &StagePlanAttribution::Unattributed,
+                )
+                .await
+                .unwrap();
+            assert!(
+                matches!(
+                    session_over,
+                    Err(BudgetPreDispatchRefusal::InvalidRequest { .. })
+                ),
+                "expected Session pre-dispatch InvalidRequest refusal, got {session_over:?}"
+            );
+            session.commit().await.unwrap();
+        }
+        assert_eq!(
+            table_row_snapshot(&store, scope).await,
+            before,
+            "Session reservation savepoint rollback must leave zero database rows even after commit"
+        );
+
+        // 2) Exact boundary (MAX_BUDGET_CALL_REF_BYTES): reserves, dispatches,
+        //    and settles cleanly to Finalized.
+        let exact_call_id = "call-exact-cap";
+        let exact_sources =
+            sources_for_exact_ref_bytes(ns, scope, exact_call_id, MAX_BUDGET_CALL_REF_BYTES);
+        let exact_req = make_reservation(exact_call_id);
+        let reserved = store
+            .reserve_budget_call_with_sources_typed(&host, &exact_req, &exact_sources)
+            .await
+            .unwrap()
+            .expect("exact MAX_BUDGET_CALL_REF_BYTES reservation must succeed");
+        assert_eq!(reserved.state, BudgetCallState::Reserved);
+
+        let expected_ref_digest =
+            fingerprint(&("rsia.budget_call_ref.v1", ns, scope, exact_call_id)).unwrap();
+        let expected_ref_id = format!("budget-ref-{}", &expected_ref_digest[..32]);
+        let stored_body: String = sqlx::query_scalar(
+            "SELECT body FROM objects WHERE namespace=? AND kind='artifact' AND id=?",
+        )
+        .bind(ns)
+        .bind(&expected_ref_id)
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+        assert_eq!(stored_body.len(), MAX_BUDGET_CALL_REF_BYTES);
+
+        let fence = BudgetCallFence {
+            billing_scope: scope.into(),
+            call_id: exact_call_id.into(),
+            actual_input_digest: exact_req.actual_input_digest.clone(),
+            lease_token: reserved.lease_token.clone(),
+            lease_epoch: reserved.lease_epoch,
+            now: 20,
+        };
+        let dispatched = store.begin_budget_dispatch(&host, &fence).await.unwrap();
+        assert!(dispatched.new_dispatch);
+        assert_eq!(dispatched.call.state, BudgetCallState::Dispatched);
+
+        let transport_artifact =
+            BudgetArtifact::from_serializable("rsia.model_transport.v1", &json!({"ok": true}))
+                .unwrap();
+        let usable_response = BudgetArtifact::from_serializable(
+            "rsia.model_response.v1",
+            &json!({"status": "usable", "output": "ok"}),
+        )
+        .unwrap();
+        let blocked_response = BudgetArtifact::from_serializable(
+            "rsia.model_response.v1",
+            &json!({"status": "blocked"}),
+        )
+        .unwrap();
+        let settled = store
+            .settle_model_budget_call(
+                &host,
+                &BudgetCallFence { now: 30, ..fence },
+                &UsageCharge {
+                    amount_micros: 12,
+                    currency: "USD".into(),
+                    pricing_version: "price-v1".into(),
+                    provider_request_id: "prov-exact-cap".into(),
+                    usage_record_id: "usage-exact-cap".into(),
+                    output_digest: Some(hash(b"ok")),
+                },
+                &ModelCallSettlementEvidence {
+                    provenance: BudgetExecutionProvenance::Fixture,
+                    actual_model_digest: Some(hash(b"model-v1")),
+                    transport_artifact,
+                    usable_response: Some(usable_response),
+                    blocked_response,
+                    forced_block_reason: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(settled.call.state, BudgetCallState::Finalized);
+        assert_eq!(settled.call.actual_cost_micros, Some(12));
+        let (_, (spent, reserved_micros)) = table_row_snapshot(&store, scope).await;
+        assert_eq!(spent, 12);
+        assert_eq!(reserved_micros, 0);
+
+        store.close().await;
+    }
 }
