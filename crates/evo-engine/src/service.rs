@@ -9,7 +9,7 @@ use crate::evidence::{StoredTraceAuthority, load_stored_source, store_trace_auth
 use crate::release_store::{
     CompletePrepareRunRequest, HostApplicationRecord,
     LoadedRunApplicationSnapshot as RunApplicationSnapshot, PersistentRelease, PrepareRunRequest,
-    ReadCandidate, ReleaseStore, TrustedHostExecutionEvidence,
+    ReleaseStore, TrustedHostExecutionEvidence,
 };
 use evo_core::contract::{AppliedReceipt, CapabilityLevel};
 pub use evo_core::prepare_contract::{CompleteHostPrepareConfig, HostPrepareConfig};
@@ -1267,9 +1267,12 @@ impl HostService {
         let release: PersistentRelease = session
             .need(&self.trusted_host, "release", release_id)
             .await?;
-        let candidate: ReadCandidate = session
-            .need(&self.trusted_host, "artifact", &release.candidate_id)
-            .await?;
+        let candidate = crate::release_store::need_unredacted_read_candidate(
+            &mut session,
+            &self.trusted_host,
+            &release.candidate_id,
+        )
+        .await?;
         candidate.current()?;
         crate::release_store::validate_read_candidate_in_session(
             &mut session,

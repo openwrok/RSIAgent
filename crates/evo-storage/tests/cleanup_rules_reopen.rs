@@ -3,8 +3,11 @@
 
 use evo_core::capacity::CapacityItem;
 use evo_core::extraction_permit::ExtractionPermit;
-use evo_core::{Context, Error, Role, hash};
+use evo_core::{Context, Error, Role, fingerprint, hash};
 use evo_storage::Store;
+use evo_storage::budget::{
+    BudgetArtifact, BudgetCallReservation, BudgetStage, RootBudgetAuthorization,
+};
 use evo_storage::lifecycle::{
     CLEANUP_RULES_VERSION, CleanupReopenReport, CleanupState, LifecycleStore, ReopenedCleanupJob,
     TypedObjectRef, read_control_plane_facts,
@@ -145,7 +148,7 @@ async fn table_dump(path: &Path, query: &'static str) -> Vec<String> {
 
 #[tokio::test]
 async fn new_revoke_job_records_cleanup_rules_applied_and_reopen_is_noop() {
-    const { assert!(CLEANUP_RULES_VERSION == 1) };
+    const { assert!(CLEANUP_RULES_VERSION == 3) };
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("rsia.sqlite3");
     let store = Store::open(&path).await.unwrap();
@@ -563,13 +566,20 @@ async fn reopen_selectively_reopens_outdated_and_malformed_and_supports_version_
         .unwrap();
     assert_eq!(report.jobs_scanned, 4);
     let ids: Vec<&str> = report.reopened.iter().map(|r| r.job_id.as_str()).collect();
-    // Initial Phase-2 build uses CLEANUP_RULES_VERSION == 1: j_cur and j_v1 are
-    // already at version 1 and must remain untouched; j_v0 (no event -> 0) and
-    // j_bad (malformed event -> 0) are reopened to version 1.
+    // Current build uses CLEANUP_RULES_VERSION == 3: j_cur is already at
+    // version 3 and must remain untouched; j_v1 (rules_version 1 < 3), j_v0
+    // (no event -> 0), and j_bad (malformed event -> 0) are reopened to 3.
     assert!(!ids.contains(&j_cur.job_id.as_str()));
-    assert!(!ids.contains(&j_v1.job_id.as_str()));
+    assert!(ids.contains(&j_v1.job_id.as_str()));
     assert!(ids.contains(&j_v0.job_id.as_str()));
     assert!(ids.contains(&j_bad.job_id.as_str()));
+    let v1_entry = report
+        .reopened
+        .iter()
+        .find(|r| r.job_id == j_v1.job_id)
+        .unwrap();
+    assert_eq!(v1_entry.from_version, 1);
+    assert_eq!(v1_entry.to_version, CLEANUP_RULES_VERSION);
     let v0_entry = report
         .reopened
         .iter()
@@ -594,7 +604,7 @@ async fn reopen_selectively_reopens_outdated_and_malformed_and_supports_version_
         CleanupState::Complete
     );
 
-    // Bumping target_version by +1 (1 -> 2) reopens all 4 jobs (including j_cur and j_v1).
+    // Bumping target_version by +1 (3 -> 4) reopens all 4 jobs (including j_cur).
     let bumped = LifecycleStore::reopen_outdated_cleanup_jobs_to_version(
         &store,
         CLEANUP_RULES_VERSION + 1,
@@ -619,7 +629,7 @@ async fn reopen_selectively_reopens_outdated_and_malformed_and_supports_version_
         CleanupState::Pending
     );
 
-    // Re-running at target_version = 2 is a zero-reopen no-op.
+    // Re-running at target_version = CLEANUP_RULES_VERSION + 1 is a zero-reopen no-op.
     let bumped_again = LifecycleStore::reopen_outdated_cleanup_jobs_to_version(
         &store,
         CLEANUP_RULES_VERSION + 1,
@@ -1921,4 +1931,286 @@ async fn restore_scrub_resets_and_stamps_half_finished_v0_running_job() {
         s.commit().await.unwrap();
     }
     store.close().await;
+}
+
+/// A cleanup job that completed under rules version `1` (before version `2`
+/// formal capture redaction and version `3` indirect `rsia.budget_call_ref.v1`
+/// ledger redaction) must reopen on startup under `CLEANUP_RULES_VERSION == 3`,
+/// clear both previously missed classes when continued, reach `Complete` with
+/// `{"rules_version": 3}`, and perform zero SQLite writes on subsequent startup
+/// (`plan2:D-124`, `plan2:AM-58`, `plan2:LC-07`).
+#[tokio::test]
+async fn completed_v1_job_reopens_on_startup_under_v3_and_cleans_formal_capture_and_indirect_budget_ref()
+ {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("reopen-v1-to-v3.sqlite3");
+    let store = Store::open(&path).await.unwrap();
+    let admin = ctx("n", "admin", Role::Admin);
+    let host = ctx("n", "broker", Role::Host);
+    let scope = "scope-reopen-v3";
+    let call_id = "call-indirect-v3";
+
+    put_source(&store, "n", "S-v1-upgrade").await;
+    put_object(
+        &store,
+        "n",
+        "run",
+        "S-live",
+        &json!({"id": "S-live", "payload": "unrevoked-live-run-body"}),
+        None,
+    )
+    .await;
+
+    // Version-2 content class: formal provider capture depending on S-v1-upgrade.
+    let capture_plain = json!({
+        "id": "capture-v2",
+        "schema_version": "rsia.actual_formal_provider_capture.v1",
+        "provider_response_utf8": format!("RAW-CAPTURE-{SECRET_TEXT}"),
+    });
+    put_object(
+        &store,
+        "n",
+        "artifact",
+        "capture-v2",
+        &capture_plain,
+        Some("S-v1-upgrade"),
+    )
+    .await;
+
+    // Version-3 content class: budget call whose request names only S-live while
+    // its canonical `rsia.budget_call_ref.v1` depends indirectly on S-v1-upgrade
+    // via `budget-ref -> mid-v3 -> S-v1-upgrade`.
+    store
+        .authorize_root_budget(
+            &admin,
+            &RootBudgetAuthorization {
+                root_budget_id: "root-reopen-v3".into(),
+                billing_scope: scope.into(),
+                allowed_namespaces: vec!["n".into()],
+                currency: "USD".into(),
+                pricing_version: "price-v1".into(),
+                payment_subject: "payer-1".into(),
+                authorization_receipt_digest: hash(b"auth-reopen-v3"),
+                per_call_cap_micros: 100,
+                total_limit_micros: 1_000,
+                created_at: 1,
+            },
+        )
+        .await
+        .unwrap();
+    let req_artifact = BudgetArtifact::from_serializable(
+        "rsia.model_request.artifact.v1",
+        &json!({
+            "request_id": call_id,
+            "source_closure": [{"id": "S-live", "digest": hash(b"S-live")}],
+            "input": [{"content": format!("RAW-BUDGET-REQ-{SECRET_TEXT}")}],
+        }),
+    )
+    .unwrap();
+    store
+        .reserve_budget_call_with_sources(
+            &host,
+            &BudgetCallReservation {
+                billing_scope: scope.into(),
+                call_id: call_id.into(),
+                dispatch_group_id: "grp-reopen-v3".into(),
+                stage: BudgetStage::Reflection,
+                actual_input_digest: hash(b"input-reopen-v3"),
+                request_artifact: Some(req_artifact.clone()),
+                max_cost_micros: 20,
+                lease_token: "lease-reopen-v3".into(),
+                lease_until: 10_000,
+                now: 5,
+            },
+            &["S-live".to_owned()],
+        )
+        .await
+        .unwrap();
+    let ref_digest = fingerprint(&("rsia.budget_call_ref.v1", "n", scope, call_id)).unwrap();
+    let ref_id = format!("budget-ref-{}", &ref_digest[..32]);
+    put_object(
+        &store,
+        "n",
+        "artifact",
+        "mid-v3",
+        &json!({
+            "id": "mid-v3",
+            "schema_version": "rsia.optimization.stage_fact.v1",
+            "kind": "step_completed",
+        }),
+        Some("S-v1-upgrade"),
+    )
+    .await;
+    {
+        let mut s = store.session().await.unwrap();
+        s.put_edge(&admin, "artifact", &ref_id, "artifact", "mid-v3")
+            .await
+            .unwrap();
+        s.commit().await.unwrap();
+    }
+
+    let job = LifecycleStore::begin_revoke(
+        &admin,
+        &store,
+        source_ref("S-v1-upgrade"),
+        "v1-to-v3 upgrade test",
+        10,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        drive_to_terminal(&store, "n", &job.job_id, 11).await,
+        CleanupState::Complete
+    );
+
+    // Restore the exact post-v1 completed state: job is Complete at rules_version 1,
+    // frontier expanded=1, while v2 capture and v3 indirect budget call remain unredacted.
+    put_object(&store, "n", "artifact", "capture-v2", &capture_plain, None).await;
+    store.close().await;
+    {
+        let mut conn = open_raw(&path).await;
+        sqlx::query(
+            "UPDATE root_budget_calls
+             SET request_artifact_schema=?, request_artifact_digest=?, request_artifact_body=?
+             WHERE billing_scope=? AND call_id=?",
+        )
+        .bind(&req_artifact.schema_version)
+        .bind(&req_artifact.digest)
+        .bind(&req_artifact.body)
+        .bind(scope)
+        .bind(call_id)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE revoke_cleanup_events SET details='{\"rules_version\":1}'
+             WHERE namespace='n' AND job_id=? AND event_kind='cleanup_rules_applied'",
+        )
+        .bind(&job.job_id)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        conn.close().await.unwrap();
+    }
+
+    // Reopen on startup under CLEANUP_RULES_VERSION == 3.
+    let store = Store::open(&path).await.unwrap();
+    let report = LifecycleStore::reopen_outdated_cleanup_jobs(&store, 500)
+        .await
+        .unwrap();
+    assert_eq!(report.current_rules_version, CLEANUP_RULES_VERSION);
+    assert_eq!(report.jobs_scanned, 1);
+    assert_eq!(
+        report.reopened,
+        vec![ReopenedCleanupJob {
+            namespace: "n".into(),
+            job_id: job.job_id.clone(),
+            source_kind: "run".into(),
+            source_id: "S-v1-upgrade".into(),
+            from_version: 1,
+            to_version: CLEANUP_RULES_VERSION,
+            previous_state: CleanupState::Complete,
+        }]
+    );
+
+    // Reopen transitions state to Pending without auto-cleaning content yet.
+    let reopened_status = LifecycleStore::cleanup_status(&admin, &store, &job.job_id)
+        .await
+        .unwrap();
+    assert_eq!(reopened_status.state, CleanupState::Pending);
+    assert_eq!(reopened_status.processed_nodes, 0);
+    {
+        let mut s = store.session().await.unwrap();
+        let cap: Value = s.need(&admin, "artifact", "capture-v2").await.unwrap();
+        assert_eq!(
+            cap["schema_version"],
+            "rsia.actual_formal_provider_capture.v1"
+        );
+        s.commit().await.unwrap();
+    }
+    let events = cleanup_events(&path, "n", &job.job_id).await;
+    assert!(events.iter().any(|(k, at, d)| {
+        k == "cleanup_resweep_reopened"
+            && *at == 500
+            && *d
+                == json!({
+                    "from_version": 1,
+                    "to_version": CLEANUP_RULES_VERSION,
+                    "previous_state": "complete",
+                })
+    }));
+    let latest_applied = events
+        .iter()
+        .rev()
+        .find(|(k, _, _)| k == "cleanup_rules_applied")
+        .expect("reopen must append cleanup_rules_applied");
+    assert_eq!(latest_applied.1, 500);
+    assert_eq!(
+        latest_applied.2,
+        json!({"rules_version": CLEANUP_RULES_VERSION})
+    );
+
+    // Continuing the reopened job under version 3 cleans both v2 capture and v3 indirect budget call.
+    assert_eq!(
+        drive_to_terminal(&store, "n", &job.job_id, 501).await,
+        CleanupState::Complete
+    );
+    {
+        let mut s = store.session().await.unwrap();
+        let cap: Value = s.need(&admin, "artifact", "capture-v2").await.unwrap();
+        assert_eq!(cap["schema_version"], "rsia.redacted.v1");
+        assert_eq!(
+            cap["original_schema"],
+            "rsia.actual_formal_provider_capture.v1"
+        );
+        assert!(!cap.to_string().contains(SECRET_TEXT));
+        s.commit().await.unwrap();
+    }
+    let call_after = store
+        .budget_call(&host, scope, call_id)
+        .await
+        .unwrap()
+        .expect("budget call remains for accounting");
+    assert_eq!(
+        call_after.request_artifact.as_ref().unwrap().schema_version,
+        "rsia.redacted.v1"
+    );
+    {
+        let mut conn = open_raw(&path).await;
+        let in_objects: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM objects WHERE instr(body, ?) > 0")
+                .bind(SECRET_TEXT)
+                .fetch_one(&mut conn)
+                .await
+                .unwrap();
+        let in_calls: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM root_budget_calls
+             WHERE instr(COALESCE(request_artifact_body, ''), ?) > 0
+                OR instr(COALESCE(transport_artifact_body, ''), ?) > 0
+                OR instr(COALESCE(response_artifact_body, ''), ?) > 0",
+        )
+        .bind(SECRET_TEXT)
+        .bind(SECRET_TEXT)
+        .bind(SECRET_TEXT)
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        conn.close().await.unwrap();
+        assert_eq!((in_objects, in_calls), (0, 0));
+    }
+
+    // Subsequent startup reopen sees version 3 and performs zero SQLite writes.
+    store.close().await;
+    let counter_before = sqlite_header_change_counter(&path);
+    let sha_before = hash(&std::fs::read(&path).unwrap());
+    let store = Store::open(&path).await.unwrap();
+    let again = LifecycleStore::reopen_outdated_cleanup_jobs(&store, 600)
+        .await
+        .unwrap();
+    assert_eq!(again.current_rules_version, CLEANUP_RULES_VERSION);
+    assert_eq!(again.jobs_scanned, 1);
+    assert!(again.reopened.is_empty());
+    store.close().await;
+    assert_eq!(sqlite_header_change_counter(&path), counter_before);
+    assert_eq!(hash(&std::fs::read(&path).unwrap()), sha_before);
 }

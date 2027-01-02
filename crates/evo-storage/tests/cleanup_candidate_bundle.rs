@@ -461,20 +461,53 @@ async fn retries_do_not_rewrite_a_cleared_bundle() {
     assert_eq!(fx.holding_text().await, Vec::<String>::new());
 }
 
-/// The job must stay `failed` while the database holds a provider capture: this
-/// build cannot clear it, and `failed` is what stops a false `complete`. A later
-/// change that classifies the capture has to change this assertion together with
-/// execution outputs, late receipts, the write side and source coverage.
+/// `rsia.actual_formal_provider_capture.v1` is redacted together with the
+/// candidate bundle so no raw provider response survives (`plan2:D-124`),
+/// while an unclassified capture version still fails the cleanup closed.
 #[tokio::test]
-async fn a_provider_capture_keeps_the_job_failed_while_the_bundle_is_cleared() {
-    const ERROR: &str = "blocked_unknown_scope:artifact:rsia.actual_formal_provider_capture.v1:";
-    // Before and after the candidate in the cleanup queue.
+async fn a_provider_capture_is_redacted_while_an_unknown_capture_version_fails_closed() {
+    const CAPTURE_SECRET: &str = "RAW-PROVIDER-RESPONSE-SENTINEL-A0A19";
+    // Before and after the candidate in the cleanup queue: v1 capture redacts
+    // cleanly and the cleanup completes.
     for capture in ["a-capture", "z-capture"] {
         let fx = Fixture::new().await;
         fx.source("n", "S").await;
         fx.bundle("n", "d1", BUNDLE_V3).await;
         fx.candidate("artifact", "c1", V2, "d1", "S").await;
-        let body = json!({"id":capture,"schema_version":"rsia.actual_formal_provider_capture.v1"});
+        let body = json!({
+            "id": capture,
+            "schema_version": "rsia.actual_formal_provider_capture.v1",
+            "provider_response_utf8": CAPTURE_SECRET,
+        });
+        fx.put("n", "artifact", capture, &body, Some("S")).await;
+        assert!(!fx.holding_text().await.is_empty());
+        let job = fx.begin("S").await.job_id;
+        let status = fx.drive(&job).await.0;
+        assert_eq!(status.state, CleanupState::Complete, "{status:?}");
+        assert_eq!(status.last_error, None);
+        assert_eq!(fx.holding_text().await, Vec::<String>::new());
+        fx.assert_cleared("d1", BUNDLE_V3).await;
+        let cleared_capture = fx.row("n", capture).await.0;
+        assert!(
+            !cleared_capture.contains(CAPTURE_SECRET),
+            "{cleared_capture}"
+        );
+        let parsed: Value = serde_json::from_str(&cleared_capture).unwrap();
+        assert_eq!(parsed["schema_version"], "rsia.redacted.v1");
+        assert_eq!(
+            parsed["original_schema"],
+            "rsia.actual_formal_provider_capture.v1"
+        );
+    }
+
+    // Unknown capture schema version still fails closed while clearing the bundle.
+    const ERROR: &str = "blocked_unknown_scope:artifact:rsia.actual_formal_provider_capture.v2:";
+    for capture in ["a-capture-v2", "z-capture-v2"] {
+        let fx = Fixture::new().await;
+        fx.source("n", "S").await;
+        fx.bundle("n", "d1", BUNDLE_V3).await;
+        fx.candidate("artifact", "c1", V2, "d1", "S").await;
+        let body = json!({"id":capture,"schema_version":"rsia.actual_formal_provider_capture.v2"});
         fx.put("n", "artifact", capture, &body, Some("S")).await;
         assert!(!fx.holding_text().await.is_empty());
         let job = fx.begin("S").await.job_id;

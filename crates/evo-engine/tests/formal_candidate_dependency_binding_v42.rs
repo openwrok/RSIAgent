@@ -2626,10 +2626,18 @@ async fn revocation_preserves_dispatched_unknown_usage_and_late_receipt_settleme
     .await;
     assert_eq!(stored_receipt["payload"], json!(late));
     let output_id = sid("evaluation_execution_output_v1", &late.output_artifact_id);
+    let stored_output = raw(&fx, "artifact", &output_id).await;
+    assert_eq!(stored_output["schema_version"], json!("rsia.redacted.v1"));
+    assert_eq!(stored_output["state"], json!("source_revoked"));
     assert_eq!(
-        raw(&fx, "artifact", &output_id).await["payload"]["output_digest"],
-        json!(late.output_digest)
+        stored_output["original_schema"],
+        json!("rsia.typed_artifact_envelope.v1")
     );
+    assert_eq!(
+        stored_output["metadata"]["record_kind"],
+        json!("evaluation_execution_output_v1")
+    );
+    assert!(!stored_output.to_string().contains("\"yes\""));
     let audit = r#"
 import json,sqlite3,sys
 con=sqlite3.connect('file:'+sys.argv[1]+'?mode=ro',uri=True)

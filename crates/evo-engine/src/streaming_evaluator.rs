@@ -34,7 +34,7 @@ use serde::{
 use serde_json::{Map, Number, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
-const CONTROL_KIND: &str = "registered_evaluation_control_v41";
+pub(crate) const CONTROL_KIND: &str = "registered_evaluation_control_v41";
 const HOLDOUT_KIND: &str = "protected_holdout_v41";
 const LEDGER_KIND: &str = "exposure_ledger_v1";
 const ALPHA_USE_KIND: &str = "alpha_claim_reservation_v1";
@@ -2391,9 +2391,12 @@ pub(crate) async fn live_task_candidate_in_session(
     if fingerprint(&expected)? != fingerprint(task)? {
         return Err(Error::Conflict("task differs from frozen ticket".into()));
     }
-    let candidate: crate::release_store::ReadCandidate = session
-        .need(ctx, "artifact", &ticket.candidate_digest)
-        .await?;
+    let candidate = crate::release_store::need_unredacted_read_candidate(
+        session,
+        ctx,
+        &ticket.candidate_digest,
+    )
+    .await?;
     candidate.current()?;
     if candidate.bundle_digest != ticket.candidate_bundle_digest
         || candidate.parent_digest != ticket.baseline_digest
@@ -2458,6 +2461,108 @@ pub(crate) async fn live_task_candidate_in_session(
         .await?;
     }
     Ok((candidate, control.billing_scope.clone()))
+}
+
+/// Checks inside the active `Session` whether any source in this ticket's or
+/// budget call's dependency closure has been revoked (`plan2:D-124`). Never
+/// uses namespace watermark movement alone, so revoking an unrelated source
+/// never alters an unrevoked ticket's output persistence.
+async fn ticket_sources_revoked_in_session(
+    session: &mut Session,
+    ctx: &Context,
+    ticket: &ReadEvaluationTicket,
+    billing_scope: &str,
+    budget_call_id: &str,
+) -> Result<bool> {
+    if session
+        .is_budget_call_source_revoked(ctx, billing_scope, budget_call_id)
+        .await?
+    {
+        return Ok(true);
+    }
+    if judge_dependency(ctx, session, "artifact", &ticket.candidate_digest)
+        .await?
+        .is_some()
+    {
+        return Ok(true);
+    }
+    if let Some(raw_cand) = session
+        .get::<evo_core::contract::StrictJsonValue>(ctx, "artifact", &ticket.candidate_digest)
+        .await?
+    {
+        if raw_cand.0.get("schema_version").and_then(Value::as_str) == Some("rsia.redacted.v1") {
+            return Ok(true);
+        }
+        if let Ok(candidate) = serde_json::from_value::<ReadCandidate>(raw_cand.0) {
+            for src in &candidate.sources {
+                if judge_dependency(ctx, session, &src.kind, &src.id)
+                    .await?
+                    .is_some()
+                {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    if let Some(binding) = &ticket.candidate_dependency_binding {
+        for src in &binding.sources {
+            if judge_dependency(ctx, session, &src.kind, &src.id)
+                .await?
+                .is_some()
+            {
+                return Ok(true);
+            }
+        }
+        for node in &binding.nodes {
+            if judge_dependency(ctx, session, &node.kind, &node.id)
+                .await?
+                .is_some()
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Checks whether a stored `evaluation_execution_output_v1` row (either
+/// unredacted or already replaced with its `rsia.redacted.v1` placeholder)
+/// matches the expected output artifact for idempotent receipt replay.
+async fn stored_output_matches_expected(
+    session: &mut Session,
+    ctx: &Context,
+    output_storage_id: &str,
+    expected_output: &ExecutionOutputArtifact,
+    expected_raw_digest: &str,
+) -> Result<Option<bool>> {
+    let Some(raw) = session
+        .get::<evo_core::contract::StrictJsonValue>(ctx, "artifact", output_storage_id)
+        .await?
+    else {
+        return Ok(None);
+    };
+    if raw.0.get("schema_version").and_then(Value::as_str) == Some("rsia.redacted.v1") {
+        let matches = raw.0.get("id").and_then(Value::as_str) == Some(output_storage_id)
+            && raw.0.get("original_schema").and_then(Value::as_str) == Some(ENVELOPE_SCHEMA)
+            && raw
+                .0
+                .get("metadata")
+                .and_then(|m| m.get("record_kind"))
+                .and_then(Value::as_str)
+                == Some(OUTPUT_KIND)
+            && raw.0.get("original_digest").and_then(Value::as_str) == Some(expected_raw_digest);
+        return Ok(Some(matches));
+    }
+    let Ok(envelope) =
+        serde_json::from_value::<TypedArtifactEnvelope<ExecutionOutputArtifact>>(raw.0)
+    else {
+        return Ok(Some(false));
+    };
+    let matches = envelope.schema_version == ENVELOPE_SCHEMA
+        && envelope.id == output_storage_id
+        && envelope.record_kind == OUTPUT_KIND
+        && fingerprint(&envelope.payload)? == fingerprint(expected_output)?;
+    Ok(Some(matches))
 }
 
 pub struct IndependentEvaluationControl;
@@ -3215,6 +3320,20 @@ impl IndependentEvaluationControl {
         if ticket.executor_actor != ctx.actor() || is_stopping(ticket.lifecycle) {
             return Err(Error::Forbidden);
         }
+        // Compute iterative source set L before closure/candidate validation so
+        // corrupt or unreadable lineage surfaces `source_lineage_unreadable`
+        // consistently with PrepareExecution (plan2:D-113, plan2:D-124).
+        let formal_sources = crate::boxed(|| {
+            crate::formal_authority::compute_candidate_source_set_l(
+                session,
+                ctx,
+                &ticket.candidate_digest,
+                Some(&ticket.candidate_bundle_digest),
+                Some(&ticket.baseline_digest),
+            )
+        })
+        .await
+        .map_err(crate::formal_authority::map_source_lineage_error_to_engine_error)?;
         validate_status_closure(session, ctx, &ticket, None).await?;
         ticket.require_current_new_use()?;
         // Dispatch spends holdout exposure, as ticket issue does.
@@ -3223,7 +3342,7 @@ impl IndependentEvaluationControl {
                 .await?;
         }
         let view = broker_view(&ticket, &request.target_id, request.side)?;
-        live_task_candidate_in_session(ctx, session, &view).await?;
+        let (_candidate, _) = live_task_candidate_in_session(ctx, session, &view).await?;
         if request.fence.billing_scope != control.billing_scope
             || request.fence.actual_input_digest != view.request_digest
         {
@@ -3244,6 +3363,14 @@ impl IndependentEvaluationControl {
                 "budget call is not a reserved member of this ticket".into(),
             ));
         }
+        session
+            .ensure_budget_call_sources_before_dispatch(
+                ctx,
+                &control.billing_scope,
+                &call.call_id,
+                &formal_sources,
+            )
+            .await?;
         bind_slot(
             ticket.target_mut(&request.target_id)?,
             ExecutionSlotBinding {
@@ -3329,12 +3456,9 @@ impl IndependentEvaluationControl {
                 "execution request differs from the frozen ticket member".into(),
             ));
         }
+        let billing_scope = control_billing_scope(store, ctx, &ticket).await?;
         let call = store
-            .budget_call(
-                ctx,
-                &control_billing_scope(store, ctx, &ticket).await?,
-                &request.budget_call_id,
-            )
+            .budget_call(ctx, &billing_scope, &request.budget_call_id)
             .await?
             .ok_or(Error::NotFound)?;
         if call.dispatch_group_id != ticket.id
@@ -3361,6 +3485,18 @@ impl IndependentEvaluationControl {
             output_utf8: request.output_utf8,
             output_digest: output_digest.clone(),
         };
+        let output_storage_id = storage_id(OUTPUT_KIND, &output.id)?;
+        let output_envelope = TypedArtifactEnvelope {
+            schema_version: ENVELOPE_SCHEMA.into(),
+            id: output_storage_id.clone(),
+            record_kind: OUTPUT_KIND.into(),
+            payload: &output,
+        };
+        let expected_output_body =
+            serde_json::to_string(&output_envelope).map_err(|_| Error::Internal)?;
+        let expected_output_value =
+            serde_json::to_value(&output_envelope).map_err(|_| Error::Internal)?;
+        let expected_output_raw_digest = hash(expected_output_body.as_bytes());
         let receipt = ExecutionReceiptV2 {
             schema_version: "rsia.execution_receipt.v2".into(),
             receipt_id: request.receipt_id.clone(),
@@ -3392,15 +3528,25 @@ impl IndependentEvaluationControl {
         .await?
         {
             if fingerprint(&existing)? == fingerprint(&receipt)? {
-                let existing_output: ExecutionOutputArtifact =
-                    need_record(&mut session, ctx, OUTPUT_KIND, &existing.output_artifact_id)
-                        .await?;
-                if fingerprint(&existing_output)? != fingerprint(&output)? {
-                    return Err(Error::Conflict(
-                        "stored execution output differs from idempotent receipt".into(),
-                    ));
+                let existing_output_storage_id =
+                    storage_id(OUTPUT_KIND, &existing.output_artifact_id)?;
+                match stored_output_matches_expected(
+                    &mut session,
+                    ctx,
+                    &existing_output_storage_id,
+                    &output,
+                    &expected_output_raw_digest,
+                )
+                .await?
+                {
+                    Some(true) => return Ok(existing),
+                    Some(false) => {
+                        return Err(Error::Conflict(
+                            "stored execution output differs from idempotent receipt".into(),
+                        ));
+                    }
+                    None => return Err(Error::NotFound),
                 }
-                return Ok(existing);
             }
             return Err(Error::Conflict(
                 "execution receipt id reused with different evidence".into(),
@@ -3420,25 +3566,52 @@ impl IndependentEvaluationControl {
             return Err(execution_receipt_history_conflict());
         }
         require_unreceipted_execution_call(&mut session, ctx, &latest, &receipt).await?;
-        if let Some(existing_output) =
-            get_record::<ExecutionOutputArtifact>(&mut session, ctx, OUTPUT_KIND, &output.id)
-                .await?
+        let source_revoked = ticket_sources_revoked_in_session(
+            &mut session,
+            ctx,
+            &latest,
+            &billing_scope,
+            &receipt.budget_call_id,
+        )
+        .await?;
+        match stored_output_matches_expected(
+            &mut session,
+            ctx,
+            &output_storage_id,
+            &output,
+            &expected_output_raw_digest,
+        )
+        .await?
         {
-            if fingerprint(&existing_output)? != fingerprint(&output)? {
+            Some(true) => {}
+            Some(false) => {
                 return Err(Error::Conflict(
                     "execution output id reused with different bytes or binding".into(),
                 ));
             }
-        } else {
-            put_record(
-                &mut session,
-                ctx,
-                OUTPUT_KIND,
-                &output.id,
-                ctx.actor(),
-                &output,
-            )
-            .await?;
+            None => {
+                if source_revoked {
+                    let redacted = evo_storage::lifecycle::redacted_object_body(
+                        "artifact",
+                        &output_storage_id,
+                        &expected_output_value,
+                        &expected_output_body,
+                    );
+                    session
+                        .put(ctx, "artifact", &output_storage_id, ctx.actor(), &redacted)
+                        .await?;
+                } else {
+                    put_record(
+                        &mut session,
+                        ctx,
+                        OUTPUT_KIND,
+                        &output.id,
+                        ctx.actor(),
+                        &output,
+                    )
+                    .await?;
+                }
+            }
         }
         put_record(
             &mut session,
@@ -3475,16 +3648,17 @@ impl IndependentEvaluationControl {
                 &receipt.budget_call_id,
                 &receipt.request_digest,
             )?;
-            // AG-118 (§6.6 L705/L707): once an Invalid report is final (its
-            // reasons fixed, no re-derivation), the paid late result keeps its
-            // stored receipt and output as audit evidence; the ticket, its
-            // edges and the report stay as persisted. EarlyStopped keeps the
-            // AG-091 path of the grader side: the receipt joins the ticket's
-            // late list and the report is re-derived below with an unchanged
-            // certificate. Draining keeps it for settle_after_stop. A
-            // CompleteBatch ticket has no started slot left, so
-            // validate_started_slot above already refused it.
-            if latest.lifecycle == TicketLifecycle::Invalid {
+            // AG-118 and plan2:D-124: once an Invalid report
+            // (or an EarlyStopped report whose upstream source has already been
+            // revoked) is final, the paid late result records its receipt and
+            // redacted output placeholder as audit/billing evidence only; the
+            // ticket, its edges, and the report stay as persisted. A healthy
+            // EarlyStopped keeps the AG-091 path (joining the ticket's late
+            // list and re-deriving the report with an unchanged certificate).
+            // Draining keeps it for settle_after_stop.
+            if latest.lifecycle == TicketLifecycle::Invalid
+                || (latest.lifecycle == TicketLifecycle::EarlyStopped && source_revoked)
+            {
                 session
                     .audit(ctx, LATE_EXECUTION_AFTER_FORMAL_AUDIT, &receipt.receipt_id)
                     .await?;
@@ -6014,6 +6188,11 @@ async fn get_record<T: DeserializeOwned>(
     }
     let raw = session.get::<Value>(ctx, "artifact", &storage_id).await?;
     if let Some(body) = &raw {
+        if body["schema_version"] == "rsia.redacted.v1"
+            && body["metadata"]["record_kind"] == record_kind
+        {
+            return Err(Error::Forbidden);
+        }
         if !body.is_object() || !body.get("payload").is_some_and(Value::is_object) {
             return Err(Error::Conflict(
                 "typed record must contain object envelope and payload".into(),
@@ -6535,6 +6714,9 @@ async fn dependency_node_identity(
         .get("schema_version")
         .and_then(Value::as_str)
         .ok_or_else(|| Error::Invalid("formal dependency has no schema".into()))?;
+    if schema == "rsia.redacted.v1" {
+        return Err(Error::Forbidden);
+    }
     if crate::formal_authority::compiler_dependency_schema(kind, schema) {
         // New compiler input edges carry actual registered authority. The
         // authoritative reader checks exact types, content witnesses, current
@@ -6550,7 +6732,8 @@ async fn dependency_node_identity(
         schema,
         RELEASE_CANDIDATE_SCHEMA | crate::release_store::RELEASE_CANDIDATE_SCHEMA_V2
     ) {
-        let candidate: ReadCandidate = session.need(ctx, kind, id).await?;
+        let candidate =
+            crate::release_store::need_unredacted_read_candidate(session, ctx, id).await?;
         if candidate.id != id {
             return Err(Error::Conflict(
                 "candidate physical identity differs".into(),
@@ -7044,12 +7227,16 @@ async fn bind_candidate_record_in_session(
 ) -> Result<Option<(ReadCandidate, FormalCandidateDependencyBinding)>> {
     // Presence is decided once at issue, never by a subsequent read of an old
     // unbound ticket. A malformed present candidate cannot become legacy None.
-    let Some(candidate) = session
-        .get::<ReadCandidate>(ctx, "artifact", &holdout.pair.candidate_digest)
+    let Some(raw) = session
+        .get::<evo_core::contract::StrictJsonValue>(ctx, "artifact", &holdout.pair.candidate_digest)
         .await?
     else {
         return Ok(None);
     };
+    if raw.0.get("schema_version").and_then(Value::as_str) == Some("rsia.redacted.v1") {
+        return Err(Error::Forbidden);
+    }
+    let candidate: ReadCandidate = serde_json::from_value(raw.0).map_err(|_| Error::Internal)?;
     candidate.current()?;
     Ok(Some(
         rebuild_candidate_binding_in_session(session, ctx, control, holdout, candidate).await?,
@@ -7139,7 +7326,19 @@ async fn validate_candidate_binding_in_session(
         return Ok(());
     };
     binding.validate()?;
-    let candidate: ReadCandidate = session.need(ctx, "artifact", &binding.candidate_id).await?;
+    let raw_candidate = session
+        .need::<evo_core::contract::StrictJsonValue>(ctx, "artifact", &binding.candidate_id)
+        .await?;
+    if raw_candidate
+        .0
+        .get("schema_version")
+        .and_then(Value::as_str)
+        == Some("rsia.redacted.v1")
+    {
+        return Err(Error::Forbidden);
+    }
+    let candidate: ReadCandidate =
+        serde_json::from_value(raw_candidate.0).map_err(|_| Error::Internal)?;
     // Full immutable pin FIRST: stripping S2 while keeping its edges, watermark
     // and bundle cannot silently change the frozen source set or its authority.
     if fingerprint(&candidate)? != binding.candidate_record_digest {
@@ -7148,6 +7347,14 @@ async fn validate_candidate_binding_in_session(
     validate_ticket_candidate_versions(ticket, &candidate)?;
     for source in &binding.sources {
         if judge_dependency(ctx, session, &source.kind, &source.id)
+            .await?
+            .is_some()
+        {
+            return Err(Error::Forbidden);
+        }
+    }
+    for node in &binding.nodes {
+        if judge_dependency(ctx, session, &node.kind, &node.id)
             .await?
             .is_some()
         {
@@ -8285,7 +8492,7 @@ fn validate_execution_pair(
     Ok(())
 }
 
-fn is_stopping(state: TicketLifecycle) -> bool {
+pub(crate) fn is_stopping(state: TicketLifecycle) -> bool {
     matches!(
         state,
         TicketLifecycle::StopRequested
@@ -11387,9 +11594,12 @@ async fn require_derived_source_authority(
 ) -> Result<()> {
     let view = original.historical_view();
     if view.evidence_scope == EvaluationEvidenceScope::RegisteredExternalHost {
-        let candidate: ReadCandidate = session
-            .need(ctx, "artifact", &view.candidate_digest)
-            .await?;
+        let candidate = crate::release_store::need_unredacted_read_candidate(
+            session,
+            ctx,
+            &view.candidate_digest,
+        )
+        .await?;
         crate::formal_authority::verify_original_formal_authority_for_derived(
             session,
             ctx,
