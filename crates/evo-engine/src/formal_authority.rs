@@ -21419,7 +21419,10 @@ pub async fn build_authenticated_bundle_v4_in_session(
 }
 
 /// Replays an `AuthenticatedBundleRecordV4` against live attested storage in `s`,
-/// verifying profile v2 equality, parent selection and authority, and dependency closure.
+/// verifying profile v2 equality, parent selection and authority, and liveness of
+/// `baseline_v2.dependencies` via `read_typed_closure` (full compiler-input
+/// re-resolution and byte-for-byte `binding` comparison are wired with downstream
+/// v4 parent and candidate persistence).
 pub async fn replay_v4_record_material_in_session(
     s: &mut Session,
     ctx: &Context,
