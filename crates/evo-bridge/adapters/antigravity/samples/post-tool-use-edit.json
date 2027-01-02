@@ -13,5 +13,7 @@
     "args": {
       "Path": "/tmp/sample-repo/src/lib.rs"
     }
-  }
+  },
+  "result": "Made 1 replacement in /tmp/sample-repo/src/lib.rs.",
+  "error": ""
 }

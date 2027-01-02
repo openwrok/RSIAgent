@@ -13,6 +13,8 @@ import { execFile } from "node:child_process";
 const MAX_TRACKED_SESSIONS = 512;
 const DEFAULT_RECALL_TIMEOUT_MS = 2500;
 const DEFAULT_CAPTURE_TIMEOUT_MS = 9500;
+const MULTI_SCOPE_CAPTURE_WARNING =
+  "note: multiple --scope values configured; capture omits --scope and uses project-derived scope";
 
 export const PI_TOOL_CLASS_MAP = Object.freeze({
   bash: "exec",
@@ -106,6 +108,12 @@ function resolveConfig(options = {}, env = process.env) {
     recallTimeoutMs: options.recallTimeoutMs ?? DEFAULT_RECALL_TIMEOUT_MS,
     captureTimeoutMs: options.captureTimeoutMs ?? DEFAULT_CAPTURE_TIMEOUT_MS,
     runCommand: options.runCommand || defaultExecRunner,
+    writeStderr:
+      typeof options.writeStderr === "function"
+        ? options.writeStderr
+        : (line) => {
+            process.stderr.write(`${line}\n`);
+          },
   };
 }
 
@@ -221,8 +229,21 @@ function rememberSession(set, id) {
 export function createRsiaPiExtension(pi, options = {}) {
   const cfg = resolveConfig(options);
   const startedSessions = new Set();
+  let multiScopeCaptureWarned = false;
   const hasRecallConfig = Boolean(cfg.endpoint && cfg.agentTokenFile && cfg.stateDir);
   const hasCaptureConfig = Boolean(cfg.endpoint && cfg.hostTokenFile && cfg.stateDir);
+
+  function captureArgsWithNotice() {
+    if (cfg.scopes.length > 1 && !multiScopeCaptureWarned) {
+      multiScopeCaptureWarned = true;
+      try {
+        cfg.writeStderr(MULTI_SCOPE_CAPTURE_WARNING);
+      } catch {
+        // Never block pi execution if stderr sink fails.
+      }
+    }
+    return captureArgs(cfg);
+  }
 
   async function ensureSessionStartEmitted(sessionId, cwd) {
     if (!hasCaptureConfig || !sessionId || startedSessions.has(sessionId)) {
@@ -237,7 +258,7 @@ export function createRsiaPiExtension(pi, options = {}) {
     });
     await cfg.runCommand(
       cfg.rsiaBin,
-      captureArgs(cfg),
+      captureArgsWithNotice(),
       startEvent,
       cfg.captureTimeoutMs,
     );
@@ -327,7 +348,7 @@ export function createRsiaPiExtension(pi, options = {}) {
       });
       await cfg.runCommand(
         cfg.rsiaBin,
-        captureArgs(cfg),
+        captureArgsWithNotice(),
         hookEvent,
         cfg.captureTimeoutMs,
       );
@@ -352,7 +373,7 @@ export function createRsiaPiExtension(pi, options = {}) {
         });
         await cfg.runCommand(
           cfg.rsiaBin,
-          captureArgs(cfg),
+          captureArgsWithNotice(),
           preCompact,
           cfg.captureTimeoutMs,
         );
@@ -397,7 +418,7 @@ export function createRsiaPiExtension(pi, options = {}) {
       });
       await cfg.runCommand(
         cfg.rsiaBin,
-        captureArgs(cfg),
+        captureArgsWithNotice(),
         shutdownEvent,
         cfg.captureTimeoutMs,
       );

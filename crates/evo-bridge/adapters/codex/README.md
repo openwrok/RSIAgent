@@ -32,4 +32,4 @@
 
 - `mcp.toml`: Codex TOML `[mcp_servers.rsiagent]` fragment matching `conformance-vectors/mcp-config/codex.mcp.toml`.
 - `hooks.json`, `hooks.read-only.json`: Codex standalone hooks JSON fragments rendered by `mcp_config::render_hooks`.
-- `samples/*.json`: sanitized payloads covering recall, compaction, structured `PostToolUse` success/failure/edit, `Stop`, and a fail-closed rejection sample (`post-tool-use-unverified-response.reject.json`).
+- `samples/*.json`: synthetic payloads (synthetic, not captured from a real host) covering recall, compaction, structured `PostToolUse` success/failure/edit, `Stop`, and fail-closed rejection samples (`post-tool-use-unverified-response.reject.json`, `post-tool-use-object-no-outcome.reject.json`).

@@ -12,12 +12,13 @@ use axum::{
     routing::{get, post},
 };
 use evo_bridge::capture::{
-    CaptureError, EventKind, Outcome, StatePaths, ToolClass, TripwireSet, parse_capture_cli_args,
-    read_buffer_events, run_event_phase,
+    CaptureError, CaptureRuntimeConfig, EventKind, Outcome, StatePaths, ToolClass, TripwireSet,
+    convert_antigravity_hook, convert_codex_hook, convert_pi_hook_event, parse_capture_cli_args,
+    read_buffer_events, run_capture, run_event_phase,
 };
 use evo_bridge::mcp_config::{
-    Error as McpError, HOOKS_AVAILABLE, OpenCodeGeneration, Part, Request, Tool, render,
-    render_hooks,
+    Error as McpError, HOOKS_AVAILABLE, MULTI_SCOPE_CAPTURE_STDERR_NOTICE, OpenCodeGeneration,
+    Part, Request, Tool, hooks_stderr_notices, render, render_hooks,
 };
 use evo_bridge::recall::{
     RecallPart, RecallRequestOptions, read_compactions, run_recall, wrap_tool_stdout,
@@ -252,7 +253,9 @@ fn all_adapter_snippets_match_renderer_and_conformance_vectors_byte_for_byte() {
             .is_some_and(|c| c.contains("--tool cursor"))
     );
 
-    // 4. Multi-scope write hooks must exit 2 for all write-hook-supporting tools.
+    // 4. Multi-scope write hooks succeed for all write-hook-supporting tools:
+    //    recall commands retain all --scope flags, while capture commands omit --scope
+    //    (falling back to project-derived scope instead of picking the first scope).
     for tool in [
         Tool::ClaudeCode,
         Tool::Codex,
@@ -262,13 +265,83 @@ fn all_adapter_snippets_match_renderer_and_conformance_vectors_byte_for_byte() {
         let mut req = base_req(tool, Part::Hooks);
         req.state_dir = Some(state_dir.clone());
         req.host_token_file = Some(host_tok.clone());
-        req.scopes = vec![
-            "proj:00000000000000000000000000000000".into(),
-            "proj:11111111111111111111111111111111".into(),
-        ];
-        let err = render_hooks(&req).expect_err("multi-scope write hooks must fail");
-        assert_eq!(err, McpError::MultipleScopesWithWriteHooks { count: 2 });
-        assert_eq!(err.cli_exit_code(), 2);
+        let s1 = "proj:00000000000000000000000000000000";
+        let s2 = "proj:11111111111111111111111111111111";
+        req.scopes = vec![s1.into(), s2.into()];
+        let rendered = render_hooks(&req).unwrap_or_else(|e| {
+            panic!(
+                "multi-scope write hooks must render for {}: {e}",
+                tool.as_str()
+            )
+        });
+        let doc: Value = serde_json::from_str(&rendered).expect("valid hooks JSON");
+        let mut commands = Vec::new();
+        fn collect_commands(v: &Value, out: &mut Vec<String>) {
+            match v {
+                Value::Object(map) => {
+                    for (k, val) in map {
+                        if (k == "command" || k == "recall_command" || k == "capture_command")
+                            && let Some(s) = val.as_str()
+                        {
+                            out.push(s.to_owned());
+                        } else if (k == "recall_command" || k == "capture_command")
+                            && let Some(arr) = val.as_array()
+                        {
+                            let joined = arr
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .collect::<Vec<_>>()
+                                .join(" ");
+                            out.push(joined);
+                        } else {
+                            collect_commands(val, out);
+                        }
+                    }
+                }
+                Value::Array(arr) => {
+                    for item in arr {
+                        collect_commands(item, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        collect_commands(&doc, &mut commands);
+        let recall_cmds: Vec<&String> = commands.iter().filter(|c| c.contains("recall")).collect();
+        let capture_cmds: Vec<&String> =
+            commands.iter().filter(|c| c.contains("capture")).collect();
+        assert!(
+            !recall_cmds.is_empty(),
+            "tool {} missing recall cmd",
+            tool.as_str()
+        );
+        assert!(
+            !capture_cmds.is_empty(),
+            "tool {} missing capture cmd",
+            tool.as_str()
+        );
+        for cmd in recall_cmds {
+            assert!(
+                cmd.contains(s1) && cmd.contains(s2),
+                "recall cmd missing scopes: {cmd}"
+            );
+        }
+        for cmd in capture_cmds {
+            assert!(
+                !cmd.contains("--scope"),
+                "capture cmd with multiple scopes must omit --scope (never pick first): {cmd}"
+            );
+        }
+        let notices = hooks_stderr_notices(&req);
+        assert_eq!(
+            notices
+                .iter()
+                .filter(|&&n| n == MULTI_SCOPE_CAPTURE_STDERR_NOTICE)
+                .count(),
+            1,
+            "multi-scope write hooks must emit one stderr notice for {}",
+            tool.as_str()
+        );
     }
 
     // 5. Missing --state-dir on --part hooks exits 2.
@@ -555,25 +628,38 @@ fn adapter_samples_convert_and_unverified_payloads_fail_closed() {
         "unstructured Codex tool_response must fail closed with payload_schema_changed"
     );
 
-    // 2. Antigravity positive samples convert (run_command error/ok + edit_file).
-    for (sample, expected_class, expected_outcome, expected_code) in [
+    // Codex object-shaped tool_response lacking exit_code / is_error / success MUST also fail closed.
+    let codex_obj_reject =
+        fs::read(ad.join("codex/samples/post-tool-use-object-no-outcome.reject.json")).unwrap();
+    assert_eq!(
+        convert_codex_hook(&codex_obj_reject),
+        Err(CaptureError::PayloadSchemaChanged),
+        "Codex object tool_response without explicit outcome indicator must fail closed"
+    );
+
+    // 2. Antigravity positive samples convert (run_command error/ok via `result` + edit_file);
+    //    ambiguous Exec `result` and missing `result` / `toolResult`-only payloads fail closed.
+    for (sample, expected_class, expected_outcome, expected_code, expected_content_substr) in [
         (
             "antigravity/samples/post-tool-use-command-error.json",
             ToolClass::Exec,
             Outcome::Error,
             Some(101),
+            "Command exited with code 101.",
         ),
         (
             "antigravity/samples/post-tool-use-edit.json",
             ToolClass::Edit,
             Outcome::Ok,
             None,
+            "Made 1 replacement",
         ),
         (
             "antigravity/samples/post-tool-use-command-ok.json",
             ToolClass::Exec,
             Outcome::Ok,
             Some(0),
+            "Command exited with code 0.",
         ),
     ] {
         let bytes = fs::read(ad.join(sample)).unwrap();
@@ -593,7 +679,51 @@ fn adapter_samples_convert_and_unverified_payloads_fail_closed() {
         assert_eq!(last.tool_class, Some(expected_class));
         assert_eq!(last.outcome, Some(expected_outcome));
         assert_eq!(last.exit_code, expected_code);
+        assert!(
+            last.content
+                .as_deref()
+                .is_some_and(|c| c.contains(expected_content_substr)),
+            "antigravity sample {sample} lost expected result text: {:?}",
+            last.content
+        );
     }
+
+    // Exact review repro: result="Command exited with code 101.", error="" must record Error/101 + content.
+    let agy_repro = br#"{"conversationId":"agy-repro","hookEventName":"PostToolUse","cwd":"/tmp/sample-repo","toolCall":{"id":"t1","name":"run_command","args":{"CommandLine":"cargo test"}},"result":"Command exited with code 101.","error":""}"#;
+    let agy_repro_conv = convert_antigravity_hook(agy_repro).expect("repro payload parses");
+    assert_eq!(agy_repro_conv.events[1].outcome, Some(Outcome::Error));
+    assert_eq!(agy_repro_conv.events[1].exit_code, Some(101));
+    assert_eq!(
+        agy_repro_conv.events[1].content.as_deref(),
+        Some("Command exited with code 101.")
+    );
+
+    // Ambiguous Antigravity Exec result without explicit exit status fails closed.
+    let agy_ambiguous =
+        fs::read(ad.join("antigravity/samples/post-tool-use-ambiguous.reject.json")).unwrap();
+    assert_eq!(
+        convert_antigravity_hook(&agy_ambiguous),
+        Err(CaptureError::PayloadSchemaChanged),
+        "Antigravity Exec payload with undeterminable outcome must fail closed"
+    );
+
+    // Legacy wrong field (`toolResult` without `result`) fails closed.
+    let agy_wrong_field = br#"{"conversationId":"agy-bad","hookEventName":"PostToolUse","cwd":"/tmp/sample-repo","toolCall":{"id":"t2","name":"run_command","args":{"CommandLine":"true"}},"toolResult":"Command exited with code 0.","error":""}"#;
+    assert_eq!(
+        convert_antigravity_hook(agy_wrong_field),
+        Err(CaptureError::PayloadSchemaChanged),
+        "Antigravity PostToolUse without `result` must fail closed"
+    );
+
+    // Non-empty `error` string (tool runner failed itself) records Outcome::Error.
+    let agy_runner_err = br#"{"conversationId":"agy-err","hookEventName":"PostToolUse","cwd":"/tmp/sample-repo","toolCall":{"id":"t3","name":"run_command","args":{"CommandLine":"true"}},"result":"","error":"exit status 2"}"#;
+    let agy_runner_conv = convert_antigravity_hook(agy_runner_err).expect("runner error parses");
+    assert_eq!(agy_runner_conv.events[1].outcome, Some(Outcome::Error));
+    assert_eq!(agy_runner_conv.events[1].exit_code, Some(2));
+    assert_eq!(
+        agy_runner_conv.events[1].content.as_deref(),
+        Some("exit status 2")
+    );
 
     // 3. OpenCode positive samples convert; ambiguous bash sample fails closed.
     for (sample, expected_class, expected_outcome, expected_code) in [
@@ -707,6 +837,91 @@ fn adapter_samples_convert_and_unverified_payloads_fail_closed() {
         assert_eq!(last.outcome, Some(expected_outcome));
         assert_eq!(last.exit_code, expected_code);
     }
+
+    // Failed pi bash without details.exitCode MUST record exit_code = None (never Some(0)).
+    let pi_err_no_code = br#"{"sessionId":"pi-err-no-code","event":"tool_result","cwd":"/tmp/sample-repo","toolName":"bash","toolCallId":"pi-c-err","input":{"command":"cargo test"},"content":[{"type":"text","text":"aborted"}],"details":{},"isError":true}"#;
+    let (_phase, pi_conv) =
+        convert_pi_hook_event(pi_err_no_code).expect("pi failed bash without exitCode parses");
+    assert_eq!(pi_conv.events[1].tool_class, Some(ToolClass::Exec));
+    assert_eq!(pi_conv.events[1].outcome, Some(Outcome::Error));
+    assert_eq!(
+        pi_conv.events[1].exit_code, None,
+        "failed pi bash without details.exitCode must never default to exit_code 0"
+    );
+}
+
+#[tokio::test]
+async fn codex_start_phase_rejects_compact_and_resume_sources_without_writing_state() {
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    let host_tok = write_token_0600(tmp.path(), "host.tok", "tok_codex_start_reject_0123456789");
+    let args: Vec<String> = [
+        "--tool",
+        "codex",
+        "--phase",
+        "start",
+        "--endpoint",
+        "http://127.0.0.1:7788",
+        "--host-token-file",
+        host_tok.to_str().unwrap(),
+        "--state-dir",
+        state_dir.to_str().unwrap(),
+        "--no-diff",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    let opts = parse_capture_cli_args(&args).unwrap();
+    let tripwire = TripwireSet::compiled();
+    let runtime = CaptureRuntimeConfig::default();
+
+    for source in ["compact", "resume"] {
+        let payload = serde_json::to_vec(&json!({
+            "session_id": format!("codex-reject-{source}"),
+            "hook_event_name": "SessionStart",
+            "source": source,
+            "cwd": tmp.path().to_str().unwrap(),
+        }))
+        .unwrap();
+        let res = run_capture(&opts, &payload, &tripwire, &runtime).await;
+        assert_eq!(res.exit_code, 0, "capture runtime schema reject exits 0");
+        assert!(
+            res.stderr_lines
+                .iter()
+                .any(|line| line.contains("payload_schema_changed")),
+            "codex start source={source} must emit payload_schema_changed, got stderr={:?}",
+            res.stderr_lines
+        );
+        let sid = derive_session_id(Tool::Codex, &format!("codex-reject-{source}")).unwrap();
+        let paths = StatePaths::new(&state_dir, Tool::Codex, &sid);
+        assert!(
+            !paths.capture_state().exists(),
+            "codex start source={source} must not create capture state"
+        );
+    }
+
+    // Positive control: `source = "startup"` succeeds and creates capture state.
+    let ok_payload = serde_json::to_vec(&json!({
+        "session_id": "codex-allow-startup",
+        "hook_event_name": "SessionStart",
+        "source": "startup",
+        "cwd": tmp.path().to_str().unwrap(),
+    }))
+    .unwrap();
+    let ok_res = run_capture(&opts, &ok_payload, &tripwire, &runtime).await;
+    assert_eq!(ok_res.exit_code, 0);
+    assert!(
+        ok_res.stderr_lines.is_empty(),
+        "codex startup should succeed cleanly: {:?}",
+        ok_res.stderr_lines
+    );
+    let ok_sid = derive_session_id(Tool::Codex, "codex-allow-startup").unwrap();
+    assert!(
+        StatePaths::new(&state_dir, Tool::Codex, &ok_sid)
+            .capture_state()
+            .exists(),
+        "codex startup must create capture state"
+    );
 }
 
 #[test]

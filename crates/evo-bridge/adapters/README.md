@@ -1,6 +1,6 @@
 # Host Tool Adapters (`plan2:P2-8`)
 
-This directory contains the deterministic host configuration snippets, Host Adapter Contract documentation, sanitized hook payload samples, OpenCode V1 plugin, pi extension, and planned acceptance test manifest for RSIAgent (`plan2:P2-8`, `plan2:AM-24`, `plan2:AM-55`, `plan2:D-85`, `plan2:D-96`, `plan2:D-97`, `plan2:D-109`, `plan2:D-115`, `plan2:RV-72`, `plan2:RV-73`, `plan2:RV-77`, `plan2:RV-80`).
+This directory contains the deterministic host configuration snippets, Host Adapter Contract documentation, synthetic hook payload samples (synthetic, not captured from a real host; `claude-code` samples likewise await live capture under `plan2:A2-12`), OpenCode V1 plugin, pi extension, and planned acceptance test manifest for RSIAgent (`plan2:P2-8`, `plan2:AM-24`, `plan2:AM-55`, `plan2:D-85`, `plan2:D-96`, `plan2:D-97`, `plan2:D-109`, `plan2:D-115`, `plan2:RV-72`, `plan2:RV-73`, `plan2:RV-77`, `plan2:RV-80`).
 
 ## Adapter Inventory & Live-Verification Status
 
@@ -19,7 +19,8 @@ No live host-tool verification records (`reports/host-support/<tool>.json`) exis
 
 ## Non-Negotiable Boundaries
 
-- All configuration snippets are rendered purely in memory and printed to stdout; RSIAgent never writes host configuration files (`plan2:MT-18`, `plan2:CP-6`).
+- All configuration snippets are rendered purely in memory and printed to stdout; RSIAgent never writes host configuration files (`plan2:MT-18`, `plan2:D-115`).
 - Public `rsia mcp-config --part hooks` remains gated behind `HOOKS_AVAILABLE = false` (`hooks_not_available_before_v2`, exit code 1) until v2 hook activation (`plan2:D-106`, `plan2:MT-18`).
+- When multiple `--scope` values are configured, recall commands keep every `--scope` flag, while capture commands (`mcp_config::render_hooks`, `opencode/plugin.mjs`, `pi/extension.mjs`) omit `--scope` so capture falls back to the project-derived scope (never selecting the first scope) and emit a one-time notice on `stderr` (at config generation time and when a plugin first executes capture).
 - Any live-host payload shape that cannot be confirmed from the specification or official vendor documentation fails closed with `payload_schema_changed` and zero guessing (`plan2:AM-24`).
 - `planned-tests.p2-8.json` records the `rsia.planned_tests.v1` acceptance test entries for `plan2:A2-12` and `plan2:A2-27` through `plan2:A2-29` for inclusion in `governance/planned-tests.json`.

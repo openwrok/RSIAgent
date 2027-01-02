@@ -17,7 +17,7 @@ pi integrates via an extension module (`extension.mjs`) rather than a static she
    - If the tested pi version has no built-in MCP client, recall runs directly through this extension (`tools_listed: null` in `plan2:A2-29`).
 2. **`tool_result`**:
    - Maps tool names via `tool-class-map.json` / `PI_TOOL_CLASS_MAP` (`bash` -> `exec`; `read` -> `read`; `edit`, `write` -> `edit`; `grep`, `find`, `ls` -> `search`; all others -> `other`).
-   - Emits `rsia.hook_event.v1` (`event: "tool_result"`) to `rsia capture --tool pi` (no `--phase` required; `rsia capture --tool pi` also accepts native `1.11.0` `tool_result` JSON directly).
+   - Emits `rsia.hook_event.v1` (`event: "tool_result"`) to `rsia capture --tool pi` (no `--phase` required; `rsia capture --tool pi` also accepts native `1.11.0` `tool_result` JSON directly). When multiple `--scope` values are configured (`RSIA_SCOPES` / `options.scopes`), recall passes all scopes while capture omits `--scope` (falling back to project-derived scope) and emits a one-time notice on `stderr` upon the first capture call.
    - Threshold flush (`plan2:D-96`, `plan2:D-115`): pi does not use a turn-end `flush` hook; after appending to the local buffer, `rsia capture --tool pi` checks the 1,500-event / 1 MiB threshold and uploads one batch if reached without updating any turn-end checkpoint (offline when below threshold).
 3. **`session_compact`**:
    - Emits `rsia.hook_event.v1` `event: "pre_compact"` to `rsia capture --tool pi` (offline) and `rsia.hook_input.v1` `event: "post_compact"` to `rsia recall --tool pi --part all` (offline compaction counter increment).
@@ -31,4 +31,4 @@ pi integrates via an extension module (`extension.mjs`) rather than a static she
 - `tool-class-map.json`: normative `1.11.0` pi tool-name to `tool_class` mapping table.
 - `extension.mjs`: zero-dependency `@earendil-works/pi-coding-agent` `1.11.0` extension module.
 - `extension.test.mjs`: `node:test` verification suite.
-- `samples/*.json`: sanitized payloads covering `before_agent_start`, `tool_result` (bash error/ok and edit), `session_compact`, and `session_shutdown`.
+- `samples/*.json`: synthetic payloads (synthetic, not captured from a real host) covering `before_agent_start`, `tool_result` (bash error/ok and edit), `session_compact`, and `session_shutdown`.

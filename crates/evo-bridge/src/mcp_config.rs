@@ -37,6 +37,12 @@ pub const MCP_FORMAT_NOT_AVAILABLE_CODE: &str = "mcp_format_not_available";
 /// has not yet been implemented in this library.
 pub const HOOKS_FORMAT_NOT_AVAILABLE_CODE: &str = "hooks_format_not_available";
 
+/// One-time stderr notice emitted when generating write hooks with multiple
+/// `--scope` values: capture commands omit `--scope` and fall back to the
+/// project-derived scope instead of selecting the first scope (plan2:P2-8,
+/// plan2:D-115).
+pub const MULTI_SCOPE_CAPTURE_STDERR_NOTICE: &str = "note: multiple --scope values configured; capture commands omit --scope and use project-derived scope";
+
 /// Optional non-fatal stderr notice emitted after rendering a host fragment
 /// (plan2:D-115).
 #[must_use]
@@ -47,6 +53,21 @@ pub const fn hooks_stderr_notice(tool: Tool, part: Part) -> Option<&'static str>
         }
         _ => None,
     }
+}
+
+/// Returns all non-fatal stderr notices to emit once after rendering `request`
+/// (plan2:D-115, plan2:P2-8).
+#[must_use]
+pub fn hooks_stderr_notices(request: &Request) -> Vec<&'static str> {
+    let mut notices = Vec::new();
+    if let Some(notice) = hooks_stderr_notice(request.tool, request.part) {
+        notices.push(notice);
+    }
+    if request.part == Part::Hooks && request.host_token_file.is_some() && request.scopes.len() > 1
+    {
+        notices.push(MULTI_SCOPE_CAPTURE_STDERR_NOTICE);
+    }
+    notices
 }
 
 /// Supported `--tool` values recognized by bridge client subcommands
@@ -230,7 +251,6 @@ pub enum Error {
     ReservedScopePrefix,
     InvalidScope,
     TooManyScopes { count: usize, max: usize },
-    MultipleScopesWithWriteHooks { count: usize },
     HooksNotAvailableBeforeV2,
     McpFormatNotAvailable(Tool),
     HooksFormatNotAvailable(Tool),
@@ -252,9 +272,6 @@ impl Error {
             Error::ReservedScopePrefix => crate::scope::RESERVED_SCOPE_PREFIX_CODE,
             Error::InvalidScope => "invalid_scope_id",
             Error::TooManyScopes { .. } => "too_many_scopes",
-            Error::MultipleScopesWithWriteHooks { .. } => {
-                "multiple_scopes_not_supported_for_write_hooks"
-            }
             Error::HooksNotAvailableBeforeV2 => HOOKS_NOT_AVAILABLE_CODE,
             Error::McpFormatNotAvailable(_) => MCP_FORMAT_NOT_AVAILABLE_CODE,
             Error::HooksFormatNotAvailable(_) => HOOKS_FORMAT_NOT_AVAILABLE_CODE,
@@ -279,8 +296,7 @@ impl Error {
             | Error::InvalidBankId
             | Error::ReservedScopePrefix
             | Error::InvalidScope
-            | Error::TooManyScopes { .. }
-            | Error::MultipleScopesWithWriteHooks { .. } => 2,
+            | Error::TooManyScopes { .. } => 2,
             Error::HooksNotAvailableBeforeV2
             | Error::McpFormatNotAvailable(_)
             | Error::HooksFormatNotAvailable(_) => 1,
@@ -312,12 +328,6 @@ impl fmt::Display for Error {
             Error::InvalidScope => f.write_str("invalid --scope value"),
             Error::TooManyScopes { count, max } => {
                 write!(f, "at most {max} --scope values are allowed (got {count})")
-            }
-            Error::MultipleScopesWithWriteHooks { count } => {
-                write!(
-                    f,
-                    "write hooks support at most one --scope value (got {count})"
-                )
             }
             Error::HooksNotAvailableBeforeV2 => f.write_str(HOOKS_NOT_AVAILABLE_CODE),
             Error::McpFormatNotAvailable(tool) => {
@@ -370,9 +380,8 @@ pub fn validate_loopback_endpoint(endpoint: &str) -> Result<(), Error> {
 /// # Errors
 ///
 /// Returns a structured [`Error`] on invalid flags, disallowed endpoints,
-/// multi-scope write-hook requests, disabled hooks (`hooks_not_available_before_v2`),
-/// or listed tools whose MCP format is not yet available
-/// (`mcp_format_not_available`).
+/// disabled hooks (`hooks_not_available_before_v2`), or listed tools whose MCP
+/// format is not yet available (`mcp_format_not_available`).
 pub fn render(request: &Request) -> Result<String, Error> {
     validate_common(request)?;
     match request.part {
@@ -395,8 +404,7 @@ pub fn render(request: &Request) -> Result<String, Error> {
 /// # Errors
 ///
 /// Returns [`Error`] when the request is not [`Part::Hooks`], fails argument or
-/// endpoint validation, specifies multiple `--scope` values together with
-/// `--host-token-file`, or targets a tool whose hook format is not yet
+/// endpoint validation, or targets a tool whose hook format is not yet
 /// available.
 pub fn render_hooks(request: &Request) -> Result<String, Error> {
     if request.part != Part::Hooks {
@@ -443,17 +451,11 @@ fn validate_common(request: &Request) -> Result<(), Error> {
 }
 
 fn validate_hooks(request: &Request) -> Result<&str, Error> {
-    let state_dir = request
+    request
         .state_dir
         .as_deref()
         .filter(|dir| !dir.is_empty())
-        .ok_or(Error::MissingStateDir)?;
-    if request.host_token_file.is_some() && request.scopes.len() > 1 {
-        return Err(Error::MultipleScopesWithWriteHooks {
-            count: request.scopes.len(),
-        });
-    }
-    Ok(state_dir)
+        .ok_or(Error::MissingStateDir)
 }
 
 fn bridge_args(request: &Request) -> Vec<String> {
@@ -503,7 +505,14 @@ fn capture_argv(
     state_dir: &str,
     phase: Option<&str>,
 ) -> Vec<String> {
-    let scope_refs: Vec<&str> = request.scopes.iter().map(String::as_str).collect();
+    // When multiple --scope values are configured, capture omits --scope and
+    // falls back to project-derived scope rather than picking the first scope
+    // (plan2:P2-8, plan2:D-115).
+    let scope_refs: Vec<&str> = if request.scopes.len() == 1 {
+        vec![request.scopes[0].as_str()]
+    } else {
+        Vec::new()
+    };
     let mut argv = vec![
         "rsia".to_owned(),
         "capture".to_owned(),
@@ -1698,29 +1707,58 @@ mod tests {
     }
 
     #[test]
-    fn multiple_scopes_with_write_hooks_are_rejected_without_partial_output() {
+    fn multiple_scopes_with_write_hooks_omit_capture_scope_and_emit_stderr_notice() {
         let values = args_values();
-        for tool in [Tool::ClaudeCode, Tool::Generic] {
+        let s1 = "proj:00000000000000000000000000000000";
+        let s2 = "proj:11111111111111111111111111111111";
+        for tool in [
+            Tool::ClaudeCode,
+            Tool::Codex,
+            Tool::Antigravity,
+            Tool::Generic,
+        ] {
             let mut req = base_request(tool, Part::Hooks);
             req.host_token_file = Some(values["host-token-file"].as_str().unwrap().to_owned());
             req.state_dir = Some(values["state-dir"].as_str().unwrap().to_owned());
-            req.scopes = vec![
-                "proj:00000000000000000000000000000000".to_owned(),
-                "proj:11111111111111111111111111111111".to_owned(),
-            ];
+            req.scopes = vec![s1.to_owned(), s2.to_owned()];
 
-            let err_hooks =
-                render_hooks(&req).expect_err("multiple scopes with write hooks must be rejected");
-            assert_eq!(err_hooks, Error::MultipleScopesWithWriteHooks { count: 2 });
-            assert_eq!(err_hooks.cli_exit_code(), 2);
+            let rendered = render_hooks(&req)
+                .unwrap_or_else(|e| panic!("multi-scope write hooks must render for {tool}: {e}"));
             assert!(
-                err_hooks.to_string().contains("at most one --scope"),
-                "unexpected error text: {err_hooks}"
+                rendered.contains(s1) && rendered.contains(s2),
+                "recall hooks must preserve all --scope arguments for {tool}"
+            );
+            // Capture argv must omit --scope completely (never pick the first scope).
+            let cap = capture_argv(
+                &req,
+                req.host_token_file.as_deref().unwrap(),
+                req.state_dir.as_deref().unwrap(),
+                Some("event"),
+            );
+            assert!(
+                !cap.iter().any(|arg| arg == "--scope"),
+                "capture argv must omit --scope when multiple scopes are given: {cap:?}"
             );
 
-            let err_public = render(&req)
-                .expect_err("public render must also reject multiple scopes with write hooks");
-            assert_eq!(err_public, Error::MultipleScopesWithWriteHooks { count: 2 });
+            let notices = hooks_stderr_notices(&req);
+            assert_eq!(
+                notices
+                    .iter()
+                    .filter(|&&n| n == MULTI_SCOPE_CAPTURE_STDERR_NOTICE)
+                    .count(),
+                1,
+                "multi-scope write hooks must emit fallback notice once for {tool}: {notices:?}"
+            );
+            if tool == Tool::Codex {
+                assert_eq!(notices.len(), 2);
+            } else {
+                assert_eq!(notices.len(), 1);
+            }
+
+            // While HOOKS_AVAILABLE is false, public render returns HooksNotAvailableBeforeV2 (exit 1).
+            let err_public = render(&req).expect_err("public render gated before v2");
+            assert_eq!(err_public, Error::HooksNotAvailableBeforeV2);
+            assert_eq!(err_public.cli_exit_code(), 1);
         }
     }
 

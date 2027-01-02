@@ -18,4 +18,4 @@
 
 - `mcp.json`: standard `mcpServers.rsiagent` fragment matching `conformance-vectors/mcp-config/cursor.mcp.json`.
 - `hooks.read-only.json`: Cursor `version: 1` `sessionStart` read-only recall snippet rendered by `mcp_config::render_hooks`.
-- `samples/session-start.json`: sanitized `sessionStart` recall input sample.
+- `samples/session-start.json`: synthetic `sessionStart` recall input sample (synthetic, not captured from a real host).

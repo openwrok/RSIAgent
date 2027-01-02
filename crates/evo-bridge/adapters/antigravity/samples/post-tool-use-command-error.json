@@ -14,5 +14,6 @@
       "CommandLine": "cargo test --lib"
     }
   },
-  "error": "exit status 101"
+  "result": "Command exited with code 101.\n\nCommand output:\ntest result: FAILED.\n",
+  "error": ""
 }

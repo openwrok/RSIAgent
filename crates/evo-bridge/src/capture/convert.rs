@@ -383,6 +383,17 @@ fn parse_antigravity_error_exit_code(error: &str) -> Option<i64> {
     digits.parse::<i64>().ok()
 }
 
+fn parse_antigravity_result_exit_code(result: &str) -> Option<i64> {
+    let first_line = result.lines().next()?.trim_end_matches('\r');
+    let code_str = first_line
+        .strip_prefix("Command exited with code ")?
+        .strip_suffix('.')?;
+    if code_str.is_empty() {
+        return None;
+    }
+    code_str.parse::<i64>().ok()
+}
+
 /// Maps a Codex tool name to its canonical [`ToolClass`] (plan2:D-96,
 /// plan2:UV-26).
 #[must_use]
@@ -596,28 +607,44 @@ pub fn convert_antigravity_hook(raw: &[u8]) -> Result<ConvertedHookPayload, Capt
         .and_then(Value::as_str)
         .map(str::to_owned);
 
+    let error_field = match obj.get("error") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.as_str()),
+        Some(_) => return Err(CaptureError::PayloadSchemaChanged),
+    };
+    let result_field = match obj.get("result") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.as_str()),
+        Some(_) => return Err(CaptureError::PayloadSchemaChanged),
+    };
+
     let tool_class = antigravity_tool_class(tool_name);
-    let (outcome, exit_code, content) = if let Some(err_str) = obj
-        .get("error")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
+    let (outcome, exit_code, content) = if let Some(err_str) = error_field.filter(|s| !s.is_empty())
     {
-        (
-            Outcome::Error,
-            parse_antigravity_error_exit_code(err_str),
-            Some(err_str.to_owned()),
-        )
-    } else {
-        let code = if tool_class == ToolClass::Exec {
-            Some(0)
-        } else {
-            None
+        let code = parse_antigravity_error_exit_code(err_str)
+            .or_else(|| result_field.and_then(parse_antigravity_result_exit_code));
+        let content = match result_field.filter(|s| !s.is_empty()) {
+            Some(res_str) => Some(format!("{res_str}\n{err_str}")),
+            None => Some(err_str.to_owned()),
         };
-        let content = obj
-            .get("toolResult")
-            .or_else(|| obj.get("output"))
-            .map(extract_text_or_compact);
-        (Outcome::Ok, code, content)
+        (Outcome::Error, code, content)
+    } else {
+        let res_str = result_field.ok_or(CaptureError::PayloadSchemaChanged)?;
+        if tool_class == ToolClass::Exec {
+            // Never guess command success when `error` is empty; Antigravity
+            // reports command exit codes inside `result` (plan2:D-96,
+            // plan2:AM-24).
+            let code = parse_antigravity_result_exit_code(res_str)
+                .ok_or(CaptureError::PayloadSchemaChanged)?;
+            let outcome = if code == 0 {
+                Outcome::Ok
+            } else {
+                Outcome::Error
+            };
+            (outcome, Some(code), Some(res_str.to_owned()))
+        } else {
+            (Outcome::Ok, None, Some(res_str.to_owned()))
+        }
     };
 
     Ok(ConvertedHookPayload {

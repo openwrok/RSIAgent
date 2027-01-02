@@ -17,4 +17,4 @@
 
 - `mcp.json`: standard `mcpServers.rsiagent` fragment matching `conformance-vectors/mcp-config/gemini-cli.mcp.json`.
 - `hooks.read-only.json`: Gemini CLI `BeforeAgent` read-only recall snippet rendered by `mcp_config::render_hooks`.
-- `samples/before-agent.json`: sanitized `BeforeAgent` recall input sample.
+- `samples/before-agent.json`: synthetic `BeforeAgent` recall input sample (synthetic, not captured from a real host).

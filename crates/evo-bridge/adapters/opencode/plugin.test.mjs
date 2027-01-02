@@ -1,5 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { classifyOpenCodeTool, createRsiaOpenCodePlugin } from "./plugin.mjs";
 
 test("classifyOpenCodeTool maps documented V1 tools deterministically", () => {
@@ -31,8 +34,8 @@ test("OpenCode V1 plugin runs capture --phase start once before first recall, mu
       stateDir: "/tmp/state",
       bankId: "bank_main",
       scopes: ["proj:00000000000000000000000000000000"],
-      runCommand: async (bin, args, stdin) => {
-        calls.push({ bin, args, stdin: JSON.parse(stdin) });
+      runCommand: async (bin, args, stdin, timeoutMs) => {
+        calls.push({ bin, args, stdin: JSON.parse(stdin), timeoutMs });
         if (args[0] === "recall") {
           return { code: 0, stdout: recalledText, stderr: "" };
         }
@@ -54,6 +57,8 @@ test("OpenCode V1 plugin runs capture --phase start once before first recall, mu
   );
 
   assert.equal(calls.length, 2);
+  assert.equal(calls[0].timeoutMs, 9500);
+  assert.equal(calls[1].timeoutMs, 2500);
   assert.deepEqual(calls[0].args.slice(0, 5), [
     "capture",
     "--tool",
@@ -165,4 +170,185 @@ test("OpenCode V1 plugin fails open when recall returns non-zero or empty output
   await hooks["experimental.chat.system.transform"]({ sessionID: "oc-sess-fail" }, output);
   assert.strictEqual(output.system, systemArray);
   assert.deepEqual(output.system, ["Base"]);
+});
+
+test("OpenCode V1 plugin caches recalled context per session across model calls in the same turn and never leaks across missing sessionID", async () => {
+  const recallCalls = [];
+  const hooks = createRsiaOpenCodePlugin(
+    { worktree: "/tmp/repo-opencode" },
+    {
+      endpoint: "http://127.0.0.1:7788",
+      agentTokenFile: "/tmp/agent.tok",
+      stateDir: "/tmp/state",
+      runCommand: async (_bin, args, stdin, timeoutMs) => {
+        const parsed = JSON.parse(stdin);
+        if (args[0] === "recall") {
+          recallCalls.push({ sessionId: parsed.session_id, prompt: parsed.prompt, timeoutMs });
+          if (parsed.session_id === "oc-sess-empty") {
+            return { code: 0, stdout: "", stderr: "" };
+          }
+          return { code: 0, stdout: `CTX:${parsed.session_id}:${parsed.prompt}`, stderr: "" };
+        }
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    },
+  );
+
+  // Session A runs chat.message once, then 3 model calls in the same turn.
+  await hooks["chat.message"](
+    { sessionID: "oc-sess-a" },
+    { parts: [{ type: "text", text: "Prompt A1" }] },
+  );
+  assert.equal(recallCalls.length, 1);
+
+  for (let i = 0; i < 3; i += 1) {
+    const outA = { system: ["Base A"] };
+    await hooks["experimental.chat.system.transform"]({ sessionID: "oc-sess-a" }, outA);
+    assert.deepEqual(outA.system, ["Base A", "CTX:oc-sess-a:Prompt A1"]);
+  }
+  assert.equal(
+    recallCalls.length,
+    1,
+    "subsequent model calls in the same turn must reuse cached recall without repeating prepare",
+  );
+
+  // Missing or empty sessionID must NEVER inherit Session A's cached context or invoke recall.
+  const outMissing = { system: ["Base Missing"] };
+  await hooks["experimental.chat.system.transform"]({}, outMissing);
+  assert.deepEqual(outMissing.system, ["Base Missing"]);
+  const outEmptyId = { system: ["Base EmptyId"] };
+  await hooks["experimental.chat.system.transform"]({ sessionID: "" }, outEmptyId);
+  assert.deepEqual(outEmptyId.system, ["Base EmptyId"]);
+  assert.equal(recallCalls.length, 1);
+
+  // Concurrent Session B stays isolated from Session A.
+  await hooks["chat.message"](
+    { sessionID: "oc-sess-b" },
+    { parts: [{ type: "text", text: "Prompt B1" }] },
+  );
+  assert.equal(recallCalls.length, 2);
+  const outB = { system: ["Base B"] };
+  await hooks["experimental.chat.system.transform"]({ sessionID: "oc-sess-b" }, outB);
+  assert.deepEqual(outB.system, ["Base B", "CTX:oc-sess-b:Prompt B1"]);
+  const outAStill = { system: ["Base A"] };
+  await hooks["experimental.chat.system.transform"]({ sessionID: "oc-sess-a" }, outAStill);
+  assert.deepEqual(outAStill.system, ["Base A", "CTX:oc-sess-a:Prompt A1"]);
+  assert.equal(recallCalls.length, 2);
+
+  // Empty recall result is also cached for the turn so follow-up calls do not re-recall.
+  await hooks["chat.message"](
+    { sessionID: "oc-sess-empty" },
+    { parts: [{ type: "text", text: "Empty turn" }] },
+  );
+  assert.equal(recallCalls.length, 3);
+  await hooks["experimental.chat.system.transform"]({ sessionID: "oc-sess-empty" }, { system: [] });
+  await hooks["experimental.chat.system.transform"]({ sessionID: "oc-sess-empty" }, { system: [] });
+  assert.equal(recallCalls.length, 3);
+
+  // session.idle clears Session A's turn cache; next turn without chat.message recalls once and caches.
+  await hooks.event({
+    event: { type: "session.idle", properties: { sessionID: "oc-sess-a" } },
+  });
+  const outANext1 = { system: ["Base A2"] };
+  await hooks["experimental.chat.system.transform"]({ sessionID: "oc-sess-a" }, outANext1);
+  assert.deepEqual(outANext1.system, ["Base A2", "CTX:oc-sess-a:"]);
+  const outANext2 = { system: ["Base A2"] };
+  await hooks["experimental.chat.system.transform"]({ sessionID: "oc-sess-a" }, outANext2);
+  assert.deepEqual(outANext2.system, ["Base A2", "CTX:oc-sess-a:"]);
+  assert.equal(recallCalls.length, 4);
+});
+
+test("OpenCode V1 plugin omits --scope on capture when multiple scopes are configured and warns once on stderr", async () => {
+  const calls = [];
+  const stderrLines = [];
+  const scope1 = "proj:00000000000000000000000000000000";
+  const scope2 = "team:alpha";
+  const hooks = createRsiaOpenCodePlugin(
+    { worktree: "/tmp/repo-opencode" },
+    {
+      endpoint: "http://127.0.0.1:7788",
+      agentTokenFile: "/tmp/agent.tok",
+      hostTokenFile: "/tmp/host.tok",
+      stateDir: "/tmp/state",
+      scopes: [scope1, scope2],
+      writeStderr: (line) => stderrLines.push(line),
+      runCommand: async (_bin, args, stdin) => {
+        calls.push({ args, stdin: JSON.parse(stdin) });
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    },
+  );
+
+  await hooks["chat.message"](
+    { sessionID: "oc-multi" },
+    { parts: [{ type: "text", text: "Multi-scope turn" }] },
+  );
+  await hooks["tool.execute.after"](
+    { tool: "bash", sessionID: "oc-multi", callID: "c1", args: { command: "true" } },
+    { title: "ok", output: "ok", metadata: { exit: 0 } },
+  );
+  await hooks.event({
+    event: { type: "session.idle", properties: { sessionID: "oc-multi" } },
+  });
+
+  const recallCall = calls.find((c) => c.args[0] === "recall");
+  assert.ok(recallCall, "expected recall call");
+  const recallScopeValues = [];
+  for (let i = 0; i < recallCall.args.length; i += 1) {
+    if (recallCall.args[i] === "--scope") {
+      recallScopeValues.push(recallCall.args[i + 1]);
+    }
+  }
+  assert.deepEqual(recallScopeValues, [scope1, scope2]);
+
+  const captureCalls = calls.filter((c) => c.args[0] === "capture");
+  assert.equal(captureCalls.length, 3, "expected start, event, and flush capture calls");
+  for (const cap of captureCalls) {
+    assert.ok(
+      !cap.args.includes("--scope"),
+      `capture with multiple scopes must omit --scope (never pick first): ${cap.args.join(" ")}`,
+    );
+  }
+  assert.equal(
+    stderrLines.length,
+    1,
+    `multi-scope capture fallback must emit exactly one stderr warning: ${JSON.stringify(stderrLines)}`,
+  );
+  assert.match(stderrLines[0], /multiple --scope/i);
+});
+
+test("OpenCode V1 plugin enforces subprocess timeout on hung child via defaultExecRunner", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rsia-oc-timeout-"));
+  const sleeper = path.join(dir, "sleep-fake-rsia.sh");
+  fs.writeFileSync(
+    sleeper,
+    "#!/bin/sh\nif [ -x /bin/sleep ]; then exec /bin/sleep 10; else exec /usr/bin/sleep 10; fi\n",
+    { mode: 0o700 },
+  );
+  try {
+    const hooks = createRsiaOpenCodePlugin(
+      { worktree: dir },
+      {
+        rsiaBin: sleeper,
+        endpoint: "http://127.0.0.1:7788",
+        agentTokenFile: "/tmp/agent.tok",
+        hostTokenFile: "/tmp/host.tok",
+        stateDir: dir,
+        recallTimeoutMs: 150,
+        captureTimeoutMs: 150,
+      },
+    );
+    const t0 = Date.now();
+    await hooks["chat.message"](
+      { sessionID: "oc-timeout" },
+      { parts: [{ type: "text", text: "Trigger hung child" }] },
+    );
+    const elapsedMs = Date.now() - t0;
+    assert.ok(
+      elapsedMs < 3000,
+      `hung subprocess must time out promptly instead of waiting 10s (elapsed=${elapsedMs}ms)`,
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

@@ -12,6 +12,8 @@ import { execFile } from "node:child_process";
 const MAX_TRACKED_SESSIONS = 512;
 const DEFAULT_RECALL_TIMEOUT_MS = 2500;
 const DEFAULT_CAPTURE_TIMEOUT_MS = 9500;
+const MULTI_SCOPE_CAPTURE_WARNING =
+  "note: multiple --scope values configured; capture omits --scope and uses project-derived scope";
 
 export const OPENCODE_TOOL_CLASS_MAP = Object.freeze({
   bash: "exec",
@@ -108,6 +110,12 @@ function resolveConfig(options = {}, env = process.env) {
     recallTimeoutMs: options.recallTimeoutMs ?? DEFAULT_RECALL_TIMEOUT_MS,
     captureTimeoutMs: options.captureTimeoutMs ?? DEFAULT_CAPTURE_TIMEOUT_MS,
     runCommand: options.runCommand || defaultExecRunner,
+    writeStderr:
+      typeof options.writeStderr === "function"
+        ? options.writeStderr
+        : (line) => {
+            process.stderr.write(`${line}\n`);
+          },
   };
 }
 
@@ -232,12 +240,24 @@ export function createRsiaOpenCodePlugin(pluginCtx = {}, options = {}) {
         : process.cwd());
 
   const startedSessions = new Set();
-  const pendingRecallBySession = new Map();
+  const turnRecallBySession = new Map();
   const sessionMeta = new Map();
-  let lastSessionId = "";
+  let multiScopeCaptureWarned = false;
 
   const hasRecallConfig = Boolean(cfg.endpoint && cfg.agentTokenFile && cfg.stateDir);
   const hasCaptureConfig = Boolean(cfg.endpoint && cfg.hostTokenFile && cfg.stateDir);
+
+  function captureArgsWithNotice(phase) {
+    if (cfg.scopes.length > 1 && !multiScopeCaptureWarned) {
+      multiScopeCaptureWarned = true;
+      try {
+        cfg.writeStderr(MULTI_SCOPE_CAPTURE_WARNING);
+      } catch {
+        // Never block host execution if stderr sink fails.
+      }
+    }
+    return captureArgs(cfg, phase);
+  }
 
   async function ensureSessionStarted(sessionId, cwd) {
     if (!hasCaptureConfig || !sessionId || startedSessions.has(sessionId)) {
@@ -251,7 +271,7 @@ export function createRsiaOpenCodePlugin(pluginCtx = {}, options = {}) {
     });
     await cfg.runCommand(
       cfg.rsiaBin,
-      captureArgs(cfg, "start"),
+      captureArgsWithNotice("start"),
       payload,
       cfg.captureTimeoutMs,
     );
@@ -285,7 +305,11 @@ export function createRsiaOpenCodePlugin(pluginCtx = {}, options = {}) {
   }
 
   async function handleSessionIdle(sessionId, cwd) {
-    if (!hasCaptureConfig || !sessionId) {
+    if (!sessionId) {
+      return;
+    }
+    turnRecallBySession.delete(sessionId);
+    if (!hasCaptureConfig) {
       return;
     }
     const payload = JSON.stringify({
@@ -295,7 +319,7 @@ export function createRsiaOpenCodePlugin(pluginCtx = {}, options = {}) {
     });
     await cfg.runCommand(
       cfg.rsiaBin,
-      captureArgs(cfg, "flush"),
+      captureArgsWithNotice("flush"),
       payload,
       cfg.captureTimeoutMs,
     );
@@ -332,13 +356,12 @@ export function createRsiaOpenCodePlugin(pluginCtx = {}, options = {}) {
         if (!sessionId) {
           return;
         }
-        lastSessionId = sessionId;
         const prompt = extractPromptFromMessage(input, output);
         const hostModel = formatModel(input?.model ?? output?.message?.model);
         const cwd = defaultCwd;
         rememberBounded(sessionMeta, sessionId, { cwd, hostModel });
         const recalled = await runSessionRecall(sessionId, prompt, cwd, hostModel);
-        rememberBounded(pendingRecallBySession, sessionId, recalled);
+        rememberBounded(turnRecallBySession, sessionId, recalled);
       } catch {
         // Fail open so host session continues unimpeded.
       }
@@ -349,21 +372,20 @@ export function createRsiaOpenCodePlugin(pluginCtx = {}, options = {}) {
         if (!output || !Array.isArray(output.system)) {
           return;
         }
-        const sessionId =
-          (typeof input?.sessionID === "string" && input.sessionID) || lastSessionId;
+        const sessionId = typeof input?.sessionID === "string" ? input.sessionID : "";
         if (!sessionId) {
           return;
         }
         let recalled = "";
-        if (pendingRecallBySession.has(sessionId)) {
-          recalled = pendingRecallBySession.get(sessionId) || "";
-          pendingRecallBySession.delete(sessionId);
+        if (turnRecallBySession.has(sessionId)) {
+          recalled = turnRecallBySession.get(sessionId) || "";
         } else {
           const meta = sessionMeta.get(sessionId) || {
             cwd: defaultCwd,
             hostModel: formatModel(input?.model),
           };
           recalled = await runSessionRecall(sessionId, "", meta.cwd, meta.hostModel);
+          rememberBounded(turnRecallBySession, sessionId, recalled);
         }
         if (recalled.length > 0) {
           // OpenCode V1 requires in-place mutation of output.system.
@@ -402,7 +424,7 @@ export function createRsiaOpenCodePlugin(pluginCtx = {}, options = {}) {
         });
         await cfg.runCommand(
           cfg.rsiaBin,
-          captureArgs(cfg, "event"),
+          captureArgsWithNotice("event"),
           payload,
           cfg.captureTimeoutMs,
         );
@@ -414,11 +436,12 @@ export function createRsiaOpenCodePlugin(pluginCtx = {}, options = {}) {
     event: async ({ event } = {}) => {
       try {
         const type = event?.type;
-        const sessionId =
+        const rawSessionId =
           event?.properties?.sessionID ||
           event?.properties?.info?.id ||
           event?.sessionID ||
-          lastSessionId;
+          "";
+        const sessionId = typeof rawSessionId === "string" ? rawSessionId : "";
         if (!sessionId) {
           return;
         }
@@ -435,7 +458,7 @@ export function createRsiaOpenCodePlugin(pluginCtx = {}, options = {}) {
 
     "session.idle": async (input = {}) => {
       try {
-        const sessionId = input?.sessionID || lastSessionId;
+        const sessionId = typeof input?.sessionID === "string" ? input.sessionID : "";
         if (!sessionId) {
           return;
         }
