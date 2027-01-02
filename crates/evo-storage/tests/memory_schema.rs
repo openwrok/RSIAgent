@@ -275,7 +275,7 @@ const ALLOWED_DESTRUCTIVE_HITS: &[AllowedHit] = &[
         reason: "String::truncate clamping extracted patch prefix in memory",
     },
     AllowedHit {
-        file: "crates/evo-engine/src/memory_extract/echo.rs",
+        file: "crates/evo-core/src/echo.rs",
         line: "        remaining.truncate(found);",
         reason: "String::truncate slicing in-memory echo check buffer",
     },
