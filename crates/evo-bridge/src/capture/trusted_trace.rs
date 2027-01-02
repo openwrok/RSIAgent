@@ -171,28 +171,47 @@ pub fn format_source_header(
     Ok(line)
 }
 
-/// Applies client-side four-step echo stripping to `content`, `command`, and
-/// `path`, followed by tripwire redaction on retained bytes and per-field
-/// tripwire redaction on `call_id` and `role` (plan2:AM-11, plan2:AM-32,
-/// plan2:D-120).
+/// Applies whole-event PEM private-key pre-detection across all five event
+/// string fields, client-side four-step echo stripping to `content`, `command`,
+/// and `path`, followed by per-field tripwire redaction (including nested
+/// containers and `\uXXXX`/`\xXX`-escaped key names) on retained bytes and on
+/// `call_id` and `role` (plan2:AM-11, plan2:AM-32, plan2:D-120).
+///
+/// Redaction is bounded per field: aside from cross-field PEM private-key
+/// blocks and standalone self-identifying token prefixes, a bare secret value
+/// appearing alone in another field without a key name is not recognized across
+/// field boundaries.
 #[must_use]
 pub fn strip_and_redact_trace_event(event: &TraceEvent, tripwire: &TripwireSet) -> TraceEvent {
-    let clean = |opt: &Option<String>| -> Option<String> {
+    let cross_pem = tripwire.cross_field_private_key_hits(&[
+        event.call_id.as_deref(),
+        event.command.as_deref(),
+        event.path.as_deref(),
+        event.role.as_deref(),
+        event.content.as_deref(),
+    ]);
+    let clean = |opt: &Option<String>, extra: &[evo_core::tripwire::Hit]| -> Option<String> {
         opt.as_ref().map(|s| {
             let (stripped, removed) = strip_echo_field_with_ranges(s);
-            tripwire.redact_stripped(s, &stripped, &removed)
+            tripwire.redact_stripped_with_extra(s, &stripped, &removed, extra)
         })
     };
     TraceEvent {
-        call_id: event.call_id.as_ref().map(|s| tripwire.redact(s)),
-        command: clean(&event.command),
-        content: clean(&event.content),
+        call_id: event
+            .call_id
+            .as_ref()
+            .map(|s| tripwire.redact_with_extra(s, &cross_pem[0])),
+        command: clean(&event.command, &cross_pem[1]),
+        content: clean(&event.content, &cross_pem[4]),
         event_index: event.event_index,
         exit_code: event.exit_code,
         kind: event.kind,
         outcome: event.outcome,
-        path: clean(&event.path),
-        role: event.role.as_ref().map(|s| tripwire.redact(s)),
+        path: clean(&event.path, &cross_pem[2]),
+        role: event
+            .role
+            .as_ref()
+            .map(|s| tripwire.redact_with_extra(s, &cross_pem[3])),
         tool_class: event.tool_class,
     }
 }
@@ -281,7 +300,9 @@ fn json_object_string_value_inner_ranges(body: &str) -> Option<Vec<std::ops::Ran
 
 /// Applies the post-JSON-escaping tripwire safety pass strictly inside each
 /// serialized JSON string field value so rules can never match across JSON
-/// field boundaries (plan2:AM-11, plan2:D-97, plan2:D-120).
+/// field boundaries (plan2:AM-11, plan2:D-97, plan2:D-120). Because this pass
+/// is field-scoped, bare values in one field without a key name are never
+/// matched against key text in a separate field.
 fn redact_serialized_event_field_values(line: &str, tripwire: &TripwireSet) -> Option<String> {
     let body = line.strip_suffix('\n')?;
     let ranges = json_object_string_value_inner_ranges(body)?;

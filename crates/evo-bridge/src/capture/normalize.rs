@@ -151,9 +151,11 @@ pub fn truncate_error_preserving_head_tail(text: &str, max_bytes: usize) -> Stri
     out
 }
 
-/// Normalizes paths (preserving exact RSIA wrapped spans), redacts secrets via
-/// `tripwire` BEFORE truncating, and applies G-1 truncation while preserving
-/// `exit_code`, `outcome`, and error first/last lines (plan2:AM-24, plan2:AM-32).
+/// Normalizes paths (preserving exact RSIA wrapped spans), pre-detects
+/// cross-field PEM private-key blocks, redacts secrets per field via `tripwire`
+/// BEFORE truncating, and applies G-1 truncation while preserving `exit_code`,
+/// `outcome`, and error first/last lines (plan2:AM-11, plan2:AM-24,
+/// plan2:AM-32).
 #[must_use]
 pub fn redact_and_truncate_event(
     event: &BufferEvent,
@@ -161,37 +163,61 @@ pub fn redact_and_truncate_event(
     tripwire: &TripwireSet,
     max_content_bytes: usize,
 ) -> BufferEvent {
-    let normalize_and_redact = |raw: &Option<String>| -> Option<String> {
-        raw.as_ref().map(|s| {
-            let norm = match worktree_root {
-                Some(root) => normalize_worktree_paths(s, root),
-                None => s.clone(),
-            };
-            tripwire.redact(&norm)
+    let normalize_only = |raw: &Option<String>| -> Option<String> {
+        raw.as_ref().map(|s| match worktree_root {
+            Some(root) => normalize_worktree_paths(s, root),
+            None => s.clone(),
         })
     };
 
-    let command = normalize_and_redact(&event.command);
-    let path = normalize_and_redact(&event.path);
-    let content = normalize_and_redact(&event.content).map(|redacted| {
-        if redacted.len() <= max_content_bytes {
-            redacted
-        } else if event.outcome == Some(Outcome::Error) {
-            truncate_error_preserving_head_tail(&redacted, max_content_bytes)
-        } else {
-            truncate_utf8_bytes(&redacted, max_content_bytes)
-        }
-    });
+    let norm_command = normalize_only(&event.command);
+    let norm_path = normalize_only(&event.path);
+    let norm_content = normalize_only(&event.content);
+
+    let cross_pem = tripwire.cross_field_private_key_hits(&[
+        event.call_id.as_deref(),
+        norm_command.as_deref(),
+        norm_path.as_deref(),
+        event.role.as_deref(),
+        norm_content.as_deref(),
+    ]);
+
+    let call_id = event
+        .call_id
+        .as_ref()
+        .map(|s| tripwire.redact_with_extra(s, &cross_pem[0]));
+    let command = norm_command
+        .as_deref()
+        .map(|s| tripwire.redact_with_extra(s, &cross_pem[1]));
+    let path = norm_path
+        .as_deref()
+        .map(|s| tripwire.redact_with_extra(s, &cross_pem[2]));
+    let role = event
+        .role
+        .as_ref()
+        .map(|s| tripwire.redact_with_extra(s, &cross_pem[3]));
+    let content = norm_content
+        .as_deref()
+        .map(|s| tripwire.redact_with_extra(s, &cross_pem[4]))
+        .map(|redacted| {
+            if redacted.len() <= max_content_bytes {
+                redacted
+            } else if event.outcome == Some(Outcome::Error) {
+                truncate_error_preserving_head_tail(&redacted, max_content_bytes)
+            } else {
+                truncate_utf8_bytes(&redacted, max_content_bytes)
+            }
+        });
 
     BufferEvent {
-        call_id: event.call_id.clone(),
+        call_id,
         command,
         content,
         exit_code: event.exit_code,
         kind: event.kind,
         outcome: event.outcome,
         path,
-        role: event.role.clone(),
+        role,
         tool_class: event.tool_class,
     }
 }
