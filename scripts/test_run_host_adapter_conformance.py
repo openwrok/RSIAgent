@@ -286,7 +286,7 @@ class HostAdapterConformanceRunnerTests(unittest.TestCase):
                     with self.assertRaises(runner.ManifestValidationError):
                         runner.load_and_validate_manifest(p)
 
-            # CLI exit code 2 on invalid manifest.
+            # CLI exit code 2 on invalid manifest (must include stand-in mock server_mode).
             bad_path = tdir / "extra_key.json"
             shim = self._make_shim_rsia(tdir)
             proc = subprocess.run(
@@ -295,6 +295,36 @@ class HostAdapterConformanceRunnerTests(unittest.TestCase):
                 text=True,
             )
             self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+            bad_report = json.loads(proc.stdout)
+            self.assertEqual(bad_report["server_mode"], "stand_in_mock", bad_report)
+            self.assertFalse(bad_report["eligible_for_adapter_registration"], bad_report)
+            self.assertFalse(bad_report["passed"], bad_report)
+            self.assertEqual(bad_report["error_class"], "manifest_invalid", bad_report)
+
+            # CLI exit code 2 on runner error (missing vectors dir; must include stand-in mock server_mode).
+            expected_doc = json.loads((MANIFESTS_DIR / "expected-results.json").read_text(encoding="utf-8"))
+            valid_manifest = MANIFESTS_DIR / expected_doc["results"][0]["manifest"]
+            missing_vectors = tdir / "missing-vectors-dir"
+            err_proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPTS / "run_host_adapter_conformance.py"),
+                    "--manifest",
+                    str(valid_manifest),
+                    "--rsia-bin",
+                    str(shim),
+                    "--vectors-dir",
+                    str(missing_vectors),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(err_proc.returncode, 2, err_proc.stdout + err_proc.stderr)
+            err_report = json.loads(err_proc.stdout)
+            self.assertEqual(err_report["server_mode"], "stand_in_mock", err_report)
+            self.assertFalse(err_report["eligible_for_adapter_registration"], err_report)
+            self.assertFalse(err_report["passed"], err_report)
+            self.assertEqual(err_report["error_class"], "runner_error", err_report)
 
     def _assert_sample_and_counterexamples(
         self,
