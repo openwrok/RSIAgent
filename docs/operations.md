@@ -552,5 +552,5 @@ Reference pre-release measurement (recorded on base commit `a898266cfbb66e5f6d95
 
 ## Formal evaluation finalization failure recovery
 
-`Finalize` fails closed with zero writes when a `CompleteBatch` report's environment signature cannot be collected or recorded (`plan2:AM-52`, `plan2:D-87`, `plan2:D-113`), leaving the ticket in `ready_for_final`. If the underlying cause cannot be repaired, invalidate the ticket: invalidation records the `Invalid` report without requiring an environment signature and always settles the ticket cleanly.
+`Finalize` fails closed with zero writes when a `CompleteBatch` report's environment signature cannot be collected or recorded (`plan2:AM-52`, `plan2:D-87`, `plan2:D-113`), leaving the ticket in `ready_for_final`. `CompleteBatch` finalization also refuses tickets on legacy hosts when the candidate's unique pinned compiler profile registration cannot be resolved without falling back to mutable `formal-profile-*` selection. If the underlying cause cannot be repaired, invalidate the ticket: invalidation settles and refunds any open budget reservations, records the `Invalid` report without requiring an environment signature, and always closes the ticket cleanly.
 

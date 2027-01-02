@@ -5723,17 +5723,68 @@ fn is_hard_storage_or_clock_error(err: &Error) -> bool {
     }
 }
 
-fn map_collection_error<T>(
+#[cfg(test)]
+static FORCE_TICKET_ROW_REREAD_ERR_TICKET_ID_FOR_TEST: std::sync::Mutex<Option<String>> =
+    std::sync::Mutex::new(None);
+
+async fn is_hard_read_or_collection_error_in_session(
+    s: &mut Session,
+    ctx: &Context,
+    ticket_id: &str,
+    err: &Error,
+) -> bool {
+    match err {
+        Error::Internal => {
+            #[cfg(test)]
+            {
+                let mut guard = FORCE_TICKET_ROW_REREAD_ERR_TICKET_ID_FOR_TEST
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if guard.as_deref() == Some(ticket_id) {
+                    *guard = None;
+                    return true;
+                }
+            }
+            let Ok(ticket_sid) = crate::streaming_evaluator::storage_id(
+                crate::streaming_evaluator::TICKET_KIND,
+                ticket_id,
+            ) else {
+                return true;
+            };
+            !matches!(
+                s.object_row(ctx, "artifact", &ticket_sid).await,
+                Ok(Some(_))
+            )
+        }
+        other => is_hard_storage_or_clock_error(other),
+    }
+}
+
+async fn map_collection_error_in_session<T>(
+    s: &mut Session,
+    ctx: &Context,
+    ticket_id: &str,
+    allow_soft_internal_on_live_ticket: bool,
     res: Result<T>,
     reason_code: &'static str,
 ) -> Result<std::result::Result<T, SignatureCollectionError>> {
     match res {
         Ok(val) => Ok(Ok(val)),
-        Err(err) if is_hard_storage_or_clock_error(&err) => Err(err),
-        Err(err) => Ok(Err(SignatureCollectionError {
-            reason_code,
-            detail: err.to_string(),
-        })),
+        Err(err) => {
+            let is_hard = if allow_soft_internal_on_live_ticket {
+                is_hard_read_or_collection_error_in_session(s, ctx, ticket_id, &err).await
+            } else {
+                is_hard_storage_or_clock_error(&err)
+            };
+            if is_hard {
+                Err(err)
+            } else {
+                Ok(Err(SignatureCollectionError {
+                    reason_code,
+                    detail: err.to_string(),
+                }))
+            }
+        }
     }
 }
 
@@ -5863,6 +5914,7 @@ pub(crate) async fn resolve_ticket_pinned_profile_in_session(
 /// material failures return `Ok(Err(SignatureCollectionError))` without
 /// performing any database writes; hard storage/clock/audit errors propagate as
 /// `Err(err)`.
+#[allow(clippy::too_many_arguments)]
 async fn collect_formal_report_environment_signature_in_session(
     s: &mut Session,
     ctx: &Context,
@@ -5871,32 +5923,54 @@ async fn collect_formal_report_environment_signature_in_session(
     report_id: &str,
     report_digest: &str,
     created_at_ms: i64,
+    allow_soft_internal_on_live_ticket: bool,
 ) -> Result<std::result::Result<Option<EnvironmentSignatureV1>, SignatureCollectionError>> {
-    let (_, pinned_profile_id, is_redacted_candidate) = match map_collection_error(
-        resolve_ticket_pinned_profile_in_session(s, ctx, "", ticket, false).await,
+    let pinned_res = resolve_ticket_pinned_profile_in_session(s, ctx, "", ticket, false).await;
+    let (_, pinned_profile_id, is_redacted_candidate) = match map_collection_error_in_session(
+        s,
+        ctx,
+        &ticket.id,
+        allow_soft_internal_on_live_ticket,
+        pinned_res,
         "pinned_profile_unavailable",
-    )? {
+    )
+    .await?
+    {
         Ok(resolved) => resolved,
         Err(col_err) => return Ok(Err(col_err)),
     };
-    let profile: LoadedFrozenCompilerProfile = match map_collection_error(
-        attested_read(s, ctx, "artifact", &pinned_profile_id, Role::Admin).await,
+    let profile_res = attested_read(s, ctx, "artifact", &pinned_profile_id, Role::Admin).await;
+    let profile: LoadedFrozenCompilerProfile = match map_collection_error_in_session(
+        s,
+        ctx,
+        &ticket.id,
+        allow_soft_internal_on_live_ticket,
+        profile_res,
         "pinned_registration_unreadable",
-    )? {
+    )
+    .await?
+    {
         Ok(profile) => profile,
         Err(col_err) => return Ok(Err(col_err)),
     };
-    let host: LoadedRegisteredFormalHost = match map_collection_error(
-        attested_read(
-            s,
-            ctx,
-            "artifact",
-            &profile.host_registration_id,
-            Role::Admin,
-        )
-        .await,
+    let host_res = attested_read(
+        s,
+        ctx,
+        "artifact",
+        &profile.host_registration_id,
+        Role::Admin,
+    )
+    .await;
+    let host: LoadedRegisteredFormalHost = match map_collection_error_in_session(
+        s,
+        ctx,
+        &ticket.id,
+        allow_soft_internal_on_live_ticket,
+        host_res,
         "pinned_registration_unreadable",
-    )? {
+    )
+    .await?
+    {
         Ok(host) => host,
         Err(col_err) => return Ok(Err(col_err)),
     };
@@ -5920,32 +5994,59 @@ async fn collect_formal_report_environment_signature_in_session(
             detail: "pinned profile references delivery surface before delivery-surface signature fields are wired".into(),
         }));
     }
-    let sig_id = match map_collection_error(
+    let sig_id = match map_collection_error_in_session(
+        s,
+        ctx,
+        &ticket.id,
+        allow_soft_internal_on_live_ticket,
         environment_signature_id("formal_report", report_id),
         "signature_id_invalid",
-    )? {
+    )
+    .await?
+    {
         Ok(id) => id,
         Err(col_err) => return Ok(Err(col_err)),
     };
-    let host_model = match map_collection_error(
-        collect_formal_host_model_in_session(s, ctx, ticket, control).await,
+    let host_model_res = collect_formal_host_model_in_session(s, ctx, ticket, control).await;
+    let host_model = match map_collection_error_in_session(
+        s,
+        ctx,
+        &ticket.id,
+        allow_soft_internal_on_live_ticket,
+        host_model_res,
         "host_model_collection_failed",
-    )? {
+    )
+    .await?
+    {
         Ok(model) => model,
         Err(col_err) => return Ok(Err(col_err)),
     };
-    let tool_surface_digest = match map_collection_error(
+    let tool_surface_digest = match map_collection_error_in_session(
+        s,
+        ctx,
+        &ticket.id,
+        allow_soft_internal_on_live_ticket,
         compute_tool_surface_digest(&serving_host.snapshot.tool_source.definitions),
         "tool_surface_invalid",
-    )? {
+    )
+    .await?
+    {
         Ok(digest) => digest,
         Err(col_err) => return Ok(Err(col_err)),
     };
+    let routing_res =
+        collect_candidate_routing_fields_in_session(s, ctx, &ticket.candidate_digest).await;
     let (routing_policy_digest, routing_component_sha256, routing_model_digest) =
-        match map_collection_error(
-            collect_candidate_routing_fields_in_session(s, ctx, &ticket.candidate_digest).await,
+        match map_collection_error_in_session(
+            s,
+            ctx,
+            &ticket.id,
+            allow_soft_internal_on_live_ticket,
+            routing_res,
             "routing_attribution_failed",
-        )? {
+        )
+        .await?
+        {
             Ok(fields) => fields,
             Err(col_err) => return Ok(Err(col_err)),
         };
@@ -5981,10 +6082,16 @@ async fn collect_formal_report_environment_signature_in_session(
         evaluation_environment_digest: profile.environment_digest.clone(),
         delivery_environment_digest: None,
     };
-    if let Err(col_err) = map_collection_error(
+    if let Err(col_err) = map_collection_error_in_session(
+        s,
+        ctx,
+        &ticket.id,
+        allow_soft_internal_on_live_ticket,
         signature.validate_schema_invariants(),
         "signature_schema_invalid",
-    )? {
+    )
+    .await?
+    {
         return Ok(Err(col_err));
     }
     Ok(Ok(Some(signature)))
@@ -6102,6 +6209,113 @@ pub(crate) async fn assert_complete_batch_environment_signature_in_session(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn insert_only_or_project_existing_signature_in_session(
+    s: &mut Session,
+    ctx: &Context,
+    sig_ctx: &Context,
+    ticket_id: &str,
+    report_id: &str,
+    report_digest: &str,
+    verdict: &str,
+    signature: &EnvironmentSignatureV1,
+) -> Result<()> {
+    let existing_row = match s.object_row(sig_ctx, "artifact", &signature.id).await {
+        Ok(row) => row,
+        Err(err) => {
+            if is_hard_read_or_collection_error_in_session(s, ctx, ticket_id, &err).await {
+                return Err(err);
+            }
+            return record_unsigned_projection_and_skip_audit(
+                s,
+                ctx,
+                report_id,
+                report_digest,
+                verdict,
+                Some("insert_only_conflict"),
+            )
+            .await;
+        }
+    };
+    if existing_row.is_some() {
+        let existing: EnvironmentSignatureV1 =
+            match attested_read(s, sig_ctx, "artifact", &signature.id, Role::Evaluator).await {
+                Ok(sig) => sig,
+                Err(err) => {
+                    if is_hard_read_or_collection_error_in_session(s, ctx, ticket_id, &err).await {
+                        return Err(err);
+                    }
+                    return record_unsigned_projection_and_skip_audit(
+                        s,
+                        ctx,
+                        report_id,
+                        report_digest,
+                        verdict,
+                        Some("insert_only_conflict"),
+                    )
+                    .await;
+                }
+            };
+        if let Err(err) = existing.validate_schema_invariants() {
+            if is_hard_read_or_collection_error_in_session(s, ctx, ticket_id, &err).await {
+                return Err(err);
+            }
+            return record_unsigned_projection_and_skip_audit(
+                s,
+                ctx,
+                report_id,
+                report_digest,
+                verdict,
+                Some("insert_only_conflict"),
+            )
+            .await;
+        }
+        if existing.id == signature.id
+            && existing.subject.kind == "formal_report"
+            && existing.subject.id == report_id
+            && existing.subject.digest == report_digest
+        {
+            return project_signed_report_in_session(
+                s,
+                ctx,
+                report_id,
+                report_digest,
+                verdict,
+                &existing,
+            )
+            .await;
+        }
+        return record_unsigned_projection_and_skip_audit(
+            s,
+            ctx,
+            report_id,
+            report_digest,
+            verdict,
+            Some("insert_only_conflict"),
+        )
+        .await;
+    }
+    // Write phase: hard storage/clock/audit-chain errors (including Internal) roll back.
+    match put_environment_signature_in_session(s, sig_ctx, signature).await {
+        Ok(()) => {
+            project_signed_report_in_session(s, ctx, report_id, report_digest, verdict, signature)
+                .await
+        }
+        Err(err) if !is_hard_storage_or_clock_error(&err) => {
+            record_unsigned_projection_and_skip_audit(
+                s,
+                ctx,
+                report_id,
+                report_digest,
+                verdict,
+                Some("insert_only_conflict"),
+            )
+            .await
+        }
+        Err(err) => Err(err),
+    }
+}
+
 /// Atomically persists the formal report's environment signature (on V3
 /// serving hosts) and projects its `view_report_index` row inside the same
 /// report-writing transaction (`plan2:AM-52`, `plan2:D-87`, `plan2:H1-03`,
@@ -6137,6 +6351,8 @@ pub(crate) async fn record_formal_report_signature_and_projection_in_session(
         .await;
     };
 
+    let allow_soft_internal_on_live_ticket =
+        !matches!(mode, FormalReportSignatureMode::CompleteBatch);
     let created_at_ms = s.now_millis()?;
     let collected = collect_formal_report_environment_signature_in_session(
         s,
@@ -6146,6 +6362,7 @@ pub(crate) async fn record_formal_report_signature_and_projection_in_session(
         report_id,
         report_digest,
         created_at_ms,
+        allow_soft_internal_on_live_ticket,
     )
     .await?;
 
@@ -6205,66 +6422,54 @@ pub(crate) async fn record_formal_report_signature_and_projection_in_session(
                 .await
         }
         FormalReportSignatureMode::Invalid => {
-            match put_environment_signature_in_session(s, &sig_ctx, &signature).await {
-                Ok(()) => {
-                    project_signed_report_in_session(
-                        s,
-                        ctx,
-                        report_id,
-                        report_digest,
-                        verdict,
-                        &signature,
-                    )
-                    .await
-                }
-                Err(err) if !is_hard_storage_or_clock_error(&err) => {
-                    record_unsigned_projection_and_skip_audit(
-                        s,
-                        ctx,
-                        report_id,
-                        report_digest,
-                        verdict,
-                        Some("insert_only_conflict"),
-                    )
-                    .await
-                }
-                Err(err) => Err(err),
-            }
+            insert_only_or_project_existing_signature_in_session(
+                s,
+                ctx,
+                &sig_ctx,
+                &ticket.id,
+                report_id,
+                report_digest,
+                verdict,
+                &signature,
+            )
+            .await
         }
         FormalReportSignatureMode::EarlyStopped {
             prior_early_report_digest: None,
-        } => match put_environment_signature_in_session(s, &sig_ctx, &signature).await {
-            Ok(()) => {
-                project_signed_report_in_session(
-                    s,
-                    ctx,
-                    report_id,
-                    report_digest,
-                    verdict,
-                    &signature,
-                )
-                .await
-            }
-            Err(err) if !is_hard_storage_or_clock_error(&err) => {
-                record_unsigned_projection_and_skip_audit(
-                    s,
-                    ctx,
-                    report_id,
-                    report_digest,
-                    verdict,
-                    Some("insert_only_conflict"),
-                )
-                .await
-            }
-            Err(err) => Err(err),
-        },
+        } => {
+            insert_only_or_project_existing_signature_in_session(
+                s,
+                ctx,
+                &sig_ctx,
+                &ticket.id,
+                report_id,
+                report_digest,
+                verdict,
+                &signature,
+            )
+            .await
+        }
         FormalReportSignatureMode::EarlyStopped {
             prior_early_report_digest: Some(prev_digest),
         } => {
-            if s.object_row(&sig_ctx, "artifact", &signature.id)
-                .await?
-                .is_none()
-            {
+            let existing_row = match s.object_row(&sig_ctx, "artifact", &signature.id).await {
+                Ok(row) => row,
+                Err(err) => {
+                    if is_hard_read_or_collection_error_in_session(s, ctx, &ticket.id, &err).await {
+                        return Err(err);
+                    }
+                    return record_unsigned_projection_and_skip_audit(
+                        s,
+                        ctx,
+                        report_id,
+                        report_digest,
+                        verdict,
+                        Some("existing_signature_unreadable"),
+                    )
+                    .await;
+                }
+            };
+            if existing_row.is_none() {
                 // Pre-upgrade early-stopped reports recorded without an
                 // environment signature are never backfilled on late-receipt
                 // re-derivation (plan2:D-87, plan2:AM-52).
@@ -6288,7 +6493,10 @@ pub(crate) async fn record_formal_report_signature_and_projection_in_session(
             .await
             {
                 Ok(sig) => sig,
-                Err(err) if !is_hard_storage_or_clock_error(&err) => {
+                Err(err) => {
+                    if is_hard_read_or_collection_error_in_session(s, ctx, &ticket.id, &err).await {
+                        return Err(err);
+                    }
                     return record_unsigned_projection_and_skip_audit(
                         s,
                         ctx,
@@ -6299,21 +6507,20 @@ pub(crate) async fn record_formal_report_signature_and_projection_in_session(
                     )
                     .await;
                 }
-                Err(err) => return Err(err),
             };
             if let Err(err) = existing.validate_schema_invariants() {
-                if !is_hard_storage_or_clock_error(&err) {
-                    return record_unsigned_projection_and_skip_audit(
-                        s,
-                        ctx,
-                        report_id,
-                        report_digest,
-                        verdict,
-                        Some("existing_signature_unreadable"),
-                    )
-                    .await;
+                if is_hard_read_or_collection_error_in_session(s, ctx, &ticket.id, &err).await {
+                    return Err(err);
                 }
-                return Err(err);
+                return record_unsigned_projection_and_skip_audit(
+                    s,
+                    ctx,
+                    report_id,
+                    report_digest,
+                    verdict,
+                    Some("existing_signature_unreadable"),
+                )
+                .await;
             }
             if existing.subject.kind != "formal_report"
                 || existing.subject.id != report_id
@@ -84952,7 +85159,7 @@ mod finalize_environment_signature_tests {
                 "mixed"
             );
             // Single model on Completed + distinct model on late_execution_receipt_ids -> "mixed"
-            tk.targets.truncate(1);
+            tk.targets.drain(1..);
             tk.late_execution_receipt_ids = vec!["rcpt-late".into()];
             assert_eq!(
                 collect_formal_host_model_in_session(&mut s, &grader_ctx, &tk, &read_ctrl)
@@ -89244,6 +89451,55 @@ mod finalize_environment_signature_tests {
             .await;
             {
                 let mut s = store.session().await.unwrap();
+                let ticket_storage_id = crate::streaming_evaluator::storage_id(
+                    crate::streaming_evaluator::TICKET_KIND,
+                    &tk_red.id,
+                )
+                .unwrap();
+                let ticket_digest = stored_formal_ticket_digest(&mut s, &host_ctx, &tk_red.id)
+                    .await
+                    .unwrap();
+                let witness = evo_storage::budget::StagePlanAttribution::E05Ticket(
+                    evo_storage::budget::E05TicketWitness {
+                        ticket_kind: crate::streaming_evaluator::TICKET_KIND.into(),
+                        ticket_id: tk_red.id.clone(),
+                        ticket_storage_id,
+                        ticket_digest,
+                    },
+                );
+                s.reserve_budget_call_with_stage_plan_typed(
+                    &host_ctx,
+                    &evo_storage::budget::BudgetCallReservation {
+                        billing_scope: "scope-m-red".into(),
+                        call_id: "call-refund-5a-red".into(),
+                        dispatch_group_id: tk_red.id.clone(),
+                        stage: evo_storage::budget::BudgetStage::TaskExecution,
+                        actual_input_digest: hash(b"refund-5a-red"),
+                        request_artifact: None,
+                        max_cost_micros: 50,
+                        lease_token: "lease-refund-5a-red".into(),
+                        lease_until: 3_700,
+                        now: 90,
+                    },
+                    &[],
+                    &witness,
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                s.commit().await.unwrap();
+            }
+            assert_eq!(
+                store
+                    .root_budget(&admin_ctx, "scope-m-red")
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .reserved_micros,
+                50
+            );
+            {
+                let mut s = store.session().await.unwrap();
                 s.put(
                     &admin_ctx,
                     "artifact",
@@ -89268,6 +89524,37 @@ mod finalize_environment_signature_tests {
             )
             .await
             .unwrap();
+            {
+                let rb = store
+                    .root_budget(&admin_ctx, "scope-m-red")
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    rb.reserved_micros, 0,
+                    "5a redacted-candidate invalidate must refund reserved budget"
+                );
+                assert_eq!(rb.spent_micros, 0);
+                let mut s = store.session().await.unwrap();
+                let ledger: evo_core::holdout::ExposureLedger =
+                    crate::streaming_evaluator::need_record(
+                        &mut s,
+                        &grader_ctx,
+                        "exposure_ledger_v1",
+                        "fam-m-red",
+                    )
+                    .await
+                    .unwrap();
+                let entry = ledger
+                    .entries
+                    .iter()
+                    .find(|e| e.ticket_id == tk_red.id)
+                    .unwrap();
+                assert_eq!(
+                    entry.monetary_state,
+                    evo_core::holdout::MonetaryReservationState::ReleasedUndispatched
+                );
+            }
             let red_env_id = environment_signature_id("formal_report", &tk_red.id).unwrap();
             {
                 let mut s = store.session().await.unwrap();
@@ -89396,6 +89683,55 @@ mod finalize_environment_signature_tests {
                 crate::streaming_evaluator::EvaluationEvidenceScope::RegisteredExternalHost,
             )
             .await;
+            {
+                let mut s = store.session().await.unwrap();
+                let ticket_storage_id = crate::streaming_evaluator::storage_id(
+                    crate::streaming_evaluator::TICKET_KIND,
+                    &tk_inv2.id,
+                )
+                .unwrap();
+                let ticket_digest = stored_formal_ticket_digest(&mut s, &host_ctx, &tk_inv2.id)
+                    .await
+                    .unwrap();
+                let witness = evo_storage::budget::StagePlanAttribution::E05Ticket(
+                    evo_storage::budget::E05TicketWitness {
+                        ticket_kind: crate::streaming_evaluator::TICKET_KIND.into(),
+                        ticket_id: tk_inv2.id.clone(),
+                        ticket_storage_id,
+                        ticket_digest,
+                    },
+                );
+                s.reserve_budget_call_with_stage_plan_typed(
+                    &host_ctx,
+                    &evo_storage::budget::BudgetCallReservation {
+                        billing_scope: "scope-m-inv2".into(),
+                        call_id: "call-refund-5c-inv2".into(),
+                        dispatch_group_id: tk_inv2.id.clone(),
+                        stage: evo_storage::budget::BudgetStage::TaskExecution,
+                        actual_input_digest: hash(b"refund-5c-inv2"),
+                        request_artifact: None,
+                        max_cost_micros: 50,
+                        lease_token: "lease-refund-5c-inv2".into(),
+                        lease_until: 3_700,
+                        now: 100,
+                    },
+                    &[],
+                    &witness,
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                s.commit().await.unwrap();
+            }
+            assert_eq!(
+                store
+                    .root_budget(&admin_ctx, "scope-m-inv2")
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .reserved_micros,
+                50
+            );
             crate::streaming_evaluator::IndependentEvaluationControl::invalidate(
                 &grader_ctx,
                 &store,
@@ -89405,6 +89741,16 @@ mod finalize_environment_signature_tests {
             )
             .await
             .unwrap();
+            assert_eq!(
+                store
+                    .root_budget(&admin_ctx, "scope-m-inv2")
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .reserved_micros,
+                0,
+                "5c first invalidate must refund reserved budget"
+            );
             let inv2_env_id = environment_signature_id("formal_report", &tk_inv2.id).unwrap();
             let sig_inv2_first: EnvironmentSignatureV1 = {
                 let mut s = store.session().await.unwrap();
@@ -89841,6 +90187,55 @@ mod finalize_environment_signature_tests {
                 crate::streaming_evaluator::EvaluationEvidenceScope::RegisteredExternalHost,
             )
             .await;
+            {
+                let mut s = store.session().await.unwrap();
+                let ticket_storage_id = crate::streaming_evaluator::storage_id(
+                    crate::streaming_evaluator::TICKET_KIND,
+                    &tk_nopin.id,
+                )
+                .unwrap();
+                let ticket_digest = stored_formal_ticket_digest(&mut s, &host_ctx, &tk_nopin.id)
+                    .await
+                    .unwrap();
+                let witness = evo_storage::budget::StagePlanAttribution::E05Ticket(
+                    evo_storage::budget::E05TicketWitness {
+                        ticket_kind: crate::streaming_evaluator::TICKET_KIND.into(),
+                        ticket_id: tk_nopin.id.clone(),
+                        ticket_storage_id,
+                        ticket_digest,
+                    },
+                );
+                s.reserve_budget_call_with_stage_plan_typed(
+                    &host_ctx,
+                    &evo_storage::budget::BudgetCallReservation {
+                        billing_scope: "scope-m-nopin".into(),
+                        call_id: "call-refund-6c-nopin".into(),
+                        dispatch_group_id: tk_nopin.id.clone(),
+                        stage: evo_storage::budget::BudgetStage::TaskExecution,
+                        actual_input_digest: hash(b"refund-6c-nopin"),
+                        request_artifact: None,
+                        max_cost_micros: 50,
+                        lease_token: "lease-refund-6c-nopin".into(),
+                        lease_until: 3_700,
+                        now: 190,
+                    },
+                    &[],
+                    &witness,
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                s.commit().await.unwrap();
+            }
+            assert_eq!(
+                store
+                    .root_budget(&admin_ctx, "scope-m-nopin")
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .reserved_micros,
+                50
+            );
             // Remove compiler-binding for cid_nopin AND strip PROFILE_SCHEMA_V2 node from ticket binding,
             // while formal-profile-{profile_id} selection remains present and valid!
             {
@@ -89921,6 +90316,7 @@ mod finalize_environment_signature_tests {
                     &tk_reloaded.id,
                     &hash(b"rep-nopin"),
                     base_clock_ms + 32_000,
+                    false,
                 )
                 .await
                 .unwrap();
@@ -89955,6 +90351,16 @@ mod finalize_environment_signature_tests {
             )
             .await
             .unwrap();
+            assert_eq!(
+                store
+                    .root_budget(&admin_ctx, "scope-m-nopin")
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .reserved_micros,
+                0,
+                "6c missing-pinned-profile invalidate must refund reserved budget"
+            );
             let nopin_env_id = environment_signature_id("formal_report", &tk_nopin.id).unwrap();
             {
                 let mut s = store.session().await.unwrap();
@@ -90314,6 +90720,1978 @@ mod finalize_environment_signature_tests {
                     "must never persist null delivery-surface fields when profile cites delivery_surface.v1"
                 );
             }
+        })
+        .await;
+
+        store.close().await;
+        println!("{DONE}");
+    }
+
+    #[tokio::test]
+    async fn finalize_round2_hard_error_boundary_retry_parity_and_five_mutation_guards() {
+        const CHILD: &str = "RSIA_TEST_FINALIZE_R2_CHILD";
+        const SERVING_KEY: &str = "RSIA_TEST_FINR2_SERVING_KEY";
+        const SERVING_SECRET: &str = "serving-finr2-secret-32bytes-0001";
+        const DONE: &str = "FINALIZE-R2-GUARDS-OK";
+
+        if std::env::var_os(CHILD).is_none() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut perms = std::fs::metadata(dir.path()).unwrap().permissions();
+            std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o700);
+            std::fs::set_permissions(dir.path(), perms).unwrap();
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "formal_authority::finalize_environment_signature_tests::finalize_round2_hard_error_boundary_retry_parity_and_five_mutation_guards",
+                    "--nocapture",
+                ])
+                .current_dir(dir.path())
+                .env(CHILD, "1")
+                .env(SERVING_KEY, SERVING_SECRET)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "stdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(String::from_utf8_lossy(&out.stdout).contains(DONE));
+            return;
+        }
+
+        let (left, _right) = tokio::net::UnixStream::pair().unwrap();
+        let self_uid = crate::executor::observe_kernel_peer(&left).unwrap().uid();
+        let cwd = std::env::current_dir().unwrap();
+        let cwd_str = cwd.to_string_lossy().into_owned();
+        let exe_digest = hash(&std::fs::read(std::env::current_exe().unwrap()).unwrap());
+
+        let admin_secret = "admin-secret-finr2-32bytes-000001";
+        let worker_secret = "worker-secret-finr2-32bytes-00001";
+        let grader_secret = "grader-secret-finr2-32bytes-00001";
+        let host_secret = "host-secret-finr2-32bytes-0000001";
+        let provider_secret = "provider-secret-finr2-32bytes-001";
+        let meter_secret = "meter-secret-finr2-32bytes-000001";
+        let mandatory_context = "mandatory context for finalize round2 guards";
+        let mandatory_context_digest = hash(mandatory_context.as_bytes());
+        let profile_id = "prof-finr2-1";
+
+        let principal = |uid: u32, actor: &str, secret: &str| RegisteredPrincipal {
+            uid,
+            actor: actor.into(),
+            principal: hash(secret.as_bytes()),
+            credential_digest: hash(secret.as_bytes()),
+        };
+        let serving = ServingPrincipal {
+            actor: "serving-finr2".into(),
+            uid: self_uid,
+            principal: hash(SERVING_SECRET.as_bytes()),
+            code_digest: exe_digest.clone(),
+            workspace: cwd_str.clone(),
+            credential_environment_key: SERVING_KEY.into(),
+        };
+        let mut set = RegisteredPrincipalSet {
+            id: String::new(),
+            schema_version: PRINCIPALS_SCHEMA.into(),
+            namespace: "n".into(),
+            host_registration_id: String::new(),
+            version: 1,
+            host: RegisteredPrincipal {
+                uid: self_uid + 100,
+                actor: "host-finr2".into(),
+                principal: hash(provider_secret.as_bytes()),
+                credential_digest: hash(host_secret.as_bytes()),
+            },
+            grader: principal(self_uid + 101, "grader-finr2", grader_secret),
+            administrator: principal(self_uid + 102, "admin-finr2", admin_secret),
+            worker: principal(self_uid, "worker-finr2", worker_secret),
+        };
+        let snapshot = SystemSnapshotV3 {
+            schema_version: "rsia.system_snapshot.v3".into(),
+            profile_id: profile_id.into(),
+            host_id: "host-finr2-id".into(),
+            host_version: "1.0.0-finr2".into(),
+            model_id: "model-v3".into(),
+            tools: vec![],
+            mandatory_context_digest,
+            tool_source: evo_core::contract::ToolSourceV1 {
+                schema_version: evo_core::contract::TOOL_SOURCE_SCHEMA.into(),
+                domain: "registered_chat_wire_v1_adapter".into(),
+                producer_id: "evo-engine.RegisteredExternalTransport".into(),
+                producer_version: "rsia.chat_wire_v1.native_tool_contract.v1".into(),
+                definitions: vec![],
+            },
+        };
+        let caps = HostCapabilities {
+            available: Default::default(),
+            granted: Default::default(),
+        };
+        let mut host = RegisteredFormalHostV3 {
+            id: String::new(),
+            schema_version: HOST_SCHEMA_V3.into(),
+            namespace: "n".into(),
+            host_id: snapshot.host_id.clone(),
+            host_version: snapshot.host_version.clone(),
+            code_digest: hash(b"host-code-finr2"),
+            grader_code_digest: hash(b"grader-code-finr2"),
+            host_uid: set.host.uid,
+            grader_uid: set.grader.uid,
+            administrator_uid: set.administrator.uid,
+            host_workspace: "/opt/rsia/host-finr2".into(),
+            grader_workspace: "/opt/rsia/grader-finr2".into(),
+            grader_credential_environment_key: "RSIA_FINR2_GRADER_KEY".into(),
+            host_principal: set.host.principal.clone(),
+            grader_principal: set.grader.principal.clone(),
+            administrator_principal: set.administrator.principal.clone(),
+            worker_principal: set.worker.principal.clone(),
+            credential_binding_digest: hash(b"placeholder"),
+            isolated_workspace_digest: hash(b"host-ws-finr2"),
+            grader_workspace_digest: hash(b"grader-ws-finr2"),
+            snapshot: snapshot.clone(),
+            capabilities: caps.clone(),
+            host_surface_digest: hash(b"surface-finr2"),
+            adapter_digest: hash(b"adapter-finr2"),
+            authorized_by: set.administrator.actor.clone(),
+            serving_principal: serving,
+        };
+        host.credential_binding_digest = set.credential_binding_digest_v2().unwrap();
+        host.id = host.recompute_id().unwrap();
+        set.host_registration_id = host.id.clone();
+        set.id = format!("formal-principals-{}", host.id);
+        let loaded: LoadedRegisteredFormalHost =
+            serde_json::from_value(serde_json::to_value(&host).unwrap()).unwrap();
+        let prov = RegisteredExternalProviderV3::from_configuration(RegisteredExternalProviderV2 {
+            id: "prov-finr2-v3".into(),
+            schema_version: PROVIDER_CURRENT_SCHEMA.into(),
+            namespace: "n".into(),
+            host_registration_id: host.id.clone(),
+            endpoint: "https://provider.invalid/v1/chat/completions".into(),
+            provider_model: "model-v3".into(),
+            model_digest: hash(b"unused"),
+            transport_code_digest: hash(include_bytes!("bounded_chat.rs")),
+            credential_environment_key: "RSIA_FINR2_PROV_KEY".into(),
+            credential_principal: host.host_principal.clone(),
+            currency: "USD".into(),
+            pricing_version: "pricing-v1".into(),
+            input_micros_per_million_tokens: 1_000,
+            output_micros_per_million_tokens: 2_000,
+            max_output_tokens: 128,
+            authorized_by: set.administrator.actor.clone(),
+            service_category: ExternalServiceCategory::Model,
+            protocol_id: evo_core::model_protocol::ModelProtocolId::ChatCompletionsNonstreamV1,
+            sampling_profile: evo_core::model_protocol::SamplingProfileId::TemperatureZeroV1,
+            sampling_digest: evo_core::model_protocol::sampling_digest_v1(
+                evo_core::model_protocol::ModelProtocolId::ChatCompletionsNonstreamV1,
+                evo_core::model_protocol::SamplingProfileId::TemperatureZeroV1,
+            )
+            .unwrap(),
+            request_timeout_seconds: 30,
+        })
+        .unwrap();
+        let meter = RegisteredResourceInstrumentation {
+            id: "meter-finr2-1".into(),
+            schema_version: METER_SCHEMA.into(),
+            namespace: "n".into(),
+            host_registration_id: host.id.clone(),
+            endpoint: "https://meter.invalid/v1/measure".into(),
+            credential_environment_key: "RSIA_FINR2_METER_KEY".into(),
+            credential_principal: hash(meter_secret.as_bytes()),
+            instrumentation_code_digest: hash(b"meter-code-finr2-1"),
+            authorized_by: set.administrator.actor.clone(),
+        };
+
+        let base_clock_ms: i64 = (evo_core::now().unwrap() + 86_400) * 1_000;
+        let clock_ms = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(base_clock_ms));
+        let clock_handle = clock_ms.clone();
+        let injected_clock = evo_core::clock::Clock::injected(move || {
+            let ms = clock_handle.load(std::sync::atomic::Ordering::SeqCst);
+            std::time::UNIX_EPOCH + std::time::Duration::from_millis(ms as u64)
+        });
+        let db_path = cwd.join("finr2.sqlite3");
+        let store = Store::open_with_seams(
+            &db_path,
+            injected_clock,
+            evo_core::capacity::CapacityLimits::default(),
+        )
+        .await
+        .unwrap();
+        let admin_ctx = Context::new("n", &set.administrator.actor, Role::Admin).unwrap();
+        let worker_ctx = Context::new("n", &set.worker.actor, Role::Worker).unwrap();
+        let grader_ctx = Context::new("n", &set.grader.actor, Role::Evaluator).unwrap();
+        let host_ctx = Context::new("n", &set.host.actor, Role::Host).unwrap();
+        let peer_for = |uid: u32, pid: u32| {
+            crate::executor::ObservedPeerIdentity::for_test(uid, 100, Some(pid))
+        };
+        let admin_peer = peer_for(set.administrator.uid, 95001);
+        let worker_peer = peer_for(set.worker.uid, 95002);
+        let grader_peer = peer_for(set.grader.uid, 95003);
+        let host_peer = peer_for(set.host.uid, 95004);
+
+        let src_1_id = "run-finr2-src-1";
+        let src_1_digest = seed_source_run(&store, &host_ctx, src_1_id, "trusted finr2 src").await;
+        let watermark_seq = {
+            let mut s = store.session().await.unwrap();
+            let wm = s
+                .bump_watermark(&host_ctx, &hash(b"finr2-wm"))
+                .await
+                .unwrap();
+            s.commit().await.unwrap();
+            u64::try_from(wm).unwrap()
+        };
+        crate::boxed(|| {
+            seed_v3_host_store(
+                &store,
+                &admin_ctx,
+                &host,
+                &loaded,
+                &set,
+                Some(&prov),
+                Some(&meter),
+                self_uid,
+                &exe_digest,
+                &cwd_str,
+            )
+        })
+        .await;
+        let service = std::sync::Arc::new(
+            PrincipalAuthorityService::new(loaded.clone(), set.clone()).unwrap(),
+        );
+        let mut prof = FrozenCompilerProfileV2 {
+            id: String::new(),
+            schema_version: PROFILE_SCHEMA_V2.into(),
+            namespace: "n".into(),
+            profile_id: profile_id.into(),
+            version: 1,
+            host_registration_id: host.id.clone(),
+            provider_registration_id: prov.id.clone(),
+            resource_instrumentation_id: Some(meter.id.clone()),
+            system_snapshot: host.snapshot.clone(),
+            capabilities: host.capabilities.clone(),
+            environment_digest: host
+                .snapshot
+                .environment_digest(&host.capabilities)
+                .unwrap(),
+            baseline_skill: SkillSnapshot::empty(),
+            baseline_strategy: Strategy::default(),
+            dependencies: vec![],
+            purpose: Purpose::Development,
+            application_order: vec!["mandatory_context".into(), "skill".into(), "task".into()],
+            authorized_by: set.administrator.actor.clone(),
+        };
+        prof.id = prof.recompute_id().unwrap();
+        let loaded_prof: LoadedFrozenCompilerProfile =
+            serde_json::from_value(serde_json::to_value(&prof).unwrap()).unwrap();
+        let root = EmptyRootAuthorization {
+            id: "empty-root-finr2".into(),
+            schema_version: ROOT_SCHEMA.into(),
+            namespace: "n".into(),
+            profile_registration_id: prof.id.clone(),
+            profile_digest: fingerprint(&loaded_prof).unwrap(),
+            host_registration_id: prof.host_registration_id.clone(),
+            skill: SkillSnapshot::empty(),
+            strategy: empty_root_strategy(),
+            authorized_by: prof.authorized_by.clone(),
+        };
+        let send_wire_with = |svc: std::sync::Arc<PrincipalAuthorityService>,
+                              st: Store,
+                              peer: crate::executor::ObservedPeerIdentity,
+                              cred: &str,
+                              cmd: FormalOperatorCommand| {
+            let cred = cred.to_owned();
+            async move {
+                let bytes = serde_json::to_vec(&json!({
+                    "credential": cred,
+                    "command": cmd,
+                }))
+                .unwrap();
+                exchange_frame(&svc, &st, peer, &bytes).await
+            }
+        };
+        for cmd in [
+            FormalOperatorCommand::FreezeProfileComplete {
+                profile: Box::new(prof.clone()),
+            },
+            FormalOperatorCommand::EmptyRoot {
+                root: Box::new(root.clone()),
+            },
+        ] {
+            send_wire_with(
+                service.clone(),
+                store.clone(),
+                admin_peer.clone(),
+                admin_secret,
+                cmd,
+            )
+            .await
+            .0
+            .unwrap();
+        }
+
+        let stage_candidate = |tag: &str, content: &str| {
+            let store = store.clone();
+            let service = service.clone();
+            let worker_ctx = worker_ctx.clone();
+            let worker_peer = worker_peer.clone();
+            let prof = prof.clone();
+            let loaded_prof = loaded_prof.clone();
+            let root = root.clone();
+            let set = set.clone();
+            let src_1_digest = src_1_digest.clone();
+            let tag = tag.to_owned();
+            let content = content.to_owned();
+            async move {
+                let bundle = {
+                    let mut s = store.session().await.unwrap();
+                    let req = CompilerInputRequest {
+                        profile: Profile {
+                            id: prof.profile_id.clone(),
+                            evolution_enabled: true,
+                            parent_digest: root.digest().unwrap(),
+                            baseline_digest: loaded_prof.baseline_digest().unwrap(),
+                        },
+                        search_parent: SkillSnapshot::empty(),
+                        baseline: prof.baseline_skill.clone(),
+                        search_parent_strategy: empty_root_strategy(),
+                        expected_parent_strategy_digest: None,
+                        baseline_strategy: prof.baseline_strategy.clone(),
+                        capabilities: prof.capabilities.clone(),
+                        environment_digest: prof.environment_digest.clone(),
+                        purpose: Purpose::Development,
+                        revoke_watermark: watermark_seq,
+                    };
+                    let inputs =
+                        crate::boxed(|| resolve_current_compiler_inputs(&mut s, &worker_ctx, &req))
+                            .await
+                            .unwrap();
+                    let b = inputs
+                        .compile(
+                            &SkillPatch {
+                                content: PatchOp::Set { value: content },
+                                ..Default::default()
+                            },
+                            &ImproverPatch::default(),
+                        )
+                        .unwrap();
+                    s.commit().await.unwrap();
+                    b
+                };
+                let cid = hash(format!("cand-finr2-{tag}").as_bytes());
+                {
+                    let mut s = store.session().await.unwrap();
+                    crate::release_store::ReleaseStore::stage_current_bundle_for_terminal_tx_in_session(
+                        &worker_ctx,
+                        &mut s,
+                        crate::release_store::CurrentStageBundleRequest {
+                            candidate_id: cid.clone(),
+                            bundle: bundle.clone(),
+                            environment_digest: prof.environment_digest.clone(),
+                            proposer_actor: set.worker.actor.clone(),
+                            sources: vec![crate::release_store::TypedSourceRef {
+                                kind: "run".into(),
+                                id: src_1_id.into(),
+                                content_digest: src_1_digest,
+                            }],
+                            revoke_watermark: watermark_seq,
+                        },
+                        &format!("job-finr2-{tag}"),
+                        1_000,
+                    )
+                    .await
+                    .unwrap();
+                    s.commit().await.unwrap();
+                }
+                let (sbr_val, _) = send_wire_with(
+                    service,
+                    store,
+                    worker_peer,
+                    worker_secret,
+                    FormalOperatorCommand::StageByReference {
+                        request: StageByReferenceRequest {
+                            schema_version: STAGE_BY_REFERENCE_SCHEMA.into(),
+                            candidate_id: cid.clone(),
+                            bundle_digest: bundle.digest.clone(),
+                        },
+                    },
+                )
+                .await;
+                let sbr: StageByReferenceResponse =
+                    serde_json::from_value(sbr_val.unwrap()).unwrap();
+                (cid, bundle, sbr)
+            }
+        };
+
+        let make_ticket_for =
+            |tag: &str, scope: &str, ctrl_id: &str, cand_id: &str, bundle_d: &str, base_d: &str| {
+                let store = store.clone();
+                let service = service.clone();
+                let admin_ctx = admin_ctx.clone();
+                let grader_ctx = grader_ctx.clone();
+                let grader_peer = grader_peer.clone();
+                let set = set.clone();
+                let tag = tag.to_owned();
+                let scope = scope.to_owned();
+                let ctrl_id = ctrl_id.to_owned();
+                let cand_id = cand_id.to_owned();
+                let root_d = root.digest().unwrap();
+                let bundle_d = bundle_d.to_owned();
+                let base_d = base_d.to_owned();
+                let env_d = prof.environment_digest.clone();
+                async move {
+                    let mut ctrl = make_control(
+                        &set,
+                        &ctrl_id,
+                        &format!("att-{tag}"),
+                        &scope,
+                        &format!("fam-{tag}"),
+                    );
+                    ctrl.evidence_scope =
+                        crate::streaming_evaluator::EvaluationEvidenceScope::RegisteredExternalHost;
+                    authorize_root_and_plan(&store, &admin_ctx, &ctrl, "USD", "pricing-v1", true)
+                        .await;
+                    send_wire_with(
+                        service,
+                        store.clone(),
+                        grader_peer,
+                        grader_secret,
+                        FormalOperatorCommand::RegisterControlCurrent {
+                            control: Box::new(ctrl.clone()),
+                        },
+                    )
+                    .await
+                    .0
+                    .unwrap();
+                    let (ticket, _, _) = crate::boxed(|| {
+                        register_holdout_and_issue_ticket(
+                            &store,
+                            &grader_ctx,
+                            &ctrl,
+                            &tag,
+                            &cand_id,
+                            root_d,
+                            &bundle_d,
+                            &base_d,
+                            &env_d,
+                        )
+                    })
+                    .await;
+                    (ticket, ctrl)
+                }
+            };
+
+        let reserve_undispatched_50 = |scope: &str, ticket_id: &str, tag: &str| {
+            let store = store.clone();
+            let host_ctx = host_ctx.clone();
+            let admin_ctx = admin_ctx.clone();
+            let scope = scope.to_owned();
+            let ticket_id = ticket_id.to_owned();
+            let tag = tag.to_owned();
+            async move {
+                {
+                    let mut s = store.session().await.unwrap();
+                    let ticket_storage_id = crate::streaming_evaluator::storage_id(
+                        crate::streaming_evaluator::TICKET_KIND,
+                        &ticket_id,
+                    )
+                    .unwrap();
+                    let ticket_digest = stored_formal_ticket_digest(&mut s, &host_ctx, &ticket_id)
+                        .await
+                        .unwrap();
+                    let witness = evo_storage::budget::StagePlanAttribution::E05Ticket(
+                        evo_storage::budget::E05TicketWitness {
+                            ticket_kind: crate::streaming_evaluator::TICKET_KIND.into(),
+                            ticket_id: ticket_id.clone(),
+                            ticket_storage_id,
+                            ticket_digest,
+                        },
+                    );
+                    s.reserve_budget_call_with_stage_plan_typed(
+                        &host_ctx,
+                        &evo_storage::budget::BudgetCallReservation {
+                            billing_scope: scope.clone(),
+                            call_id: format!("call-r2-refund-{tag}"),
+                            dispatch_group_id: ticket_id,
+                            stage: evo_storage::budget::BudgetStage::TaskExecution,
+                            actual_input_digest: hash(format!("r2-refund-{tag}").as_bytes()),
+                            request_artifact: None,
+                            max_cost_micros: 50,
+                            lease_token: format!("lease-r2-refund-{tag}"),
+                            lease_until: 3_700,
+                            now: 50,
+                        },
+                        &[],
+                        &witness,
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap();
+                    s.commit().await.unwrap();
+                }
+                assert_eq!(
+                    store
+                        .root_budget(&admin_ctx, &scope)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .reserved_micros,
+                    50
+                );
+            }
+        };
+
+        let run_target_pair =
+            |ticket_id: &str, tag: &str, target_id: &str, cand_answer: &str, base_answer: &str| {
+                let store = store.clone();
+                let service = service.clone();
+                let host = host.clone();
+                let host_peer = host_peer.clone();
+                let ticket_id = ticket_id.to_owned();
+                let tag = tag.to_owned();
+                let target_id = target_id.to_owned();
+                let cand_answer = cand_answer.to_owned();
+                let base_answer = base_answer.to_owned();
+                let mandatory_context = mandatory_context.to_owned();
+                async move {
+                    let mut rcpts = Vec::new();
+                    for (side, stag, ans) in [
+                        (ExecutionSide::Candidate, "c", cand_answer),
+                        (ExecutionSide::Baseline, "b", base_answer),
+                    ] {
+                        let (pr, _) = send_wire_with(
+                            service.clone(),
+                            store.clone(),
+                            host_peer.clone(),
+                            host_secret,
+                            FormalOperatorCommand::PrepareExecution {
+                                ticket_id: ticket_id.clone(),
+                                target_id: target_id.clone(),
+                                side,
+                                mandatory_context: mandatory_context.clone(),
+                                task_input_utf8: format!("task-input-{tag}-{target_id}"),
+                                max_cost_micros: 50,
+                                lease_seconds: 3_600,
+                                client_code_digest: host.code_digest.clone(),
+                                client_workspace: host.host_workspace.clone(),
+                            },
+                        )
+                        .await;
+                        let prep: PrepareExecutionResponse =
+                            serde_json::from_value(pr.unwrap()).unwrap();
+                        let body = json!({
+                            "id": format!("chatcmpl-{tag}-{target_id}-{stag}"),
+                            "model": "model-v3",
+                            "choices": [{"message": {"role": "assistant", "content": ans}}],
+                            "usage": {"prompt_tokens": 10, "completion_tokens": 10},
+                        })
+                        .to_string();
+                        let (cr, _) = send_wire_with(
+                            service.clone(),
+                            store.clone(),
+                            host_peer.clone(),
+                            host_secret,
+                            FormalOperatorCommand::CommitExecution {
+                                ticket_id: ticket_id.clone(),
+                                target_id: target_id.clone(),
+                                side,
+                                dispatch_id: prep.dispatch_id,
+                                outcome: CommitExecutionOutcome::Response {
+                                    response_utf8: body,
+                                },
+                                latency_micros: 10_000,
+                                client_code_digest: host.code_digest.clone(),
+                                client_workspace: host.host_workspace.clone(),
+                            },
+                        )
+                        .await;
+                        let commit: CommitExecutionResponse =
+                            serde_json::from_value(cr.unwrap()).unwrap();
+                        rcpts.push(commit.receipt_id.unwrap());
+                    }
+                    (rcpts[0].clone(), rcpts[1].clone())
+                }
+            };
+
+        let drive_and_seal = |tk: &crate::streaming_evaluator::ReadEvaluationTicket, tag: &str| {
+            let store = store.clone();
+            let service = service.clone();
+            let host = host.clone();
+            let meter = meter.clone();
+            let prof = prof.clone();
+            let admin_peer = admin_peer.clone();
+            let grader_peer = grader_peer.clone();
+            let host_peer = host_peer.clone();
+            let tk_id = tk.id.clone();
+            let targets: Vec<String> = tk.targets.iter().map(|t| t.target_id.clone()).collect();
+            let tag = tag.to_owned();
+            async move {
+                for target_id in &targets {
+                    let (c_rcpt, b_rcpt) = run_target_pair(
+                        &tk_id,
+                        &tag,
+                        target_id,
+                        r#"{"answer":"ok"}"#,
+                        r#"{"answer":"ok"}"#,
+                    )
+                    .await;
+                    send_wire_with(
+                        service.clone(),
+                        store.clone(),
+                        grader_peer.clone(),
+                        grader_secret,
+                        FormalOperatorCommand::CommitGrade {
+                            ticket_id: tk_id.clone(),
+                            target_id: target_id.clone(),
+                            candidate_execution_receipt_id: c_rcpt,
+                            baseline_execution_receipt_id: b_rcpt,
+                            client_code_digest: host.grader_code_digest.clone(),
+                            client_workspace: host.grader_workspace.clone(),
+                        },
+                    )
+                    .await
+                    .0
+                    .unwrap();
+                }
+                send_wire_with(
+                    service.clone(),
+                    store.clone(),
+                    admin_peer,
+                    admin_secret,
+                    FormalOperatorCommand::SealBudget {
+                        ticket_id: tk_id.clone(),
+                        reason: format!("seal {tag}"),
+                    },
+                )
+                .await
+                .0
+                .unwrap();
+                let (cc, _) = send_wire_with(
+                    service.clone(),
+                    store.clone(),
+                    host_peer.clone(),
+                    host_secret,
+                    FormalOperatorCommand::CaptureCost {
+                        ticket_id: tk_id.clone(),
+                        profile_registration_id: prof.id.clone(),
+                        client_code_digest: host.code_digest.clone(),
+                        client_workspace: host.host_workspace.clone(),
+                    },
+                )
+                .await;
+                let cap: CaptureCostResponse = serde_json::from_value(cc.unwrap()).unwrap();
+                let body = json!({
+                    "id": format!("meter-{tag}"),
+                    "schema_version": "rsia.episode_resource_measurements.v1",
+                    "request_digest": cap.request_digest,
+                    "episode_id": cap.request.episode_id,
+                    "root_budget_id": cap.request.root_budget_id,
+                    "root_snapshot_digest": cap.request.root_snapshot_digest,
+                    "complete_episode_root": true,
+                    "instrumentation_code_digest": meter.instrumentation_code_digest,
+                    "cpu_nanoseconds": 1_000,
+                    "storage_byte_seconds": 2_000,
+                    "retained_history_bytes": 3_000,
+                    "human_nanoseconds": 4_000,
+                    "gray_release_nanoseconds": 5_000,
+                })
+                .to_string();
+                send_wire_with(
+                    service,
+                    store,
+                    host_peer,
+                    host_secret,
+                    FormalOperatorCommand::RecordCost {
+                        ticket_id: tk_id,
+                        profile_registration_id: prof.id,
+                        meter_response_utf8: body,
+                        client_code_digest: host.code_digest,
+                        client_workspace: host.host_workspace,
+                    },
+                )
+                .await
+                .0
+                .unwrap();
+            }
+        };
+
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        struct FullViewReportRow {
+            namespace: String,
+            report_id: String,
+            report_digest: String,
+            record_kind: String,
+            report_kind: String,
+            verdict: String,
+            grader_isolation: Option<String>,
+            applicable_config_json: String,
+            model_unverified: i64,
+            state: String,
+            created_at_ms: i64,
+        }
+        let read_full_report_row = |path: &std::path::Path, report_id: &str| {
+            let path = path.to_path_buf();
+            let report_id = report_id.to_owned();
+            async move {
+                let mut conn: evo_storage::sqlx::SqliteConnection =
+                    <evo_storage::sqlx::SqliteConnection as evo_storage::sqlx::Connection>::connect(
+                        &format!("sqlite://{}", path.display()),
+                    )
+                    .await
+                    .unwrap();
+                type RawReportRow = (
+                    String,
+                    String,
+                    String,
+                    String,
+                    String,
+                    String,
+                    Option<String>,
+                    String,
+                    i64,
+                    String,
+                    i64,
+                );
+                let row: Option<RawReportRow> = evo_storage::sqlx::query_as(
+                    "SELECT namespace, report_id, report_digest, record_kind, report_kind, \
+                     verdict, grader_isolation, applicable_config_json, model_unverified, state, created_at_ms \
+                     FROM view_report_index WHERE namespace='n' AND report_id=?",
+                )
+                .bind(&report_id)
+                .fetch_optional(&mut conn)
+                .await
+                .unwrap();
+                <evo_storage::sqlx::SqliteConnection as evo_storage::sqlx::Connection>::close(conn)
+                    .await
+                    .unwrap();
+                row.map(|r| FullViewReportRow {
+                    namespace: r.0,
+                    report_id: r.1,
+                    report_digest: r.2,
+                    record_kind: r.3,
+                    report_kind: r.4,
+                    verdict: r.5,
+                    grader_isolation: r.6,
+                    applicable_config_json: r.7,
+                    model_unverified: r.8,
+                    state: r.9,
+                    created_at_ms: r.10,
+                })
+            }
+        };
+
+        let read_skipped_audits = || {
+            let path = db_path.clone();
+            async move {
+                let mut conn: evo_storage::sqlx::SqliteConnection =
+                    <evo_storage::sqlx::SqliteConnection as evo_storage::sqlx::Connection>::connect(
+                        &format!("sqlite://{}", path.display()),
+                    )
+                    .await
+                    .unwrap();
+                let rows: Vec<(String,)> = evo_storage::sqlx::query_as(
+                    "SELECT json_extract(payload, '$.entity') FROM audit \
+                     WHERE namespace='n' AND json_extract(payload, '$.operation')='formal.environment_signature.skipped' \
+                     ORDER BY seq ASC",
+                )
+                .fetch_all(&mut conn)
+                .await
+                .unwrap();
+                <evo_storage::sqlx::SqliteConnection as evo_storage::sqlx::Connection>::close(conn)
+                    .await
+                    .unwrap();
+                rows.into_iter().map(|(e,)| e).collect::<Vec<_>>()
+            }
+        };
+
+        let (cid_main, bundle_main, sbr_main) =
+            stage_candidate("main", "round2 base candidate").await;
+
+        // === PART A: Collection Internal error boundary (corrupted routing policy, undecodable StageFact,
+        //     ticket-row reread failure rollback, and unchanged CompleteBatch fail-closed) ===
+        Box::pin(async {
+            // Insert a corrupted `model_routing_policies` row with `policy_json = '{}'` so
+            // `routing_policy_with_services` returns `Err(Error::Internal)` without mutating any
+            // append-only routing row.
+            let policy_digest = hash(b"corrupt-routing-policy-json-row");
+            {
+                let mut conn: evo_storage::sqlx::SqliteConnection =
+                    <evo_storage::sqlx::SqliteConnection as evo_storage::sqlx::Connection>::connect(
+                        &format!("sqlite://{}", db_path.display()),
+                    )
+                    .await
+                    .unwrap();
+                evo_storage::sqlx::query(
+                    "INSERT INTO model_routing_policies \
+                     (namespace, policy_digest, policy_json, created_by, created_at_ms) \
+                     VALUES ('n', ?, '{}', 'test-corrupt', ?)",
+                )
+                .bind(&policy_digest)
+                .bind(base_clock_ms + 1_000)
+                .execute(&mut conn)
+                .await
+                .unwrap();
+                <evo_storage::sqlx::SqliteConnection as evo_storage::sqlx::Connection>::close(conn)
+                    .await
+                    .unwrap();
+            }
+
+            // A1a: Corrupted routing policy + invalidate -> succeeds, refunds 50 micros, environment_unrecorded!
+            clock_ms.store(base_clock_ms + 2_000, std::sync::atomic::Ordering::SeqCst);
+            let (cid_badpol, bundle_badpol, sbr_badpol) =
+                stage_candidate("badpol", "cand with corrupted routing policy").await;
+            let (tk_badpol, _) = make_ticket_for(
+                "r2-badpol",
+                "scope-r2-badpol",
+                "ctrl-r2-badpol",
+                &cid_badpol,
+                &bundle_badpol.digest,
+                &sbr_badpol.baseline_bundle_digest,
+            )
+            .await;
+            {
+                let mut s = store.session().await.unwrap();
+                let deps = s
+                    .dependents(&admin_ctx, "artifact", &cid_badpol)
+                    .await
+                    .unwrap();
+                let job_id = deps
+                    .into_iter()
+                    .find_map(|(k, id)| (k == "job").then_some(id))
+                    .unwrap();
+                let mut job: evo_storage::ManagementJobV2 =
+                    s.get(&admin_ctx, "job", &job_id).await.unwrap().unwrap();
+                job.state = evo_storage::ManagementJobState::Succeeded;
+                job.routing_policy_digest = Some(policy_digest.clone());
+                job.routing_model_digest = Some(hash(b"rt-corrupt-model-digest"));
+                s.put(&worker_ctx, "job", &job.id, &job.owner_actor, &job)
+                    .await
+                    .unwrap();
+                s.commit().await.unwrap();
+            }
+            reserve_undispatched_50("scope-r2-badpol", &tk_badpol.id, "badpol").await;
+            crate::streaming_evaluator::IndependentEvaluationControl::invalidate(
+                &grader_ctx,
+                &store,
+                &tk_badpol.id,
+                "bad_policy_refund_check",
+                100,
+            )
+            .await
+            .unwrap();
+            {
+                let rb = store
+                    .root_budget(&admin_ctx, "scope-r2-badpol")
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    rb.reserved_micros, 0,
+                    "corrupted routing policy invalidate must credit full 50-micro refund"
+                );
+                assert_eq!(rb.spent_micros, 0);
+                let mut s = store.session().await.unwrap();
+                let ledger: evo_core::holdout::ExposureLedger =
+                    crate::streaming_evaluator::need_record(
+                        &mut s,
+                        &grader_ctx,
+                        "exposure_ledger_v1",
+                        "fam-r2-badpol",
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    ledger
+                        .entries
+                        .iter()
+                        .find(|e| e.ticket_id == tk_badpol.id)
+                        .unwrap()
+                        .monetary_state,
+                    evo_core::holdout::MonetaryReservationState::ReleasedUndispatched
+                );
+                assert!(
+                    s.object_row(
+                        &admin_ctx,
+                        "artifact",
+                        &environment_signature_id("formal_report", &tk_badpol.id).unwrap()
+                    )
+                    .await
+                    .unwrap()
+                    .is_none()
+                );
+            }
+            let row_badpol = read_full_report_row(&db_path, &tk_badpol.id)
+                .await
+                .unwrap();
+            assert_eq!(row_badpol.applicable_config_json, "null");
+            assert_eq!(row_badpol.grader_isolation, None);
+            assert!(
+                read_skipped_audits()
+                    .await
+                    .contains(&format!("{}:routing_attribution_failed", tk_badpol.id))
+            );
+
+            // A1b: CompleteBatch Finalize on the same corrupted routing policy STILL refuses with 0 writes!
+            clock_ms.store(base_clock_ms + 3_000, std::sync::atomic::Ordering::SeqCst);
+            let (cid_badpol_cb, bundle_badpol_cb, sbr_badpol_cb) =
+                stage_candidate("badpol-cb", "cand with corrupted routing policy cb").await;
+            let (tk_badpol_cb, _) = make_ticket_for(
+                "r2-badpol-cb",
+                "scope-r2-badpol-cb",
+                "ctrl-r2-badpol-cb",
+                &cid_badpol_cb,
+                &bundle_badpol_cb.digest,
+                &sbr_badpol_cb.baseline_bundle_digest,
+            )
+            .await;
+            {
+                let mut s = store.session().await.unwrap();
+                let deps = s
+                    .dependents(&admin_ctx, "artifact", &cid_badpol_cb)
+                    .await
+                    .unwrap();
+                let job_id = deps
+                    .into_iter()
+                    .find_map(|(k, id)| (k == "job").then_some(id))
+                    .unwrap();
+                let mut job: evo_storage::ManagementJobV2 =
+                    s.get(&admin_ctx, "job", &job_id).await.unwrap().unwrap();
+                job.state = evo_storage::ManagementJobState::Succeeded;
+                job.routing_policy_digest = Some(policy_digest.clone());
+                job.routing_model_digest = Some(hash(b"rt-corrupt-model-digest"));
+                s.put(&worker_ctx, "job", &job.id, &job.owner_actor, &job)
+                    .await
+                    .unwrap();
+                s.commit().await.unwrap();
+            }
+            drive_and_seal(&tk_badpol_cb, "r2-badpol-cb").await;
+            let audit_before_cb = store.verify_audit(&admin_ctx).await.unwrap();
+            let (fin_badpol, _) = send_wire_with(
+                service.clone(),
+                store.clone(),
+                grader_peer.clone(),
+                grader_secret,
+                FormalOperatorCommand::Finalize {
+                    ticket_id: tk_badpol_cb.id.clone(),
+                },
+            )
+            .await;
+            assert!(
+                matches!(fin_badpol, Err(Error::Internal)),
+                "CompleteBatch Finalize must propagate hard Error::Internal on corrupted routing policy, got {fin_badpol:?}"
+            );
+            assert_eq!(
+                store.verify_audit(&admin_ctx).await.unwrap(),
+                audit_before_cb
+            );
+
+            // A2: Undecodable StageFact (`s.get::<StageFact>` returns Internal) + invalidate -> succeeds & refunds!
+            clock_ms.store(base_clock_ms + 4_000, std::sync::atomic::Ordering::SeqCst);
+            let (cid_badsf, bundle_badsf, sbr_badsf) =
+                stage_candidate("badsf", "cand with undecodable stage fact").await;
+            let (tk_badsf, _) = make_ticket_for(
+                "r2-badsf",
+                "scope-r2-badsf",
+                "ctrl-r2-badsf",
+                &cid_badsf,
+                &bundle_badsf.digest,
+                &sbr_badsf.baseline_bundle_digest,
+            )
+            .await;
+            {
+                let mut s = store.session().await.unwrap();
+                let deps = s
+                    .dependents(&admin_ctx, "artifact", &cid_badsf)
+                    .await
+                    .unwrap();
+                let job_id_1 = deps
+                    .into_iter()
+                    .find_map(|(k, id)| (k == "job").then_some(id))
+                    .unwrap();
+                let mut job1: evo_storage::ManagementJobV2 =
+                    s.get(&admin_ctx, "job", &job_id_1).await.unwrap().unwrap();
+                let sf_id = "sf-r2-corrupt-1";
+                s.put(
+                    &admin_ctx,
+                    "artifact",
+                    sf_id,
+                    admin_ctx.actor(),
+                    &json!({"corrupt_stage_fact": true}),
+                )
+                .await
+                .unwrap();
+                job1.state = evo_storage::ManagementJobState::Succeeded;
+                job1.result = Some(evo_storage::ManagementResultV2::Optimization(
+                    evo_storage::ManagementOptimizationResultV2::OptimizationStepCompleted {
+                        stage_fact_id: sf_id.into(),
+                        input_digest: hash(b"in-sf-corrupt"),
+                    },
+                ));
+                s.put(&worker_ctx, "job", &job1.id, &job1.owner_actor, &job1)
+                    .await
+                    .unwrap();
+                let mut job2 = job1.clone();
+                job2.id = format!("{}-dup2", job1.id);
+                job2.request_key = format!("{}-dup2", job1.request_key);
+                s.put(&worker_ctx, "job", &job2.id, &job2.owner_actor, &job2)
+                    .await
+                    .unwrap();
+                s.put_edge(&admin_ctx, "job", &job2.id, "artifact", &cid_badsf)
+                    .await
+                    .unwrap();
+                s.commit().await.unwrap();
+            }
+            reserve_undispatched_50("scope-r2-badsf", &tk_badsf.id, "badsf").await;
+            crate::streaming_evaluator::IndependentEvaluationControl::invalidate(
+                &grader_ctx,
+                &store,
+                &tk_badsf.id,
+                "bad_stage_fact_refund_check",
+                105,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                store
+                    .root_budget(&admin_ctx, "scope-r2-badsf")
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .reserved_micros,
+                0,
+                "undecodable StageFact invalidate must credit full 50-micro refund"
+            );
+            let row_badsf = read_full_report_row(&db_path, &tk_badsf.id).await.unwrap();
+            assert_eq!(row_badsf.applicable_config_json, "null");
+            assert_eq!(row_badsf.grader_isolation, None);
+
+            // A3: Ticket-row reread also fails on Internal -> rolls back ENTIRE invalidate (including refund)!
+            clock_ms.store(base_clock_ms + 5_000, std::sync::atomic::Ordering::SeqCst);
+            let (cid_reread_fail, bundle_reread_fail, sbr_reread_fail) =
+                stage_candidate("reread-fail", "cand with corrupted policy reread fail").await;
+            let (tk_reread_fail, ctrl_reread_fail) = make_ticket_for(
+                "r2-reread-fail",
+                "scope-r2-reread-fail",
+                "ctrl-r2-reread-fail",
+                &cid_reread_fail,
+                &bundle_reread_fail.digest,
+                &sbr_reread_fail.baseline_bundle_digest,
+            )
+            .await;
+            {
+                let mut s = store.session().await.unwrap();
+                let deps = s
+                    .dependents(&admin_ctx, "artifact", &cid_reread_fail)
+                    .await
+                    .unwrap();
+                let job_id = deps
+                    .into_iter()
+                    .find_map(|(k, id)| (k == "job").then_some(id))
+                    .unwrap();
+                let mut job: evo_storage::ManagementJobV2 =
+                    s.get(&admin_ctx, "job", &job_id).await.unwrap().unwrap();
+                job.state = evo_storage::ManagementJobState::Succeeded;
+                job.routing_policy_digest = Some(policy_digest.clone());
+                job.routing_model_digest = Some(hash(b"rt-corrupt-model-digest"));
+                s.put(&worker_ctx, "job", &job.id, &job.owner_actor, &job)
+                    .await
+                    .unwrap();
+                s.commit().await.unwrap();
+            }
+            reserve_undispatched_50("scope-r2-reread-fail", &tk_reread_fail.id, "reread-fail")
+                .await;
+            let audit_before_reread_fail = store.verify_audit(&admin_ctx).await.unwrap();
+            struct ResetRereadErrGuard;
+            impl Drop for ResetRereadErrGuard {
+                fn drop(&mut self) {
+                    *FORCE_TICKET_ROW_REREAD_ERR_TICKET_ID_FOR_TEST
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = None;
+                }
+            }
+            *FORCE_TICKET_ROW_REREAD_ERR_TICKET_ID_FOR_TEST
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(tk_reread_fail.id.clone());
+            let _reset_reread_guard = ResetRereadErrGuard;
+            let err_reread = crate::streaming_evaluator::IndependentEvaluationControl::invalidate(
+                &grader_ctx,
+                &store,
+                &tk_reread_fail.id,
+                "reread_probe_fails",
+                106,
+            )
+            .await
+            .unwrap_err();
+            drop(_reset_reread_guard);
+            assert!(
+                matches!(err_reread, Error::Internal),
+                "failed ticket-row reread on Internal must propagate Err(Internal), got {err_reread:?}"
+            );
+            assert_eq!(
+                store
+                    .root_budget(&admin_ctx, "scope-r2-reread-fail")
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .reserved_micros,
+                50,
+                "failed ticket-row reread must roll back the entire transaction including refund"
+            );
+            assert!(
+                read_full_report_row(&db_path, &tk_reread_fail.id)
+                    .await
+                    .is_none()
+            );
+            assert_eq!(
+                store.verify_audit(&admin_ctx).await.unwrap(),
+                audit_before_reread_fail
+            );
+            {
+                let mut s = store.session().await.unwrap();
+                let tk_chk: crate::streaming_evaluator::ReadEvaluationTicket =
+                    crate::streaming_evaluator::need_record(
+                        &mut s,
+                        &grader_ctx,
+                        crate::streaming_evaluator::TICKET_KIND,
+                        &tk_reread_fail.id,
+                    )
+                    .await
+                    .unwrap();
+                assert_ne!(tk_chk.lifecycle, TicketLifecycle::Invalid);
+                // Real in-session missing-ticket-row check (no test flag): pass a ticket whose
+                // storage row does not exist -> Internal from corrupted routing policy stays hard!
+                let mut missing_row_tk = tk_chk.clone();
+                missing_row_tk.id = "nonexistent-ticket-id-for-reread-probe".into();
+                let read_ctrl: crate::streaming_evaluator::ReadRegisteredEvaluationControl =
+                    serde_json::from_value(serde_json::to_value(&ctrl_reread_fail).unwrap())
+                        .unwrap();
+                let hard_res = collect_formal_report_environment_signature_in_session(
+                    &mut s,
+                    &grader_ctx,
+                    &missing_row_tk,
+                    &read_ctrl,
+                    &missing_row_tk.id,
+                    &hash(b"rep-missing-row"),
+                    base_clock_ms + 5_100,
+                    true,
+                )
+                .await;
+                assert!(
+                    matches!(hard_res, Err(Error::Internal)),
+                    "absent ticket row in objects must classify Internal as hard error, got {hard_res:?}"
+                );
+            }
+        })
+        .await;
+
+        // === PART B: Mandatory Fix 2 — Same-reason retry & different-reason retry live vs rebuild
+        //     column-for-column parity ===
+        Box::pin(async {
+            let t_same_1 = base_clock_ms + 10_000;
+            clock_ms.store(t_same_1, std::sync::atomic::Ordering::SeqCst);
+            let (tk_same, _) = make_ticket_for(
+                "r2-same",
+                "scope-r2-same",
+                "ctrl-r2-same",
+                &cid_main,
+                &bundle_main.digest,
+                &sbr_main.baseline_bundle_digest,
+            )
+            .await;
+            reserve_undispatched_50("scope-r2-same", &tk_same.id, "same").await;
+            crate::streaming_evaluator::IndependentEvaluationControl::invalidate(
+                &grader_ctx,
+                &store,
+                &tk_same.id,
+                "same_retry_reason",
+                110,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                store
+                    .root_budget(&admin_ctx, "scope-r2-same")
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .reserved_micros,
+                0
+            );
+            let same_env_id = environment_signature_id("formal_report", &tk_same.id).unwrap();
+            let sig_same_first: EnvironmentSignatureV1 = {
+                let mut s = store.session().await.unwrap();
+                attested_read(
+                    &mut s,
+                    &admin_ctx,
+                    "artifact",
+                    &same_env_id,
+                    Role::Evaluator,
+                )
+                .await
+                .unwrap()
+            };
+            // Retry invalidate with the SAME reason at a LATER timestamp (created_at_ms differs,
+            // report_digest identical) -> keeps original signature AND signed projection!
+            clock_ms.store(t_same_1 + 5_000, std::sync::atomic::Ordering::SeqCst);
+            crate::streaming_evaluator::IndependentEvaluationControl::invalidate(
+                &grader_ctx,
+                &store,
+                &tk_same.id,
+                "same_retry_reason",
+                111,
+            )
+            .await
+            .unwrap();
+            {
+                let mut s = store.session().await.unwrap();
+                let sig_same_after: EnvironmentSignatureV1 = attested_read(
+                    &mut s,
+                    &admin_ctx,
+                    "artifact",
+                    &same_env_id,
+                    Role::Evaluator,
+                )
+                .await
+                .unwrap();
+                assert_eq!(sig_same_after, sig_same_first);
+            }
+            let live_same = read_full_report_row(&db_path, &tk_same.id).await.unwrap();
+            assert_ne!(
+                live_same.applicable_config_json, "null",
+                "same-reason invalidate retry must project using existing matching signature"
+            );
+            assert_eq!(live_same.grader_isolation.as_deref(), Some("distinct_uid"));
+            assert_eq!(live_same.created_at_ms, t_same_1);
+
+            // Also verify different-reason invalidate retry (report_digest changes) writes null
+            // and matches rebuild column-for-column!
+            let t_diff_1 = base_clock_ms + 16_000;
+            clock_ms.store(t_diff_1, std::sync::atomic::Ordering::SeqCst);
+            let (tk_diff, _) = make_ticket_for(
+                "r2-diff",
+                "scope-r2-diff",
+                "ctrl-r2-diff",
+                &cid_main,
+                &bundle_main.digest,
+                &sbr_main.baseline_bundle_digest,
+            )
+            .await;
+            crate::streaming_evaluator::IndependentEvaluationControl::invalidate(
+                &grader_ctx,
+                &store,
+                &tk_diff.id,
+                "diff_reason_one",
+                112,
+            )
+            .await
+            .unwrap();
+            clock_ms.store(t_diff_1 + 5_000, std::sync::atomic::Ordering::SeqCst);
+            crate::streaming_evaluator::IndependentEvaluationControl::invalidate(
+                &grader_ctx,
+                &store,
+                &tk_diff.id,
+                "diff_reason_two",
+                113,
+            )
+            .await
+            .unwrap();
+            let live_diff = read_full_report_row(&db_path, &tk_diff.id).await.unwrap();
+            assert_eq!(live_diff.applicable_config_json, "null");
+            assert_eq!(live_diff.grader_isolation, None);
+
+            // Rebuild view_report_index from scratch and verify column-for-column equality!
+            {
+                let mut conn: evo_storage::sqlx::SqliteConnection =
+                    <evo_storage::sqlx::SqliteConnection as evo_storage::sqlx::Connection>::connect(
+                        &format!("sqlite://{}", db_path.display()),
+                    )
+                    .await
+                    .unwrap();
+                evo_storage::sqlx::query("DELETE FROM view_report_index")
+                    .execute(&mut conn)
+                    .await
+                    .unwrap();
+                <evo_storage::sqlx::SqliteConnection as evo_storage::sqlx::Connection>::close(conn)
+                    .await
+                    .unwrap();
+                evo_storage::projection::backfill_projections(&store)
+                    .await
+                    .unwrap();
+            }
+            let rebuilt_same = read_full_report_row(&db_path, &tk_same.id).await.unwrap();
+            assert_eq!(
+                live_same, rebuilt_same,
+                "same-reason retry live row must equal rebuilt row column-for-column"
+            );
+            let rebuilt_diff = read_full_report_row(&db_path, &tk_diff.id).await.unwrap();
+            // Compare all 10 semantic columns; `created_at_ms` differs intentionally because
+            // live UPDATE preserves the original millisecond timestamp whereas unsigned
+            // backfill derives second-granularity audit time (`* 1000`).
+            assert_eq!(live_diff.namespace, rebuilt_diff.namespace);
+            assert_eq!(live_diff.report_id, rebuilt_diff.report_id);
+            assert_eq!(live_diff.report_digest, rebuilt_diff.report_digest);
+            assert_eq!(live_diff.record_kind, rebuilt_diff.record_kind);
+            assert_eq!(live_diff.report_kind, rebuilt_diff.report_kind);
+            assert_eq!(live_diff.verdict, rebuilt_diff.verdict);
+            assert_eq!(live_diff.grader_isolation, rebuilt_diff.grader_isolation);
+            assert_eq!(
+                live_diff.applicable_config_json,
+                rebuilt_diff.applicable_config_json
+            );
+            assert_eq!(live_diff.model_unverified, rebuilt_diff.model_unverified);
+            assert_eq!(live_diff.state, rebuilt_diff.state);
+        })
+        .await;
+
+        // === PART C: All 5 previously surviving mutations ===
+        // C2: In-tx CompleteBatch assertion checks `stored.subject.digest != report_digest` (:6098).
+        Box::pin(async {
+            clock_ms.store(base_clock_ms + 25_000, std::sync::atomic::Ordering::SeqCst);
+            let (tk_subj_mm, _) = make_ticket_for(
+                "r2-subj-mm",
+                "scope-r2-subj-mm",
+                "ctrl-r2-subj-mm",
+                &cid_main,
+                &bundle_main.digest,
+                &sbr_main.baseline_bundle_digest,
+            )
+            .await;
+            drive_and_seal(&tk_subj_mm, "r2-subj-mm").await;
+            let mm_env_id = environment_signature_id("formal_report", &tk_subj_mm.id).unwrap();
+            let wrong_digest_sig = EnvironmentSignatureV1 {
+                schema_version: ENVIRONMENT_SIGNATURE_SCHEMA.into(),
+                id: mm_env_id.clone(),
+                created_at_ms: base_clock_ms + 25_000,
+                subject: EnvironmentSignatureSubjectV1 {
+                    kind: "formal_report".into(),
+                    id: tk_subj_mm.id.clone(),
+                    digest: hash(b"wrong-report-digest-for-6098"),
+                },
+                host_class: None,
+                ingress: None,
+                host_surface_id: None,
+                host_surface_digest: None,
+                harness: EnvironmentSignatureHarnessV1 {
+                    name: host.host_id.clone(),
+                    version: host.host_version.clone(),
+                    launch_args_sha256: "unknown".into(),
+                    hook_config_sha256: None,
+                },
+                host_model: "model-v3".into(),
+                effort: "unknown".into(),
+                tool_surface_digest: None,
+                routing_policy_digest: None,
+                routing_component_sha256: None,
+                routing_model_digest: None,
+                memory_policy_sha256: None,
+                delivery: None,
+                execution_profile_sha256: "unknown".into(),
+                grader_isolation: Some("distinct_uid".into()),
+                evaluation_environment_digest: prof.environment_digest.clone(),
+                delivery_environment_digest: None,
+            };
+            {
+                let mut s = store.session().await.unwrap();
+                put_environment_signature_in_session(&mut s, &grader_ctx, &wrong_digest_sig)
+                    .await
+                    .unwrap();
+                s.commit().await.unwrap();
+            }
+            let audit_before_mm = store.verify_audit(&admin_ctx).await.unwrap();
+            SKIP_COMPLETE_BATCH_ENV_SIG_WRITE_FOR_TEST
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let (mm_res, _) = send_wire_with(
+                service.clone(),
+                store.clone(),
+                grader_peer.clone(),
+                grader_secret,
+                FormalOperatorCommand::Finalize {
+                    ticket_id: tk_subj_mm.id.clone(),
+                },
+            )
+            .await;
+            match mm_res {
+                Err(Error::Conflict(msg)) => assert!(
+                    msg.contains("complete_batch_environment_signature_missing_in_tx"),
+                    "in-tx CompleteBatch assertion must reject wrong subject.digest, got {msg}"
+                ),
+                other => panic!(
+                    "expected complete_batch_environment_signature_missing_in_tx, got {other:?}"
+                ),
+            }
+            assert_eq!(
+                store.verify_audit(&admin_ctx).await.unwrap(),
+                audit_before_mm
+            );
+        })
+        .await;
+
+        // C3: Derived recompute_judgment CompleteBatch uses CompleteBatch mode (streaming_evaluator.rs:11250).
+        Box::pin(async {
+            clock_ms.store(base_clock_ms + 30_000, std::sync::atomic::Ordering::SeqCst);
+            let (cid_drv, bundle_drv, sbr_drv) =
+                stage_candidate("drv-fail", "candidate for derived complete-batch guard").await;
+            let (tk_drv, _) = make_ticket_for(
+                "r2-drv-fail",
+                "scope-r2-drv-fail",
+                "ctrl-r2-drv-fail",
+                &cid_drv,
+                &bundle_drv.digest,
+                &sbr_drv.baseline_bundle_digest,
+            )
+            .await;
+            drive_and_seal(&tk_drv, "r2-drv-fail").await;
+            send_wire_with(
+                service.clone(),
+                store.clone(),
+                grader_peer.clone(),
+                grader_secret,
+                FormalOperatorCommand::Finalize {
+                    ticket_id: tk_drv.id.clone(),
+                },
+            )
+            .await
+            .0
+            .unwrap();
+            // Mark the candidate's producing optimization.step job Failed so recompute_judgment
+            // reaches streaming_evaluator.rs CompleteBatch signature collection cleanly and fails
+            // specifically on `routing_attribution_failed` (turning RED if CompleteBatch is
+            // downgraded to Invalid mode).
+            {
+                let mut s = store.session().await.unwrap();
+                let deps = s.dependents(&admin_ctx, "artifact", &cid_drv).await.unwrap();
+                let job_id = deps
+                    .into_iter()
+                    .find_map(|(k, id)| (k == "job").then_some(id))
+                    .unwrap();
+                let mut job: evo_storage::ManagementJobV2 =
+                    s.get(&admin_ctx, "job", &job_id).await.unwrap().unwrap();
+                job.state = evo_storage::ManagementJobState::Failed;
+                s.put(&worker_ctx, "job", &job.id, &job.owner_actor, &job)
+                    .await
+                    .unwrap();
+                s.commit().await.unwrap();
+            }
+            let audit_before_drv = store.verify_audit(&admin_ctx).await.unwrap();
+            let drv_err =
+                crate::streaming_evaluator::IndependentEvaluationControl::recompute_judgment(
+                    &grader_ctx,
+                    &store,
+                    &tk_drv.id,
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&drv_err, Error::Conflict(m) if m.contains("environment_signature_collection_failed:routing_attribution_failed")),
+                "derived CompleteBatch judgment must fail closed on signature collection error, got {drv_err:?}"
+            );
+            assert_eq!(
+                store.verify_audit(&admin_ctx).await.unwrap(),
+                audit_before_drv
+            );
+        })
+        .await;
+
+        // C4: EarlyStopped first write insert-only conflict (:6236) degrades without rolling back!
+        Box::pin(async {
+            clock_ms.store(base_clock_ms + 35_000, std::sync::atomic::Ordering::SeqCst);
+            let (tk_es_conf, _) = make_ticket_for(
+                "r2-es-conf",
+                "scope-r2-es-conf",
+                "ctrl-r2-es-conf",
+                &cid_main,
+                &bundle_main.digest,
+                &sbr_main.baseline_bundle_digest,
+            )
+            .await;
+            let (c_rcpt, b_rcpt) = run_target_pair(
+                &tk_es_conf.id,
+                "r2-es-conf",
+                "a0",
+                r#"{"answer":"wrong"}"#,
+                r#"{"answer":"ok"}"#,
+            )
+            .await;
+            let conf_env_id = environment_signature_id("formal_report", &tk_es_conf.id).unwrap();
+            let pre_sig = EnvironmentSignatureV1 {
+                schema_version: ENVIRONMENT_SIGNATURE_SCHEMA.into(),
+                id: conf_env_id.clone(),
+                created_at_ms: base_clock_ms + 34_000,
+                subject: EnvironmentSignatureSubjectV1 {
+                    kind: "formal_report".into(),
+                    id: tk_es_conf.id.clone(),
+                    digest: hash(b"preexisting-es-conflict-digest"),
+                },
+                host_class: None,
+                ingress: None,
+                host_surface_id: None,
+                host_surface_digest: None,
+                harness: EnvironmentSignatureHarnessV1 {
+                    name: host.host_id.clone(),
+                    version: host.host_version.clone(),
+                    launch_args_sha256: "unknown".into(),
+                    hook_config_sha256: None,
+                },
+                host_model: "model-v3".into(),
+                effort: "unknown".into(),
+                tool_surface_digest: None,
+                routing_policy_digest: None,
+                routing_component_sha256: None,
+                routing_model_digest: None,
+                memory_policy_sha256: None,
+                delivery: None,
+                execution_profile_sha256: "unknown".into(),
+                grader_isolation: Some("distinct_uid".into()),
+                evaluation_environment_digest: prof.environment_digest.clone(),
+                delivery_environment_digest: None,
+            };
+            {
+                let mut s = store.session().await.unwrap();
+                put_environment_signature_in_session(&mut s, &grader_ctx, &pre_sig)
+                    .await
+                    .unwrap();
+                s.commit().await.unwrap();
+            }
+            let (cg_res, _) = send_wire_with(
+                service.clone(),
+                store.clone(),
+                grader_peer.clone(),
+                grader_secret,
+                FormalOperatorCommand::CommitGrade {
+                    ticket_id: tk_es_conf.id.clone(),
+                    target_id: "a0".into(),
+                    candidate_execution_receipt_id: c_rcpt,
+                    baseline_execution_receipt_id: b_rcpt,
+                    client_code_digest: host.grader_code_digest.clone(),
+                    client_workspace: host.grader_workspace.clone(),
+                },
+            )
+            .await;
+            let cg_resp: CommitGradeResponse = serde_json::from_value(cg_res.unwrap()).unwrap();
+            assert_eq!(cg_resp.ticket_lifecycle, TicketLifecycle::EarlyStopped);
+            let row_conf = read_full_report_row(&db_path, &tk_es_conf.id)
+                .await
+                .unwrap();
+            assert_eq!(row_conf.applicable_config_json, "null");
+            assert_eq!(row_conf.grader_isolation, None);
+            assert!(
+                read_skipped_audits()
+                    .await
+                    .contains(&format!("{}:insert_only_conflict", tk_es_conf.id))
+            );
+            let stored_after: EnvironmentSignatureV1 = {
+                let mut s = store.session().await.unwrap();
+                attested_read(
+                    &mut s,
+                    &admin_ctx,
+                    "artifact",
+                    &conf_env_id,
+                    Role::Evaluator,
+                )
+                .await
+                .unwrap()
+            };
+            assert_eq!(stored_after, pre_sig);
+        })
+        .await;
+
+        // C5: EarlyStopped late-receipt unreadable existing signature (:6281) degrades without
+        //     rolling back for BOTH witness mismatch (Conflict) and corrupt JSON (Internal)!
+        for (case_tag, corrupt_body) in
+            [("r2-es-unr-conflict", false), ("r2-es-unr-internal", true)]
+        {
+            Box::pin(async {
+                clock_ms.store(base_clock_ms + 40_000, std::sync::atomic::Ordering::SeqCst);
+                let scope = format!("scope-{case_tag}");
+                let ctrl_id = format!("ctrl-{case_tag}");
+                let (tk_unr, _) = make_ticket_for(
+                    case_tag,
+                    &scope,
+                    &ctrl_id,
+                    &cid_main,
+                    &bundle_main.digest,
+                    &sbr_main.baseline_bundle_digest,
+                )
+                .await;
+                let (a0_c, a0_b) = run_target_pair(
+                    &tk_unr.id,
+                    case_tag,
+                    "a0",
+                    r#"{"answer":"wrong"}"#,
+                    r#"{"answer":"ok"}"#,
+                )
+                .await;
+                let (r1_c, r1_b) = run_target_pair(
+                    &tk_unr.id,
+                    case_tag,
+                    "r1",
+                    r#"{"answer":"ok"}"#,
+                    r#"{"answer":"ok"}"#,
+                )
+                .await;
+                let (cg1, _) = send_wire_with(
+                    service.clone(),
+                    store.clone(),
+                    grader_peer.clone(),
+                    grader_secret,
+                    FormalOperatorCommand::CommitGrade {
+                        ticket_id: tk_unr.id.clone(),
+                        target_id: "a0".into(),
+                        candidate_execution_receipt_id: a0_c,
+                        baseline_execution_receipt_id: a0_b,
+                        client_code_digest: host.grader_code_digest.clone(),
+                        client_workspace: host.grader_workspace.clone(),
+                    },
+                )
+                .await;
+                let cg1_resp: CommitGradeResponse = serde_json::from_value(cg1.unwrap()).unwrap();
+                assert_eq!(cg1_resp.ticket_lifecycle, TicketLifecycle::EarlyStopped);
+                let unr_env_id = environment_signature_id("formal_report", &tk_unr.id).unwrap();
+                {
+                    let mut conn: evo_storage::sqlx::SqliteConnection =
+                        <evo_storage::sqlx::SqliteConnection as evo_storage::sqlx::Connection>::connect(
+                            &format!("sqlite://{}", db_path.display()),
+                        )
+                        .await
+                        .unwrap();
+                    let new_body = if corrupt_body {
+                        // Valid JSON with a duplicate key satisfies SQLite's `json_valid(body)`
+                        // check while forcing `StrictJsonValue` to return `Error::Internal`
+                        // before content-witness verification.
+                        format!("{{\"id\":\"{unr_env_id}\",\"dup\":1,\"dup\":2}}")
+                    } else {
+                        let raw: String = evo_storage::sqlx::query_scalar(
+                            "SELECT body FROM objects WHERE namespace='n' AND kind='artifact' AND id=?",
+                        )
+                        .bind(&unr_env_id)
+                        .fetch_one(&mut conn)
+                        .await
+                        .unwrap();
+                        let mut v: Value = serde_json::from_str(&raw).unwrap();
+                        v["effort"] = json!("tampered-without-witness");
+                        serde_json::to_string(&v).unwrap()
+                    };
+                    evo_storage::sqlx::query(
+                        "UPDATE objects SET body=? WHERE namespace='n' AND kind='artifact' AND id=?",
+                    )
+                    .bind(&new_body)
+                    .bind(&unr_env_id)
+                    .execute(&mut conn)
+                    .await
+                    .unwrap();
+                    <evo_storage::sqlx::SqliteConnection as evo_storage::sqlx::Connection>::close(
+                        conn,
+                    )
+                    .await
+                    .unwrap();
+                }
+                let (cg2, _) = send_wire_with(
+                    service.clone(),
+                    store.clone(),
+                    grader_peer.clone(),
+                    grader_secret,
+                    FormalOperatorCommand::CommitGrade {
+                        ticket_id: tk_unr.id.clone(),
+                        target_id: "r1".into(),
+                        candidate_execution_receipt_id: r1_c,
+                        baseline_execution_receipt_id: r1_b,
+                        client_code_digest: host.grader_code_digest.clone(),
+                        client_workspace: host.grader_workspace.clone(),
+                    },
+                )
+                .await;
+                let cg2_resp: CommitGradeResponse = serde_json::from_value(cg2.unwrap()).unwrap();
+                assert_eq!(cg2_resp.ticket_lifecycle, TicketLifecycle::EarlyStopped);
+                let row_unr = read_full_report_row(&db_path, &tk_unr.id).await.unwrap();
+                assert_eq!(row_unr.applicable_config_json, "null");
+                assert!(
+                    read_skipped_audits()
+                        .await
+                        .contains(&format!("{}:existing_signature_unreadable", tk_unr.id))
+                );
+            })
+            .await;
+        }
+
+        // C1a: Write-phase Internal error (SQLite trigger blocking envsig-* INSERT) MUST roll back!
+        Box::pin(async {
+            clock_ms.store(base_clock_ms + 50_000, std::sync::atomic::Ordering::SeqCst);
+            let (tk_wr_int, _) = make_ticket_for(
+                "r2-wr-int",
+                "scope-r2-wr-int",
+                "ctrl-r2-wr-int",
+                &cid_main,
+                &bundle_main.digest,
+                &sbr_main.baseline_bundle_digest,
+            )
+            .await;
+            reserve_undispatched_50("scope-r2-wr-int", &tk_wr_int.id, "wr-int").await;
+            {
+                let mut conn: evo_storage::sqlx::SqliteConnection =
+                    <evo_storage::sqlx::SqliteConnection as evo_storage::sqlx::Connection>::connect(
+                        &format!("sqlite://{}", db_path.display()),
+                    )
+                    .await
+                    .unwrap();
+                evo_storage::sqlx::query(
+                    "CREATE TRIGGER block_envsig_insert_r2 BEFORE INSERT ON objects \
+                     WHEN NEW.id LIKE 'envsig-%' \
+                     BEGIN SELECT RAISE(ABORT, 'simulated envsig write internal error'); END;",
+                )
+                .execute(&mut conn)
+                .await
+                .unwrap();
+                <evo_storage::sqlx::SqliteConnection as evo_storage::sqlx::Connection>::close(conn)
+                    .await
+                    .unwrap();
+            }
+            let wr_err = crate::streaming_evaluator::IndependentEvaluationControl::invalidate(
+                &grader_ctx,
+                &store,
+                &tk_wr_int.id,
+                "write_phase_internal_check",
+                120,
+            )
+            .await
+            .unwrap_err();
+            {
+                let mut conn: evo_storage::sqlx::SqliteConnection =
+                    <evo_storage::sqlx::SqliteConnection as evo_storage::sqlx::Connection>::connect(
+                        &format!("sqlite://{}", db_path.display()),
+                    )
+                    .await
+                    .unwrap();
+                evo_storage::sqlx::query("DROP TRIGGER block_envsig_insert_r2")
+                    .execute(&mut conn)
+                    .await
+                    .unwrap();
+                <evo_storage::sqlx::SqliteConnection as evo_storage::sqlx::Connection>::close(conn)
+                    .await
+                    .unwrap();
+            }
+            assert!(
+                matches!(wr_err, Error::Internal),
+                "write-phase Internal error must roll back, got {wr_err:?}"
+            );
+            assert_eq!(
+                store
+                    .root_budget(&admin_ctx, "scope-r2-wr-int")
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .reserved_micros,
+                50,
+                "write-phase Internal error must roll back refund"
+            );
+            assert!(
+                read_full_report_row(&db_path, &tk_wr_int.id)
+                    .await
+                    .is_none()
+            );
+        })
+        .await;
+
+        let copy_sqlite_checkpointed = |src: &std::path::Path, dst: &std::path::Path| {
+            let src = src.to_path_buf();
+            let dst = dst.to_path_buf();
+            async move {
+                let mut conn: evo_storage::sqlx::SqliteConnection =
+                    <evo_storage::sqlx::SqliteConnection as evo_storage::sqlx::Connection>::connect(
+                        &format!("sqlite://{}", src.display()),
+                    )
+                    .await
+                    .unwrap();
+                evo_storage::sqlx::query("PRAGMA wal_checkpoint(FULL)")
+                    .execute(&mut conn)
+                    .await
+                    .unwrap();
+                <evo_storage::sqlx::SqliteConnection as evo_storage::sqlx::Connection>::close(conn)
+                    .await
+                    .unwrap();
+                std::fs::copy(&src, &dst).unwrap();
+            }
+        };
+
+        // C1b: ClockRegressed inside write phase (`put_environment_signature_in_session`) MUST roll back!
+        Box::pin(async {
+            let t_ok = base_clock_ms + 60_000;
+            clock_ms.store(t_ok - 5_000, std::sync::atomic::Ordering::SeqCst);
+            let (tk_clk, ctrl_clk) = make_ticket_for(
+                "r2-clk",
+                "scope-r2-clk",
+                "ctrl-r2-clk",
+                &cid_main,
+                &bundle_main.digest,
+                &sbr_main.baseline_bundle_digest,
+            )
+            .await;
+            let clk_db = cwd.join("finr2-clock.sqlite3");
+            copy_sqlite_checkpointed(&db_path, &clk_db).await;
+            let call_counter = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let dip_call = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let c_cnt = call_counter.clone();
+            let c_dip = dip_call.clone();
+            let dipping_clock = evo_core::clock::Clock::injected(move || {
+                let n = c_cnt.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                let target = c_dip.load(std::sync::atomic::Ordering::SeqCst);
+                let ms = if target != 0 && n == target {
+                    t_ok - 60_000
+                } else {
+                    t_ok + (n as i64)
+                };
+                std::time::UNIX_EPOCH + std::time::Duration::from_millis(ms as u64)
+            });
+            let clk_store = Store::open_with_seams(
+                &clk_db,
+                dipping_clock,
+                evo_core::capacity::CapacityLimits::default(),
+            )
+            .await
+            .unwrap();
+            let read_ctrl_clk: crate::streaming_evaluator::ReadRegisteredEvaluationControl =
+                serde_json::from_value(serde_json::to_value(&ctrl_clk).unwrap()).unwrap();
+            for mode in [
+                FormalReportSignatureMode::Invalid,
+                FormalReportSignatureMode::EarlyStopped {
+                    prior_early_report_digest: None,
+                },
+            ] {
+                let mut s = clk_store.session().await.unwrap();
+                // Prime high-water mark, then arm dip on call #2 (`s.put` inside
+                // `put_environment_signature_in_session`; call #1 is `s.now_millis()`).
+                let _ = s.now_millis().unwrap();
+                let current_n = call_counter.load(std::sync::atomic::Ordering::SeqCst);
+                dip_call.store(current_n + 2, std::sync::atomic::Ordering::SeqCst);
+                let res = record_formal_report_signature_and_projection_in_session(
+                    &mut s,
+                    &grader_ctx,
+                    crate::streaming_evaluator::EvaluationEvidenceScope::RegisteredExternalHost,
+                    Some((&tk_clk, &read_ctrl_clk)),
+                    &tk_clk.id,
+                    &hash(b"rep-clock-regressed"),
+                    "invalid",
+                    mode,
+                )
+                .await;
+                dip_call.store(0, std::sync::atomic::Ordering::SeqCst);
+                assert!(
+                    matches!(res, Err(Error::ClockRegressed)),
+                    "ClockRegressed inside write phase must roll back for mode {mode:?}, got {res:?}"
+                );
+            }
+            clk_store.close().await;
+        })
+        .await;
+
+        // C1c: Corrupted audit_log chain (`audit chain or payload mismatch`) on seq=1 MUST roll back
+        //      invalidate (preserving the 50-micro reservation) AND propagate directly through
+        //      `record_formal_report_signature_and_projection_in_session` -> `is_hard_storage_or_clock_error`!
+        Box::pin(async {
+            clock_ms.store(base_clock_ms + 70_000, std::sync::atomic::Ordering::SeqCst);
+            let (tk_audit_bad, ctrl_audit_bad) = make_ticket_for(
+                "r2-audit-bad",
+                "scope-r2-audit-bad",
+                "ctrl-r2-audit-bad",
+                &cid_main,
+                &bundle_main.digest,
+                &sbr_main.baseline_bundle_digest,
+            )
+            .await;
+            let read_ctrl_audit_bad: crate::streaming_evaluator::ReadRegisteredEvaluationControl =
+                serde_json::from_value(serde_json::to_value(&ctrl_audit_bad).unwrap()).unwrap();
+            reserve_undispatched_50("scope-r2-audit-bad", &tk_audit_bad.id, "audit-bad").await;
+            let bad_audit_db = cwd.join("finr2-bad-audit.sqlite3");
+            copy_sqlite_checkpointed(&db_path, &bad_audit_db).await;
+            {
+                let mut conn: evo_storage::sqlx::SqliteConnection =
+                    <evo_storage::sqlx::SqliteConnection as evo_storage::sqlx::Connection>::connect(
+                        &format!("sqlite://{}", bad_audit_db.display()),
+                    )
+                    .await
+                    .unwrap();
+                let zero_hash = "0".repeat(64);
+                let upd = evo_storage::sqlx::query(
+                    "UPDATE audit SET digest=? WHERE namespace='n' \
+                     AND seq=(SELECT MIN(seq) FROM audit WHERE namespace='n')",
+                )
+                .bind(&zero_hash)
+                .execute(&mut conn)
+                .await
+                .unwrap();
+                assert_eq!(upd.rows_affected(), 1);
+                <evo_storage::sqlx::SqliteConnection as evo_storage::sqlx::Connection>::close(conn)
+                    .await
+                    .unwrap();
+            }
+            clock_ms.store(base_clock_ms + 71_000, std::sync::atomic::Ordering::SeqCst);
+            let bad_audit_clock = {
+                let c = clock_ms.clone();
+                evo_core::clock::Clock::injected(move || {
+                    std::time::UNIX_EPOCH
+                        + std::time::Duration::from_millis(
+                            c.load(std::sync::atomic::Ordering::SeqCst) as u64,
+                        )
+                })
+            };
+            let bad_audit_store = Store::open_with_seams(
+                &bad_audit_db,
+                bad_audit_clock,
+                evo_core::capacity::CapacityLimits::default(),
+            )
+            .await
+            .unwrap();
+            // Direct in-session call exercises `collect_formal_report_environment_signature_in_session`
+            // -> `is_hard_storage_or_clock_error` without short-circuiting in `need_record(CONTROL_KIND)`.
+            for mode in [
+                FormalReportSignatureMode::Invalid,
+                FormalReportSignatureMode::EarlyStopped {
+                    prior_early_report_digest: None,
+                },
+            ] {
+                let mut s = bad_audit_store.session().await.unwrap();
+                let direct_err = record_formal_report_signature_and_projection_in_session(
+                    &mut s,
+                    &grader_ctx,
+                    crate::streaming_evaluator::EvaluationEvidenceScope::RegisteredExternalHost,
+                    Some((&tk_audit_bad, &read_ctrl_audit_bad)),
+                    &tk_audit_bad.id,
+                    &hash(b"rep-audit-chain-bad"),
+                    "invalid",
+                    mode,
+                )
+                .await
+                .unwrap_err();
+                assert!(
+                    matches!(&direct_err, Error::Conflict(m) if m == "audit chain or payload mismatch"),
+                    "direct record_formal_report_signature_and_projection_in_session must propagate audit chain mismatch for {mode:?}, got {direct_err:?}"
+                );
+            }
+            let audit_err = crate::streaming_evaluator::IndependentEvaluationControl::invalidate(
+                &grader_ctx,
+                &bad_audit_store,
+                &tk_audit_bad.id,
+                "audit_chain_corrupt_check",
+                130,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(&audit_err, Error::Conflict(m) if m == "audit chain or payload mismatch"),
+                "corrupted audit_log chain must propagate audit chain or payload mismatch, got {audit_err:?}"
+            );
+            assert_eq!(
+                bad_audit_store
+                    .root_budget(&admin_ctx, "scope-r2-audit-bad")
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .reserved_micros,
+                50,
+                "corrupted audit_log chain must roll back refund"
+            );
+            assert!(
+                read_full_report_row(&bad_audit_db, &tk_audit_bad.id)
+                    .await
+                    .is_none()
+            );
+            bad_audit_store.close().await;
         })
         .await;
 
