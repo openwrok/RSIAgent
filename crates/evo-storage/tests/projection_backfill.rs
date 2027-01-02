@@ -1050,3 +1050,210 @@ async fn backfilling_five_thousand_reports() {
     );
     assert_eq!(done.reports, counts(5_000, 5_000, 0));
 }
+
+#[tokio::test]
+async fn backfill_verifies_evaluator_content_witness_for_environment_signature() {
+    let db = database().await;
+    let ns = "a";
+    let evaluator = Context::new(ns, "evaluator", Role::Evaluator).unwrap();
+    let admin_ctx = admin(ns);
+
+    let make_envsig = |report_id: &str, report_digest: &str, host_model: &str, created_ms: i64| {
+        let id_preimage = json!({
+            "schema": "rsia.environment_signature_id.v1",
+            "subject_kind": "formal_report",
+            "subject_id": report_id,
+        });
+        let id_full = canonical_fingerprint(&id_preimage).unwrap();
+        let sig_id = format!("envsig-{}", &id_full[..32]);
+        let body = json!({
+            "schema_version": "rsia.environment_signature.v1",
+            "id": sig_id,
+            "created_at_ms": created_ms,
+            "subject": {
+                "kind": "formal_report",
+                "id": report_id,
+                "digest": report_digest,
+            },
+            "host_class": null,
+            "ingress": null,
+            "host_surface_id": null,
+            "host_surface_digest": null,
+            "harness": {
+                "name": "test-host",
+                "version": "1.0.0",
+                "launch_args_sha256": "unknown",
+                "hook_config_sha256": null,
+            },
+            "host_model": host_model,
+            "effort": "unknown",
+            "tool_surface_digest": digest("tools"),
+            "routing_policy_digest": null,
+            "routing_component_sha256": null,
+            "routing_model_digest": null,
+            "memory_policy_sha256": null,
+            "delivery": null,
+            "execution_profile_sha256": "unknown",
+            "grader_isolation": "distinct_uid",
+            "evaluation_environment_digest": digest("eval-env"),
+            "delivery_environment_digest": null,
+        });
+        (sig_id, body)
+    };
+
+    let attest_role = |ctx: &Context, id: &str, body: &Value| {
+        let role_tag = match ctx.role() {
+            Role::Admin => "admin",
+            Role::Evaluator => "evaluator",
+            _ => panic!("unsupported role"),
+        };
+        let op = format!(
+            "formal.{role_tag}.content.v1.{}",
+            fingerprint(&(ctx.namespace(), "artifact", id)).unwrap()
+        );
+        let ent = fingerprint(&(
+            ctx.namespace(),
+            "artifact",
+            id,
+            canonical_fingerprint(body).unwrap(),
+        ))
+        .unwrap();
+        (op, ent)
+    };
+
+    // Seed four formal reports in namespace `a`.
+    for (idx, rid) in ["r-wit-ok", "r-wit-none", "r-wit-admin", "r-wit-tampered"]
+        .into_iter()
+        .enumerate()
+    {
+        report(&db, ns, rid, "c-wit", &complete(rid), 10 + idx as u64).await;
+    }
+
+    let report_digest = |rid: &str| hash(&serde_json::to_vec(&complete(rid)).unwrap());
+
+    // 1) Valid Evaluator-witnessed signature -> MUST be projected.
+    let (sig_ok_id, sig_ok_body) = make_envsig(
+        "r-wit-ok",
+        &report_digest("r-wit-ok"),
+        "model-ok",
+        1_700_000_000_123,
+    );
+    {
+        let mut s = db.store.session().await.unwrap();
+        put(&mut s, ns, "artifact", &sig_ok_id, &sig_ok_body).await;
+        let (op, ent) = attest_role(&evaluator, &sig_ok_id, &sig_ok_body);
+        s.audit(&evaluator, &op, &ent).await.unwrap();
+        s.commit().await.unwrap();
+    }
+
+    // 2) Unwitnessed signature -> MUST be ignored by backfill.
+    let (sig_none_id, sig_none_body) = make_envsig(
+        "r-wit-none",
+        &report_digest("r-wit-none"),
+        "model-unwitnessed",
+        1_700_000_000_234,
+    );
+    {
+        let mut s = db.store.session().await.unwrap();
+        put(&mut s, ns, "artifact", &sig_none_id, &sig_none_body).await;
+        s.commit().await.unwrap();
+    }
+
+    // 3) Admin-witnessed signature (wrong role) -> MUST be ignored by backfill.
+    let (sig_admin_id, sig_admin_body) = make_envsig(
+        "r-wit-admin",
+        &report_digest("r-wit-admin"),
+        "model-admin",
+        1_700_000_000_345,
+    );
+    {
+        let mut s = db.store.session().await.unwrap();
+        put(&mut s, ns, "artifact", &sig_admin_id, &sig_admin_body).await;
+        let (op, ent) = attest_role(&admin_ctx, &sig_admin_id, &sig_admin_body);
+        s.audit(&admin_ctx, &op, &ent).await.unwrap();
+        s.commit().await.unwrap();
+    }
+
+    // 4) Evaluator-witnessed signature whose stored body is later tampered -> MUST be ignored.
+    let (sig_tamp_id, sig_tamp_orig) = make_envsig(
+        "r-wit-tampered",
+        &report_digest("r-wit-tampered"),
+        "model-orig",
+        1_700_000_000_456,
+    );
+    let (_, sig_tamp_forged) = make_envsig(
+        "r-wit-tampered",
+        &report_digest("r-wit-tampered"),
+        "model-forged",
+        1_700_000_000_456,
+    );
+    {
+        let mut s = db.store.session().await.unwrap();
+        put(&mut s, ns, "artifact", &sig_tamp_id, &sig_tamp_orig).await;
+        let (op, ent) = attest_role(&evaluator, &sig_tamp_id, &sig_tamp_orig);
+        s.audit(&evaluator, &op, &ent).await.unwrap();
+        put(&mut s, ns, "artifact", &sig_tamp_id, &sig_tamp_forged).await;
+        s.commit().await.unwrap();
+    }
+
+    let done = backfill_projections(&db.store).await.unwrap();
+    assert_eq!(done.reports, counts(4, 4, 0));
+
+    let row_of = |rid: &'static str| {
+        let path = db.path.clone();
+        async move {
+            let mut conn = connect(&path).await;
+            let row: (Option<String>, String, i64, i64) = sqlx::query_as(
+                "SELECT grader_isolation, applicable_config_json, model_unverified, created_at_ms \
+                 FROM view_report_index WHERE namespace='a' AND report_id=?",
+            )
+            .bind(rid)
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+            conn.close().await.unwrap();
+            row
+        }
+    };
+
+    let (iso_ok, cfg_ok, unv_ok, ts_ok) = row_of("r-wit-ok").await;
+    assert_eq!(iso_ok.as_deref(), Some("distinct_uid"));
+    assert_eq!(ts_ok, 1_700_000_000_123);
+    assert_eq!(unv_ok, 0);
+    let cfg_ok_val: Value = serde_json::from_str(&cfg_ok).unwrap();
+    assert_eq!(cfg_ok_val["host_model"], "model-ok");
+
+    for bad_rid in ["r-wit-none", "r-wit-admin", "r-wit-tampered"] {
+        let (iso, cfg, unv, _ts) = row_of(bad_rid).await;
+        assert_eq!(
+            iso, None,
+            "{bad_rid}: unwitnessed/wrong-role/tampered signature must not project grader_isolation"
+        );
+        assert_eq!(
+            cfg, "null",
+            "{bad_rid}: unwitnessed/wrong-role/tampered signature must not project applicable_config_json"
+        );
+        assert_eq!(unv, 0);
+    }
+
+    // 5) Corrupted audit chain digest -> backfill_projections MUST propagate error (not silently skip).
+    sql(&db.path, "DELETE FROM view_report_index").await;
+    sql(
+        &db.path,
+        "UPDATE audit SET digest='0000000000000000000000000000000000000000000000000000000000000000' WHERE seq=(SELECT MAX(seq) FROM audit)",
+    )
+    .await;
+    // Open a fresh Store so the audit-chain cache is empty and forces full chain re-verification.
+    let fresh_store = Store::open_with_seams(
+        &db.path,
+        Clock::injected(move || UNIX_EPOCH + Duration::from_secs(db.start + 999)),
+        CapacityLimits::default(),
+    )
+    .await
+    .unwrap();
+    let err = backfill_projections(&fresh_store).await.unwrap_err();
+    assert!(
+        matches!(&err, Error::Conflict(m) if m == "audit chain or payload mismatch"),
+        "tampered audit chain must fail backfill_projections, got {err:?}"
+    );
+}

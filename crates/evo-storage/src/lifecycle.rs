@@ -4699,7 +4699,8 @@ async fn cleanup_node_content(
             "artifact",
             "rsia.registered_formal_host.v3"
             | "rsia.formal_principal_set_observation.v2"
-            | "rsia.formal_registration_version.v1",
+            | "rsia.formal_registration_version.v1"
+            | "rsia.environment_signature.v1",
             _,
         ) => true,
         // Host certification records (`rsia.host_certification.v1`, plan2:AM-41)

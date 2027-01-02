@@ -2436,6 +2436,7 @@ class UncomparedStoredSchemasTests(unittest.TestCase):
                 "rsia.formal_registration_version.v1",
                 "rsia.host_certification.v1",
                 "rsia.instance_kind.v1",
+                "rsia.environment_signature.v1",
             },
         )
         con = sqlite3.connect(":memory:")

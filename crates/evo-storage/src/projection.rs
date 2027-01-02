@@ -33,6 +33,8 @@ const FORMAL_COMPLETE_AUDIT: &str = "complete_formal_evaluation";
 const EXTERNAL_HOST: &str = "registered_external_host";
 const AUTHORITY_V2: &str = "rsia.issued_formal_authority.v2";
 const AUTHORITY_V3: &str = "rsia.issued_formal_authority.v3";
+const ENVIRONMENT_SIGNATURE: &str = "rsia.environment_signature.v1";
+const ENVIRONMENT_SIGNATURE_ID: &str = "rsia.environment_signature_id.v1";
 /// The migration that creates the two tables.
 const PROJECTION_MIGRATION: i64 = 9;
 const OBJECT_PAGE: i64 = 64;
@@ -181,6 +183,7 @@ pub async fn backfill_projections(store: &Store) -> Result<BackfillReport> {
         .map_err(internal)?;
     let mut sources = collect(&mut tx).await?;
     read_audit_times(&mut tx, &mut sources).await?;
+    verify_environment_signature_witnesses(&mut tx, &store.audit_chain, &mut sources).await?;
     bind_authority_digests(&mut tx, &mut sources).await?;
     let migrated = migration_time(&mut tx).await?;
     let mut report = sources.report();
@@ -316,10 +319,22 @@ struct FormalReport {
     audit_seq: Option<i64>,
 }
 
+struct ReportEnvironmentSignature {
+    physical_id: String,
+    body_digest: String,
+    subject_digest: String,
+    grader_isolation: Option<String>,
+    applicable_config_json: String,
+    model_unverified: bool,
+    created_at_ms: i64,
+    revoked: bool,
+}
+
 #[derive(Default)]
 struct Sources {
     candidates: BTreeMap<Key, Candidate>,
     reports: BTreeMap<Key, FormalReport>,
+    environment_signatures: BTreeMap<Key, ReportEnvironmentSignature>,
     /// Release states, by candidate.
     releases: BTreeMap<Key, Vec<String>>,
     /// Ticket (by report id) to the candidate it names.
@@ -708,6 +723,119 @@ fn unknown_candidate(sources: &mut Sources, key: Key, version: &str) {
     }
 }
 
+fn parse_environment_signature(
+    id: &str,
+    body: &str,
+) -> Option<(String, ReportEnvironmentSignature)> {
+    let value: Value = serde_json::from_str::<evo_core::contract::StrictJsonValue>(body)
+        .ok()?
+        .0;
+    let body_digest = canonical_fingerprint(&value).ok()?;
+    let map = value.as_object()?;
+    if map.get("schema_version").and_then(Value::as_str) != Some(ENVIRONMENT_SIGNATURE) {
+        return None;
+    }
+    let stored_id = map.get("id").and_then(Value::as_str)?;
+    let created_at_ms = map.get("created_at_ms").and_then(Value::as_i64)?;
+    if created_at_ms <= 0 {
+        return None;
+    }
+    let subject = map.get("subject").and_then(Value::as_object)?;
+    if subject.get("kind").and_then(Value::as_str) != Some("formal_report") {
+        return None;
+    }
+    let report_id = subject.get("id").and_then(Value::as_str)?;
+    if report_id.is_empty() {
+        return None;
+    }
+    let subject_digest = subject.get("digest").and_then(Value::as_str)?;
+    validate_hex64(subject_digest, "subject.digest").ok()?;
+    let expected_preimage = serde_json::json!({
+        "schema": ENVIRONMENT_SIGNATURE_ID,
+        "subject_kind": "formal_report",
+        "subject_id": report_id,
+    });
+    let expected_full = canonical_fingerprint(&expected_preimage).ok()?;
+    let expected_id = format!("envsig-{}", &expected_full[..32]);
+    if stored_id != id || id != expected_id {
+        return None;
+    }
+    let host_class = map.get("host_class")?.clone();
+    let host_model = map.get("host_model").and_then(Value::as_str)?;
+    let exec_profile_digest = map.get("execution_profile_sha256")?.clone();
+    let routing_policy_digest = map.get("routing_policy_digest")?.clone();
+    let grader_isolation = match map.get("grader_isolation") {
+        Some(Value::String(s)) if s == "distinct_uid" => Some(s.clone()),
+        _ => return None,
+    };
+    let mut stripped = map.clone();
+    stripped.remove("id");
+    stripped.remove("subject");
+    stripped.remove("created_at_ms");
+    let environment_signature_digest = canonical_fingerprint(&Value::Object(stripped)).ok()?;
+    let applicable_config = serde_json::json!({
+        "host_class": host_class,
+        "host_model": host_model,
+        "exec_profile_digest": exec_profile_digest,
+        "routing_policy_digest": routing_policy_digest,
+        "environment_signature_digest": environment_signature_digest,
+    });
+    let applicable_config_json = serde_json::to_string(&applicable_config).ok()?;
+    Some((
+        report_id.to_owned(),
+        ReportEnvironmentSignature {
+            physical_id: id.to_owned(),
+            body_digest,
+            subject_digest: subject_digest.to_owned(),
+            grader_isolation,
+            applicable_config_json,
+            model_unverified: host_model == "unknown",
+            created_at_ms,
+            revoked: false,
+        },
+    ))
+}
+
+/// Drops any stored `rsia.environment_signature.v1` whose body lacks an
+/// authenticated `Role::Evaluator` content witness in the verified audit chain
+/// (`plan2:AM-52`, `plan2:D-87`, `plan2:H1-03`). Audit-chain integrity errors
+/// propagate rather than being silently ignored.
+async fn verify_environment_signature_witnesses(
+    tx: &mut Transaction<'_, Sqlite>,
+    audit_chain: &crate::AuditChainCache,
+    sources: &mut Sources,
+) -> Result<()> {
+    let mut unwitnessed = Vec::new();
+    for (key, sig) in &sources.environment_signatures {
+        let operation = format!(
+            "formal.evaluator.content.v1.{}",
+            fingerprint(&(key.0.as_str(), "artifact", sig.physical_id.as_str()))?
+        );
+        let entity = fingerprint(&(
+            key.0.as_str(),
+            "artifact",
+            sig.physical_id.as_str(),
+            sig.body_digest.as_str(),
+        ))?;
+        if !crate::has_role_audit_witness_in_tx(
+            tx,
+            audit_chain,
+            &key.0,
+            evo_core::Role::Evaluator,
+            &operation,
+            &entity,
+        )
+        .await?
+        {
+            unwitnessed.push(key.clone());
+        }
+    }
+    for key in unwitnessed {
+        sources.environment_signatures.remove(&key);
+    }
+    Ok(())
+}
+
 fn classify(sources: &mut Sources, namespace: String, kind: &str, id: String, body: &str) {
     let Ok(value) = serde_json::from_str::<Value>(body) else {
         return;
@@ -772,6 +900,13 @@ fn classify(sources: &mut Sources, namespace: String, kind: &str, id: String, bo
                 }
             }
         }
+        ("artifact", ENVIRONMENT_SIGNATURE) => {
+            if let Some((report_id, signature)) = parse_environment_signature(&id, body) {
+                sources
+                    .environment_signatures
+                    .insert((namespace, report_id), signature);
+            }
+        }
         ("artifact" | "candidate", REDACTED_SCHEMA) => match value["original_schema"].as_str() {
             Some(CANDIDATE_V1 | CANDIDATE_V2) => {
                 sources.skipped_candidates.insert(key);
@@ -805,7 +940,7 @@ async fn collect(tx: &mut Transaction<'_, Sqlite>) -> Result<Sources> {
             "SELECT namespace,kind,id,body FROM objects
              WHERE (namespace,kind,id)>(?,?,?)
                AND kind IN ('artifact','candidate','release')
-               AND (json_extract(body,'$.schema_version') IN (?,?,?,?,?)
+               AND (json_extract(body,'$.schema_version') IN (?,?,?,?,?,?)
                  OR instr(json_extract(body,'$.schema_version'),?)=1)
              ORDER BY namespace,kind,id LIMIT ?",
         )
@@ -817,6 +952,7 @@ async fn collect(tx: &mut Transaction<'_, Sqlite>) -> Result<Sources> {
         .bind(ENVELOPE)
         .bind(RELEASE)
         .bind(REDACTED_SCHEMA)
+        .bind(ENVIRONMENT_SIGNATURE)
         .bind(CANDIDATE_PREFIX)
         .bind(OBJECT_PAGE)
         .fetch_all(&mut **tx)
@@ -894,6 +1030,10 @@ async fn mark_revoked(tx: &mut Transaction<'_, Sqlite>, sources: &mut Sources) -
         if let Some(report) = sources.reports.get_mut(&key) {
             report.revoked = true;
         }
+    }
+    for ((namespace, _), signature) in &mut sources.environment_signatures {
+        let roots = [("artifact".into(), signature.physical_id.clone())];
+        signature.revoked = upstream_revoked(tx, namespace, &roots).await?;
     }
     Ok(())
 }
@@ -1192,12 +1332,20 @@ async fn insert_reports(
             &key.0,
         )
         .await?;
-        // Stored records carry no environment signature, grader isolation or
-        // model flag: the config is JSON null and the rest keep their defaults.
+        let env_sig = sources
+            .environment_signatures
+            .get(key)
+            .filter(|sig| !sig.revoked && sig.subject_digest == formal.digest);
+        let grader_isolation = env_sig.and_then(|sig| sig.grader_isolation.as_deref());
+        let applicable_config_json =
+            env_sig.map_or("null", |sig| sig.applicable_config_json.as_str());
+        let model_unverified = i64::from(env_sig.is_some_and(|sig| sig.model_unverified));
+        let created_at_ms =
+            env_sig.map_or_else(|| time.saturating_mul(1000), |sig| sig.created_at_ms);
         sqlx::query(
             "INSERT INTO view_report_index(namespace,seq,report_id,report_digest,record_kind,
-             report_kind,verdict,applicable_config_json,state,created_at_ms)
-             VALUES(?,?,?,?,?,'formal',?,'null',?,?)",
+             report_kind,verdict,grader_isolation,applicable_config_json,model_unverified,state,created_at_ms)
+             VALUES(?,?,?,?,?,'formal',?,?,?,?,?,?)",
         )
         .bind(&key.0)
         .bind(seq)
@@ -1205,8 +1353,11 @@ async fn insert_reports(
         .bind(&formal.digest)
         .bind(FORMAL_KIND)
         .bind(formal.verdict)
+        .bind(grader_isolation)
+        .bind(applicable_config_json)
+        .bind(model_unverified)
         .bind(if formal.revoked { "revoked" } else { "active" })
-        .bind(time.saturating_mul(1000))
+        .bind(created_at_ms)
         .execute(&mut **tx)
         .await
         .map_err(internal)?;
@@ -1418,6 +1569,31 @@ impl Session {
         ctx: &Context,
         input: &ReportProjectionInput<'_>,
     ) -> Result<()> {
+        self.project_report_recorded_inner(ctx, input, None).await
+    }
+
+    /// Projects a report with a caller-supplied transaction timestamp in
+    /// milliseconds so a report row and its companion environment signature
+    /// written inside the same transaction record the exact same clock sample.
+    pub async fn project_report_recorded_at(
+        &mut self,
+        ctx: &Context,
+        input: &ReportProjectionInput<'_>,
+        created_at_ms: i64,
+    ) -> Result<()> {
+        if created_at_ms <= 0 {
+            return Err(Error::Invalid("created_at_ms must be positive".into()));
+        }
+        self.project_report_recorded_inner(ctx, input, Some(created_at_ms))
+            .await
+    }
+
+    async fn project_report_recorded_inner(
+        &mut self,
+        ctx: &Context,
+        input: &ReportProjectionInput<'_>,
+        explicit_created_at_ms: Option<i64>,
+    ) -> Result<()> {
         identifier(ctx.namespace())?;
         identifier(input.report_id)?;
         validate_hex64(input.report_digest, "report_digest")?;
@@ -1475,7 +1651,10 @@ impl Session {
         .fetch_one(&mut *self.tx)
         .await
         .map_err(internal)?;
-        let created_at_ms = self.now_millis()?;
+        let created_at_ms = match explicit_created_at_ms {
+            Some(ts) => ts,
+            None => self.now_millis()?,
+        };
         sqlx::query(
             "INSERT INTO view_report_index(namespace,seq,report_id,report_digest,record_kind,
              report_kind,verdict,grader_isolation,applicable_config_json,model_unverified,

@@ -619,11 +619,11 @@ occurrence_time = "created_at_ms:ms"
 
 [[format]]
 schema = "rsia.environment_signature.v1"
-kind = ""
+kind = "artifact"
 class = "stored"
 capacity = "none"
 cleanup = "keep_metadata"
-occurrence_time = ""
+occurrence_time = "created_at_ms:ms"
 
 [[format]]
 schema = "rsia.meta_trial.v2"
@@ -888,6 +888,7 @@ pattern = '''grader_(uid|code_digest|workspace|pid|executable_digest|credential_
 "crates/evo-engine/src/formal_authority.rs::credential_binding_digest_v2" = 1
 "crates/evo-engine/src/formal_authority.rs::execute" = 5
 "crates/evo-engine/src/formal_authority.rs::execute_commit_grade_at" = 1
+"crates/evo-engine/src/formal_authority.rs::execute_finalize_at" = 1
 "crates/evo-engine/src/formal_authority.rs::execute_prepare_grade" = 1
 "crates/evo-engine/src/formal_authority.rs::execute_status" = 7
 "crates/evo-engine/src/formal_authority.rs::from_original" = 6
@@ -916,6 +917,7 @@ pattern = '''grader_(uid|code_digest|workspace|pid|executable_digest|credential_
 "crates/evo-engine/src/formal_authority.rs::validate_in_session" = 4
 "crates/evo-engine/src/formal_authority.rs::validate_optimizer_in_session" = 4
 "crates/evo-engine/src/formal_authority.rs::validate_pairing" = 3
+"crates/evo-engine/src/formal_authority.rs::validate_schema_invariants" = 3
 "crates/evo-engine/src/formal_authority.rs::validate_serving_host" = 1
 "crates/evo-engine/src/formal_authority.rs::validate_serving_socket_parent" = 1
 "crates/evo-engine/src/formal_authority.rs::validate_shape" = 3
@@ -1146,3 +1148,8 @@ anchor = "plan2:RV-115"
 name = "rsia.non_goals_check.v1"
 reason = "read-only CLI JSON report emitted to stdout by scripts/check_non_goals.py; never stored as a record"
 anchor = "plan2:D-61"
+
+[[not_a_format_added]]
+name = "rsia.environment_signature_id.v1"
+reason = "digest input of the environment signature id (rsia.environment_signature.v1); not a stored record"
+anchor = "plan2:AM-52"

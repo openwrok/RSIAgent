@@ -621,3 +621,7 @@ python3 scripts/check_target_decoupling.py . --rev <40-char-commit-sha>
 
 Pass `--target-dir <path>` to place temporary Cargo build artifacts on a separate volume when local disk space is tight. A passing run exits `0` and prints the same nine `ok: <case>` lines to stdout.
 
+## Formal evaluation finalization failure recovery
+
+`Finalize` fails closed with zero writes when a `CompleteBatch` report's environment signature cannot be collected or recorded (`plan2:AM-52`, `plan2:D-87`, `plan2:D-113`), leaving the ticket in `ready_for_final`. `CompleteBatch` finalization also refuses tickets on legacy hosts when the candidate's unique pinned compiler profile registration cannot be resolved without falling back to mutable `formal-profile-*` selection. If the underlying cause cannot be repaired, invalidate the ticket: invalidation settles and refunds any open budget reservations, records the `Invalid` report without requiring an environment signature, and always closes the ticket cleanly.
+

@@ -681,14 +681,20 @@ NOT_PROTECTED_SCHEMAS = (
     "rsia.delivery_surface.v1",
     "rsia.delivery_surface_selection.v1",
 )
-# These formats are restored with the database and are not compared item-by-item against the trusted store.
-# The instance kind is written once, on the first start, before any backup can exist (plan2:D-36).
+# These formats are restored with the database and are not compared item-by-item against the trusted store:
+# - `rsia.instance_kind.v1` is written once, on the first start, before any backup can exist (plan2:D-36).
+# - `rsia.environment_signature.v1` holds only public attribution metadata (`cleanup = keep_metadata`)
+#   persisted atomically with its protected `formal_evaluation_v2` report and checked through the
+#   immutable attribution columns of `view_report_index` in `PROJECTION_IMMUTABLE_TABLES`, while the
+#   external trusted store does not separately mirror raw `rsia.environment_signature.v1` artifact rows
+#   (plan2:AM-52, plan2:D-87, plan2:AM-47).
 UNCOMPARED_STORED_SCHEMAS = (
     "rsia.registered_formal_host.v3",
     "rsia.formal_principal_set_observation.v2",
     "rsia.formal_registration_version.v1",
     "rsia.host_certification.v1",
     "rsia.instance_kind.v1",
+    "rsia.environment_signature.v1",
 )
 
 # Immutable identity and digest columns of the 0009 read-only projection tables

@@ -4228,23 +4228,19 @@ impl IndependentEvaluationControl {
             &raw_formal,
         )
         .await?;
-        session
-            .project_report_recorded(
-                ctx,
-                &evo_storage::projection::ReportProjectionInput {
-                    report_id: ticket_id,
-                    report_digest: &report_digest,
-                    record_kind: FORMAL_KIND,
-                    report_kind: evo_storage::projection::ReportKind::Formal,
-                    verdict: evo_storage::projection::formal_verdict(
-                        evo_storage::projection::FormalOutcome::CompleteBatch(report.verdict),
-                    ),
-                    grader_isolation: None,
-                    applicable_config_json: "null",
-                    model_unverified: false,
-                },
-            )
-            .await?;
+        crate::formal_authority::record_formal_report_signature_and_projection_in_session(
+            &mut session,
+            ctx,
+            control.evidence_scope,
+            Some((&latest, &control)),
+            ticket_id,
+            &report_digest,
+            evo_storage::projection::formal_verdict(
+                evo_storage::projection::FormalOutcome::CompleteBatch(report.verdict),
+            ),
+            crate::formal_authority::FormalReportSignatureMode::CompleteBatch,
+        )
+        .await?;
         let candidate_id = latest
             .candidate_dependency_binding
             .as_ref()
@@ -4257,6 +4253,16 @@ impl IndependentEvaluationControl {
             session
                 .project_candidate_report(ctx, &latest.candidate_digest, ticket_id, &report_digest)
                 .await?;
+        }
+        if control.evidence_scope == EvaluationEvidenceScope::RegisteredExternalHost {
+            crate::formal_authority::assert_complete_batch_environment_signature_in_session(
+                &mut session,
+                ctx,
+                &latest,
+                ticket_id,
+                &report_digest,
+            )
+            .await?;
         }
         session.commit().await?;
         Ok(formal)
@@ -8828,23 +8834,17 @@ async fn invalidate_in_session(
     )
     .await?;
     let report_digest = fingerprint(&raw_formal)?;
-    session
-        .project_report_recorded(
-            ctx,
-            &evo_storage::projection::ReportProjectionInput {
-                report_id: &ticket.id,
-                report_digest: &report_digest,
-                record_kind: FORMAL_KIND,
-                report_kind: evo_storage::projection::ReportKind::Formal,
-                verdict: evo_storage::projection::formal_verdict(
-                    evo_storage::projection::FormalOutcome::Invalid,
-                ),
-                grader_isolation: None,
-                applicable_config_json: "null",
-                model_unverified: false,
-            },
-        )
-        .await?;
+    crate::formal_authority::record_formal_report_signature_and_projection_in_session(
+        session,
+        ctx,
+        control.evidence_scope,
+        Some((ticket, control)),
+        &ticket.id,
+        &report_digest,
+        evo_storage::projection::formal_verdict(evo_storage::projection::FormalOutcome::Invalid),
+        crate::formal_authority::FormalReportSignatureMode::Invalid,
+    )
+    .await?;
     Ok(formal)
 }
 
@@ -8879,6 +8879,15 @@ async fn maybe_store_early_formal(
             )
             .await?;
         }
+        let prior_early_report_digest =
+            if ticket.evidence_scope == EvaluationEvidenceScope::RegisteredExternalHost {
+                get_record::<ReadFormalEvaluation>(session, ctx, FORMAL_KIND, &ticket.id)
+                    .await?
+                    .map(|prev| fingerprint(&prev))
+                    .transpose()?
+            } else {
+                None
+            };
         let formal = FormalEvaluationV2::EarlyStopped {
             evidence_scope: ticket.evidence_scope,
             ticket_id: ticket.id.clone(),
@@ -8898,23 +8907,35 @@ async fn maybe_store_early_formal(
         )
         .await?;
         let report_digest = fingerprint(&raw_formal)?;
-        session
-            .project_report_recorded(
-                ctx,
-                &evo_storage::projection::ReportProjectionInput {
-                    report_id: &ticket.id,
-                    report_digest: &report_digest,
-                    record_kind: FORMAL_KIND,
-                    report_kind: evo_storage::projection::ReportKind::Formal,
-                    verdict: evo_storage::projection::formal_verdict(
-                        evo_storage::projection::FormalOutcome::EarlyStopped,
-                    ),
-                    grader_isolation: None,
-                    applicable_config_json: "null",
-                    model_unverified: false,
-                },
-            )
-            .await?;
+        let control_opt =
+            if ticket.evidence_scope == EvaluationEvidenceScope::RegisteredExternalHost {
+                Some(
+                    need_record::<ReadRegisteredEvaluationControl>(
+                        session,
+                        ctx,
+                        CONTROL_KIND,
+                        &ticket.registration_id,
+                    )
+                    .await?,
+                )
+            } else {
+                None
+            };
+        crate::formal_authority::record_formal_report_signature_and_projection_in_session(
+            session,
+            ctx,
+            ticket.evidence_scope,
+            control_opt.as_ref().map(|control| (ticket, control)),
+            &ticket.id,
+            &report_digest,
+            evo_storage::projection::formal_verdict(
+                evo_storage::projection::FormalOutcome::EarlyStopped,
+            ),
+            crate::formal_authority::FormalReportSignatureMode::EarlyStopped {
+                prior_early_report_digest: prior_early_report_digest.as_deref(),
+            },
+        )
+        .await?;
     }
     Ok(())
 }
@@ -11206,21 +11227,51 @@ impl IndependentEvaluationControl {
             &candidate.payload,
         )
         .await?;
-        session
-            .project_report_recorded(
+        let source_pair = if evidence_scope == EvaluationEvidenceScope::RegisteredExternalHost {
+            let source_ticket: ReadEvaluationTicket = need_record(
+                &mut session,
                 ctx,
-                &evo_storage::projection::ReportProjectionInput {
-                    report_id: &logical_id,
-                    report_digest: &report_digest,
-                    record_kind: FORMAL_KIND,
-                    report_kind: evo_storage::projection::ReportKind::Formal,
-                    verdict: evo_storage::projection::formal_verdict(outcome),
-                    grader_isolation: None,
-                    applicable_config_json: "null",
-                    model_unverified: false,
-                },
+                TICKET_KIND,
+                &candidate.payload.source_ticket_id,
             )
             .await?;
+            let control: ReadRegisteredEvaluationControl = need_record(
+                &mut session,
+                ctx,
+                CONTROL_KIND,
+                &source_ticket.registration_id,
+            )
+            .await?;
+            Some((source_ticket, control))
+        } else {
+            None
+        };
+        let sig_mode = match outcome {
+            evo_storage::projection::FormalOutcome::CompleteBatch(_) => {
+                crate::formal_authority::FormalReportSignatureMode::CompleteBatch
+            }
+            evo_storage::projection::FormalOutcome::EarlyStopped => {
+                crate::formal_authority::FormalReportSignatureMode::EarlyStopped {
+                    prior_early_report_digest: None,
+                }
+            }
+            evo_storage::projection::FormalOutcome::Invalid => {
+                crate::formal_authority::FormalReportSignatureMode::Invalid
+            }
+        };
+        crate::formal_authority::record_formal_report_signature_and_projection_in_session(
+            &mut session,
+            ctx,
+            evidence_scope,
+            source_pair
+                .as_ref()
+                .map(|(ticket, control)| (ticket, control)),
+            &logical_id,
+            &report_digest,
+            evo_storage::projection::formal_verdict(outcome),
+            sig_mode,
+        )
+        .await?;
         if complete_batch {
             let candidate_digest = &candidate.original_read.historical_view().candidate_digest;
             let ticket_candidate_id = get_record::<ReadEvaluationTicket>(
