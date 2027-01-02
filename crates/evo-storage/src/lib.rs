@@ -6670,12 +6670,25 @@ impl Session {
         Ok(count.max(0) as u64)
     }
 
-    /// Read a bounded page without truncating the collection. Keep this Session
-    /// open and use the last rowid as the next cursor until an empty page.
-    /// Namespace and kind are always SQL predicates, including the first page.
-    pub async fn object_rows_page(
+    /// Distinct namespaces storing at least one object of `kind`, ordered
+    /// ascending (`plan2:AM-22`, `plan2:MT-12`).
+    pub async fn object_namespaces_by_kind(&mut self, kind: &str) -> Result<Vec<String>> {
+        sqlx::query_scalar(
+            "SELECT DISTINCT namespace FROM objects WHERE kind=? ORDER BY namespace ASC",
+        )
+        .bind(kind)
+        .fetch_all(&mut *self.tx)
+        .await
+        .map_err(internal)
+    }
+
+    /// Read a bounded page without truncating the collection for an explicit
+    /// namespace string. Keep this Session open and use the last rowid as the
+    /// next cursor until an empty page. Namespace and kind are always SQL
+    /// predicates, including the first page.
+    pub async fn object_rows_page_by_namespace(
         &mut self,
-        ctx: &Context,
+        namespace: &str,
         kind: &str,
         after_rowid: Option<i64>,
     ) -> Result<Vec<ObjectRowSnapshot>> {
@@ -6684,7 +6697,7 @@ impl Session {
              WHERE namespace=? AND kind=? AND (? IS NULL OR rowid>?)
              ORDER BY rowid LIMIT 64",
         )
-        .bind(ctx.namespace())
+        .bind(namespace)
         .bind(kind)
         .bind(after_rowid)
         .bind(after_rowid)
@@ -6701,6 +6714,19 @@ impl Session {
                 })
             })
             .collect()
+    }
+
+    /// Read a bounded page without truncating the collection. Keep this Session
+    /// open and use the last rowid as the next cursor until an empty page.
+    /// Namespace and kind are always SQL predicates, including the first page.
+    pub async fn object_rows_page(
+        &mut self,
+        ctx: &Context,
+        kind: &str,
+        after_rowid: Option<i64>,
+    ) -> Result<Vec<ObjectRowSnapshot>> {
+        self.object_rows_page_by_namespace(ctx.namespace(), kind, after_rowid)
+            .await
     }
 
     /// The physical identity and untouched body at one exact object key.
