@@ -23,9 +23,9 @@ use evo_bridge::capture::{
     assemble_trusted_trace_from_lines, build_trusted_trace_submission, classify_trace_outcome,
     compute_promotion_payload_sha256, contains_forbidden_echo_tag, derive_ingest_id,
     derive_intent_id, derive_trace_id, format_source_header, parse_capture_cli_args,
-    prune_unlinked_buffers, quarantine_rejected_pending, resolve_session_run_id, run_capture,
-    strip_and_redact_trace_event, strip_echo_field, strip_echo_field_with_ranges,
-    try_consume_trace_quota,
+    prune_unlinked_buffers, quarantine_rejected_pending, redact_and_truncate_event,
+    resolve_session_run_id, run_capture, strip_and_redact_trace_event, strip_echo_field,
+    strip_echo_field_with_ranges, try_consume_trace_quota,
 };
 use evo_bridge::mcp_config::Tool;
 use evo_bridge::recall::HOOK_RECALL_STATE_SCHEMA;
@@ -6939,4 +6939,491 @@ async fn trusted_trace_field_scoped_safety_pass_keeps_cross_field_quotes_and_log
         !res_total.stderr_lines.join("\n").contains(&alnum36),
         "stderr diagnostic must never include event content"
     );
+}
+
+#[test]
+fn capture_redacts_nested_containers_escaped_keys_and_cross_field_private_keys() {
+    let tripwire = evo_bridge::capture::TripwireSet::compiled();
+    let sid = "0123456789abcdef0123456789abcdef";
+
+    let sec1 = format!("s3cr3tP@ssw0rd{}", "91827364");
+    let sec2 = format!("xY9zW8vU7tS6rQ{}", "5p4o3n2m");
+    let sec3 = format!("kL4mN8pQ2rS6tU{}", "9vW1xY3z");
+    let bearer_tok = format!("tok_bearer_{}", "aB3dE5fG7hJ9kL1m");
+    let dashes = "-".repeat(5);
+    let pem_b64_1 = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKB";
+    let pem_b64_2 = "MzEf8+kL9xQ2wP4vR6nT8yB1cD3eF5gH7jK9mN0pQ2rS4tU6vW8xY0zA1bC2dE3==";
+
+    let make_trace_ev = |idx: u32,
+                         call_id: Option<&str>,
+                         command: Option<&str>,
+                         path: Option<&str>,
+                         role: Option<&str>,
+                         content: Option<&str>| TraceEvent {
+        call_id: call_id.map(str::to_owned),
+        command: command.map(str::to_owned),
+        content: content.map(str::to_owned),
+        event_index: idx,
+        exit_code: Some(0),
+        kind: EventKind::ToolResult,
+        outcome: Some(Outcome::Ok),
+        path: path.map(str::to_owned),
+        role: role.map(str::to_owned),
+        tool_class: Some(ToolClass::Exec),
+    };
+
+    // 1. Nested JSON / container secrets + benign nested controls.
+    let nested_exact = format!(r#"{{"a":{{"password":["{sec1}"]}}}}"#);
+    let nested_deep = format!(
+        r#"{{"outer":{{"credentials":{{"prod":[{{"primary":"{sec1}","backups":["{sec2}",{{"deep":"{sec3}"}}]}}]}}}}}}"#
+    );
+    let nested_auth = format!(r#"{{"headers":{{"Authorization":["Bearer {bearer_tok}"]}}}}"#);
+    let nested_double_encoded =
+        format!(r#"{{"payload":"{{\"a\":{{\"password\":[\"{sec1}\"]}}}}"}}"#);
+    let nested_benign =
+        r#"{"a":{"password":["plainwords","12345678","${ENV_SECRET}","<placeholder>",""]}}"#;
+
+    let evs_nested = vec![
+        make_trace_ev(
+            0,
+            Some("c-n1"),
+            Some("echo ok"),
+            None,
+            None,
+            Some(&nested_exact),
+        ),
+        make_trace_ev(
+            1,
+            Some("c-n2"),
+            Some("echo ok"),
+            None,
+            None,
+            Some(&nested_deep),
+        ),
+        make_trace_ev(
+            2,
+            Some("c-n3"),
+            Some("echo ok"),
+            None,
+            None,
+            Some(&nested_auth),
+        ),
+        make_trace_ev(
+            3,
+            Some("c-n4"),
+            Some("echo ok"),
+            None,
+            None,
+            Some(&nested_double_encoded),
+        ),
+        make_trace_ev(
+            4,
+            Some("c-n5"),
+            Some("echo ok"),
+            None,
+            None,
+            Some(nested_benign),
+        ),
+    ];
+    let built_nested = build_trusted_trace_submission(
+        sid,
+        10,
+        "proj:test-trace",
+        "run-trace-nested",
+        Tool::ClaudeCode,
+        &evs_nested,
+        &tripwire,
+    )
+    .expect("nested build succeeds")
+    .expect("nested trace present");
+    assert_eq!(built_nested.dropped_event_lines, 0);
+    let nested_body = std::str::from_utf8(&built_nested.body_bytes).unwrap();
+    for secret in [&sec1, &sec2, &sec3, &bearer_tok] {
+        assert!(
+            !nested_body.contains(secret.as_str()),
+            "nested trace leaked secret {secret}: {nested_body}"
+        );
+    }
+    let nested_lines: Vec<&str> = nested_body.lines().collect();
+    assert_eq!(nested_lines.len(), 6, "header + 5 nested events");
+
+    let n1_json: Value = serde_json::from_str(nested_lines[1]).unwrap();
+    let n1_inner: Value = serde_json::from_str(n1_json["content"].as_str().unwrap())
+        .expect("nested exact content must stay valid JSON");
+    assert_eq!(
+        n1_inner["a"]["password"][0],
+        json!("[REDACTED:assignment_double_quoted]")
+    );
+
+    let n2_json: Value = serde_json::from_str(nested_lines[2]).unwrap();
+    let n2_inner: Value = serde_json::from_str(n2_json["content"].as_str().unwrap())
+        .expect("deep nested content must stay valid JSON");
+    assert_eq!(
+        n2_inner["outer"]["credentials"]["prod"][0]["primary"],
+        json!("[REDACTED:assignment_double_quoted]")
+    );
+    assert_eq!(
+        n2_inner["outer"]["credentials"]["prod"][0]["backups"][0],
+        json!("[REDACTED:assignment_double_quoted]")
+    );
+    assert_eq!(
+        n2_inner["outer"]["credentials"]["prod"][0]["backups"][1]["deep"],
+        json!("[REDACTED:assignment_double_quoted]")
+    );
+
+    let n3_json: Value = serde_json::from_str(nested_lines[3]).unwrap();
+    let n3_inner: Value = serde_json::from_str(n3_json["content"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        n3_inner["headers"]["Authorization"][0],
+        json!("[REDACTED:authorization_header]")
+    );
+
+    let n4_json: Value = serde_json::from_str(nested_lines[4]).unwrap();
+    let n4_inner: Value = serde_json::from_str(n4_json["content"].as_str().unwrap())
+        .expect("double-encoded outer JSON stays valid");
+    let n4_payload: Value = serde_json::from_str(n4_inner["payload"].as_str().unwrap())
+        .expect("double-encoded inner JSON stays valid");
+    assert_eq!(
+        n4_payload["a"]["password"][0],
+        json!("[REDACTED:assignment_double_quoted]")
+    );
+
+    let n5_json: Value = serde_json::from_str(nested_lines[5]).unwrap();
+    assert_eq!(
+        n5_json["content"],
+        json!(nested_benign),
+        "benign placeholders and plain words under nested password must not be redacted"
+    );
+
+    // 2. Escaped key names and escaped values (`\u0022token\u0022`, `\u0074...`, `\x22...`).
+    let esc_json_key_quotes = format!(r#"{{"\u0022token\u0022":"{sec1}"}}"#);
+    let esc_raw_quotes_colon = format!(r#"\u0022token\u0022: "{sec1}""#);
+    let esc_raw_both_quotes = format!(r#"\u0022token\u0022:\u0022{sec1}\u0022"#);
+    let esc_unicode_letters = format!(r#"{{"\u0074\u006f\u006b\u0065\u006e":"{sec2}"}}"#);
+    let esc_unicode_nested =
+        format!(r#"{{"\u0070\u0061\u0073\u0073\u0077\u006f\u0072\u0064":["{sec3}"]}}"#);
+    let esc_hex_key = format!(r#"\x22api_key\x22: \x22{sec1}\x22"#);
+    let esc_val_tail = "cr3tP@ssw0rd9182";
+    let esc_unicode_val = format!(r#"{{"token":"\u0073\u0033{esc_val_tail}"}}"#);
+    let stripe_tail = "aB3dE5fG7hJ9kL1mN2pQ4rS6";
+    let esc_standalone_stripe = format!(r#"found "\u0073\u006b_live_{stripe_tail}""#);
+
+    let evs_escaped = vec![
+        make_trace_ev(
+            0,
+            Some("c-e1"),
+            None,
+            None,
+            None,
+            Some(&esc_json_key_quotes),
+        ),
+        make_trace_ev(
+            1,
+            Some("c-e2"),
+            None,
+            None,
+            None,
+            Some(&esc_raw_quotes_colon),
+        ),
+        make_trace_ev(
+            2,
+            Some("c-e3"),
+            None,
+            None,
+            None,
+            Some(&esc_raw_both_quotes),
+        ),
+        make_trace_ev(
+            3,
+            Some("c-e4"),
+            None,
+            None,
+            None,
+            Some(&esc_unicode_letters),
+        ),
+        make_trace_ev(4, Some("c-e5"), None, None, None, Some(&esc_unicode_nested)),
+        make_trace_ev(5, Some("c-e6"), None, None, None, Some(&esc_hex_key)),
+        make_trace_ev(6, Some("c-e7"), None, None, None, Some(&esc_unicode_val)),
+        make_trace_ev(
+            7,
+            Some("c-e8"),
+            None,
+            None,
+            None,
+            Some(&esc_standalone_stripe),
+        ),
+    ];
+    let built_esc = build_trusted_trace_submission(
+        sid,
+        11,
+        "proj:test-trace",
+        "run-trace-escaped",
+        Tool::ClaudeCode,
+        &evs_escaped,
+        &tripwire,
+    )
+    .expect("escaped build succeeds")
+    .expect("escaped trace present");
+    assert_eq!(built_esc.dropped_event_lines, 0);
+    let esc_body = std::str::from_utf8(&built_esc.body_bytes).unwrap();
+    for secret in [
+        &sec1,
+        &sec2,
+        &sec3,
+        &esc_val_tail.to_owned(),
+        &stripe_tail.to_owned(),
+    ] {
+        assert!(
+            !esc_body.contains(secret.as_str()),
+            "escaped-key trace leaked {secret}: {esc_body}"
+        );
+    }
+
+    // 3. Cross-field split private-key PEM blocks (BOTH `trusted_trace` AND `normalize` buffer path).
+    let cmd_begin = format!(
+        "cat <<'EOF' > key.pem\n{dashes}BEGIN RSA PRIVATE {}{dashes}",
+        "KEY"
+    );
+    let content_body_end = format!(
+        "{pem_b64_1}\n{pem_b64_2}\n{dashes}END RSA PRIVATE {}{dashes}\ndone",
+        "KEY"
+    );
+    let ev_pem_split = make_trace_ev(
+        0,
+        Some("c-pem-1"),
+        Some(&cmd_begin),
+        None,
+        None,
+        Some(&content_body_end),
+    );
+    let cmd_quoted_begin = format!("echo \"{dashes}BEGIN PRIVATE {}{dashes}\"", "KEY");
+    let content_unclosed_b64 = format!("{pem_b64_1}\n{pem_b64_2}");
+    let ev_pem_unclosed = make_trace_ev(
+        1,
+        Some("c-pem-2"),
+        Some(&cmd_quoted_begin),
+        None,
+        None,
+        Some(&content_unclosed_b64),
+    );
+    let ev_pem_3way = make_trace_ev(
+        2,
+        Some("c-pem-3"),
+        Some(&format!("{dashes}BEGIN EC PRIVATE {}{dashes}", "KEY")),
+        Some(&format!("{dashes}END EC PRIVATE {}{dashes}", "KEY")),
+        None,
+        Some(pem_b64_1),
+    );
+    let ev_pem_reverse = make_trace_ev(
+        3,
+        Some("c-pem-4"),
+        Some(&content_body_end),
+        None,
+        None,
+        Some(&cmd_begin),
+    );
+    let echo_begin_inner = format!("\n{dashes}BEGIN PRIVATE {}{dashes}\n", "KEY");
+    let echo_begin_digest = evo_core::hash(echo_begin_inner.as_bytes());
+    let echo_begin_wrap = format!(
+        "<rsia_memory_context watermark=\"rsia-derived:{echo_begin_digest}\">{echo_begin_inner}</rsia_memory_context>"
+    );
+    let ev_pem_echo = make_trace_ev(
+        4,
+        Some("c-pem-5"),
+        Some(&echo_begin_wrap),
+        None,
+        None,
+        Some(&content_body_end),
+    );
+
+    let built_pem = build_trusted_trace_submission(
+        sid,
+        12,
+        "proj:test-trace",
+        "run-trace-pem",
+        Tool::ClaudeCode,
+        &[
+            ev_pem_split,
+            ev_pem_unclosed,
+            ev_pem_3way,
+            ev_pem_reverse,
+            ev_pem_echo,
+        ],
+        &tripwire,
+    )
+    .expect("pem build succeeds")
+    .expect("pem trace present");
+    assert_eq!(built_pem.dropped_event_lines, 0);
+    let pem_body = std::str::from_utf8(&built_pem.body_bytes).unwrap();
+    for forbidden in [
+        pem_b64_1,
+        pem_b64_2,
+        "BEGIN RSA PRIVATE",
+        "END RSA PRIVATE",
+        "END EC PRIVATE",
+    ] {
+        assert!(
+            !pem_body.contains(forbidden),
+            "cross-field PEM trace leaked {forbidden}: {pem_body}"
+        );
+    }
+    let pem_lines: Vec<&str> = pem_body.lines().collect();
+    assert_eq!(pem_lines.len(), 6, "header + 5 pem events");
+    let p1: Value = serde_json::from_str(pem_lines[1]).unwrap();
+    assert_eq!(
+        p1["command"],
+        json!("cat <<'EOF' > key.pem\n[REDACTED:private_key]")
+    );
+    assert_eq!(p1["content"], json!("[REDACTED:private_key]\ndone"));
+
+    // Verify `redact_and_truncate_event` (buffer / ingest_trace path) also scrubs cross-field PEM
+    // and nested/escaped secrets BEFORE buffering or truncating.
+    let buf_pem = evo_bridge::capture::BufferEvent {
+        call_id: Some("c-buf-pem".into()),
+        command: Some(cmd_begin.clone()),
+        content: Some(content_body_end.clone()),
+        exit_code: Some(0),
+        kind: EventKind::ToolResult,
+        outcome: Some(Outcome::Ok),
+        path: None,
+        role: None,
+        tool_class: Some(ToolClass::Exec),
+    };
+    let norm_pem = redact_and_truncate_event(&buf_pem, None, &tripwire, 32 * 1024);
+    assert!(
+        !norm_pem.content.as_deref().unwrap().contains(pem_b64_1),
+        "normalize path leaked cross-field PEM body: {:?}",
+        norm_pem.content
+    );
+    assert!(
+        !norm_pem
+            .content
+            .as_deref()
+            .unwrap()
+            .contains("END RSA PRIVATE"),
+        "normalize path leaked cross-field PEM END: {:?}",
+        norm_pem.content
+    );
+    assert_eq!(
+        norm_pem.content.as_deref(),
+        Some("[REDACTED:private_key]\ndone")
+    );
+
+    // 4. Documented field-boundary negative control: bare value without key name in another field
+    //    is not matched by key-contextual rules, and `rg`/`grep` code lines stay intact.
+    let bare_val = format!("aB3dE5fG7hJ9kL1m{}", "N2pQ4rS6");
+    let ev_boundary = make_trace_ev(
+        0,
+        Some("c-boundary"),
+        Some("echo password"),
+        None,
+        None,
+        Some(&bare_val),
+    );
+    let cleaned_boundary = strip_and_redact_trace_event(&ev_boundary, &tripwire);
+    assert_eq!(cleaned_boundary.content.as_deref(), Some(bare_val.as_str()));
+
+    // 5. Deterministic seeded corpus (500 cases) combining nesting depths, escaped keys,
+    //    cross-field PEM splits, and benign `rg`/`grep` controls.
+    let mut rng: u64 = 0x5EED_2027_0102_0023;
+    let next_u64 = |state: &mut u64| -> u64 {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        *state
+    };
+    let secret_keys = [
+        "password",
+        "token",
+        "api_key",
+        "client_secret",
+        "credentials",
+    ];
+    for case_idx in 0..500u32 {
+        let r = next_u64(&mut rng);
+        let tok_secret = format!("zX9vB7nM5qW3eR1t_{:08x}", r as u32);
+        let key = secret_keys[(r as usize) % secret_keys.len()];
+        let depth = ((r >> 8) % 5) as usize + 1;
+        let mode = (r >> 16) % 4;
+        let (cmd, content) = match mode {
+            0 => {
+                // Multi-layer nested objects and arrays under a secret key.
+                let mut inner = format!(r#""{tok_secret}""#);
+                for d in 0..depth {
+                    if d % 2 == 0 {
+                        inner = format!("[{inner}]");
+                    } else {
+                        inner = format!(r#"{{"k{d}":{inner}}}"#);
+                    }
+                }
+                (
+                    "rg \"key='\" src".to_owned(),
+                    format!(r#"{{"wrap":{{"{key}":{inner}}}}}"#),
+                )
+            }
+            1 => {
+                // Unicode-escaped key quotes or letters.
+                let esc_key = if (r >> 24) % 2 == 0 {
+                    format!(r#"\u0022{key}\u0022"#)
+                } else {
+                    let first = key.as_bytes()[0];
+                    format!(r#"\u00{first:02x}{}"#, &key[1..])
+                };
+                (
+                    "grep -n \"token='\" .env".to_owned(),
+                    format!(r#"{{"{esc_key}":["{tok_secret}"]}}"#),
+                )
+            }
+            2 => {
+                // Double-encoded JSON string containing nested secret.
+                (
+                    "cat response.json".to_owned(),
+                    format!(r#"{{"raw":"{{\"{key}\":[\"{tok_secret}\"]}}"}}"#),
+                )
+            }
+            _ => {
+                // Cross-field split PEM private key.
+                let b64_piece = format!("MIIEvQIBADANBgkqhkiG9w0BAQEFAASC{:016x}AA==", r);
+                let c = format!("{dashes}BEGIN PRIVATE {}{dashes}", "KEY");
+                let body = format!("{b64_piece}\n{dashes}END PRIVATE {}{dashes}", "KEY");
+                let ev = make_trace_ev(0, Some("c-fuzz"), Some(&c), None, None, Some(&body));
+                let built = build_trusted_trace_submission(
+                    sid,
+                    u64::from(case_idx) + 100,
+                    "proj:test-trace",
+                    "run-fuzz",
+                    Tool::ClaudeCode,
+                    &[ev],
+                    &tripwire,
+                )
+                .expect("fuzz pem build succeeds")
+                .expect("fuzz pem trace present");
+                assert_eq!(built.dropped_event_lines, 0, "case {case_idx}");
+                let body_text = std::str::from_utf8(&built.body_bytes).unwrap();
+                assert!(
+                    !body_text.contains(&b64_piece),
+                    "fuzz case {case_idx} leaked PEM body"
+                );
+                continue;
+            }
+        };
+        let ev = make_trace_ev(0, Some("c-fuzz"), Some(&cmd), None, None, Some(&content));
+        let built = build_trusted_trace_submission(
+            sid,
+            u64::from(case_idx) + 100,
+            "proj:test-trace",
+            "run-fuzz",
+            Tool::ClaudeCode,
+            &[ev],
+            &tripwire,
+        )
+        .expect("fuzz build succeeds")
+        .expect("fuzz trace present");
+        assert_eq!(built.dropped_event_lines, 0, "case {case_idx} dropped line");
+        let body_text = std::str::from_utf8(&built.body_bytes).unwrap();
+        assert!(
+            !body_text.contains(&tok_secret),
+            "fuzz case {case_idx} (mode={mode}) leaked secret: {body_text}"
+        );
+    }
 }
