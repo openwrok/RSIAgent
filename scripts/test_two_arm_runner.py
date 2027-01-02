@@ -4211,10 +4211,30 @@ class RunnerHardStopInterlockAndNoResumeTests(unittest.TestCase):
                     st = os.stat(buf.value.decode("utf-8"))
                     return int(st.st_dev), int(st.st_ino)
 
+                _MAC_ALLOWED_MAGICS = (
+                    b"\x7fELF",
+                    b"\xcf\xfa\xed\xfe",
+                    b"\xfe\xed\xfa\xcf",
+                    b"\xce\xfa\xed\xfe",
+                    b"\xca\xfe\xba\xbe",
+                )
+
+                def _mac_verify_exec_header(fd: int) -> None:
+                    magic = os.pread(fd, 4, 0)
+                    if magic not in _MAC_ALLOWED_MAGICS:
+                        raise rb.PaidKernelIdentityError(f"not native binary: {magic!r}")
+
+                def _mac_verify_sock_owner(pid: int, port: int, **_kw: Any) -> None:
+                    os.kill(int(pid), 0)
+                    if not (1 <= int(port) <= 65535):
+                        raise rb.PaidKernelIdentityError("invalid port")
+
                 with (
                     mock.patch.object(sys, "platform", "linux"),
                     mock.patch.object(rb, "_spawn_from_exec_fd", _mac_spawn),
                     mock.patch.object(rb, "_stat_proc_pid_exe", _mac_stat_exe),
+                    mock.patch.object(rb, "_verify_elf_executable_header", _mac_verify_exec_header),
+                    mock.patch.object(rb, "_verify_listening_socket_owned_by_pid", _mac_verify_sock_owner),
                 ):
                     yield
 

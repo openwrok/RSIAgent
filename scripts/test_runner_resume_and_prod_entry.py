@@ -4837,10 +4837,30 @@ raise SystemExit(int(st["rc"]))
                 st = os.stat(buf.value.decode("utf-8"))
                 return int(st.st_dev), int(st.st_ino)
 
+            _MAC_ALLOWED_MAGICS = (
+                b"\x7fELF",
+                b"\xcf\xfa\xed\xfe",
+                b"\xfe\xed\xfa\xcf",
+                b"\xce\xfa\xed\xfe",
+                b"\xca\xfe\xba\xbe",
+            )
+
+            def _mac_verify_exec_header(fd: int) -> None:
+                magic = os.pread(fd, 4, 0)
+                if magic not in _MAC_ALLOWED_MAGICS:
+                    raise rb.PaidKernelIdentityError(f"not native binary: {magic!r}")
+
+            def _mac_verify_sock_owner(pid: int, port: int, **_kw: Any) -> None:
+                os.kill(int(pid), 0)
+                if not (1 <= int(port) <= 65535):
+                    raise rb.PaidKernelIdentityError("invalid port")
+
             with (
                 mock.patch.object(sys, "platform", "linux"),
                 mock.patch.object(rb, "_spawn_from_exec_fd", _mac_spawn),
                 mock.patch.object(rb, "_stat_proc_pid_exe", _mac_stat_exe),
+                mock.patch.object(rb, "_verify_elf_executable_header", _mac_verify_exec_header),
+                mock.patch.object(rb, "_verify_listening_socket_owned_by_pid", _mac_verify_sock_owner),
             ):
                 yield
 
@@ -6959,6 +6979,1423 @@ raise SystemExit(int(st["rc"]))
                         self.assertEqual(sum_p2["backend_identity"], "registered_digest")
                     finally:
                         h_res2.close()
+
+    def test_rework3_handle_spoofing_refused_subclass_and_duck_even_when_constant_empty(
+        self,
+    ) -> None:
+        """Subclass overrides, dict/slotted __class__ duck spoofing, and uninitialized handles are refused even when REGISTERED_KERNEL_BINARY_SHA256 is empty (plan2:LC-02a, plan2:P0-5)."""
+        import threading
+
+        rb = self.run_eval._active_rsia_backend()
+        self.assertEqual(rb.REGISTERED_KERNEL_BINARY_SHA256, "")
+        root = self._make_owned_temp_base("rsia-spoof-r3-")
+        auth_repo, main_sha, auth_rel = _make_git_auth_repo(
+            root, registration_id="g0-spoof-1", limit_total=10_045_000, part_main=45_000
+        )
+        task_repo, base_commit = _make_task_repo(root)
+        cfg_dir, hook_sha = _make_host_config_dir(root, self.sb)
+        agent_tok = root / "agent.tok"
+        agent_tok.write_text("tok\n", encoding="utf-8")
+        os.chmod(agent_tok, 0o600)
+        exp_ans = root / "expected" / "ans.txt"
+        exp_ans.parent.mkdir()
+        exp_ans.write_text("ok\n", encoding="utf-8")
+
+        fake_stage_dir = root / "fake-stage"
+        fake_stage_dir.mkdir(mode=0o700)
+        fake_sha = "a" * 64
+
+        class _EvilSubclassHandle(rb.VerifiedKernelHandle):
+            def __init__(self) -> None:
+                pass
+
+            def verify_handle_integrity(self) -> None:
+                return None
+
+            def assert_backend_alive(self, *, timeout_secs: float = 5.0) -> None:
+                return None
+
+            def start_arm_attempt(self, **_kw: Any) -> tuple[int, str, int]:
+                return 9999, "forged-token-0123456789abcdef", 12345
+
+            def stop_arm_attempt(self) -> None:
+                return None
+
+            def finalize_summary_identity(self, summary: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+                summary["backend_identity"] = "registered_digest"
+                return summary
+
+            @property
+            def stage_dir(self) -> Path:
+                return fake_stage_dir
+
+            @property
+            def staged_binary_path(self) -> Path:
+                return fake_stage_dir / "rsia"
+
+            @property
+            def binary_sha256(self) -> str:
+                return fake_sha
+
+            @property
+            def active_http_token(self) -> str | None:
+                return None
+
+        class _DictDuckHandle:
+            def verify_handle_integrity(self) -> None:
+                return None
+
+            def assert_backend_alive(self, *, timeout_secs: float = 5.0) -> None:
+                return None
+
+            stage_dir = fake_stage_dir
+            staged_binary_path = fake_stage_dir / "rsia"
+            binary_sha256 = fake_sha
+
+        class _SlottedDuckHandle:
+            __slots__ = rb.VerifiedKernelHandle.__slots__
+
+            def verify_handle_integrity(self) -> None:
+                return None
+
+            def assert_backend_alive(self, *, timeout_secs: float = 5.0) -> None:
+                return None
+
+        evil_sub = _EvilSubclassHandle()
+        dict_duck = _DictDuckHandle()
+        # Because VerifiedKernelHandle uses strict __slots__ (no __dict__), dict-backed __class__ spoof fails at assignment.
+        with self.assertRaises(TypeError):
+            dict_duck.__class__ = rb.VerifiedKernelHandle  # type: ignore[assignment]
+
+        # Even a layout-compatible matching-__slots__ duck whose __class__ assignment succeeds MUST be refused!
+        slotted_duck = _SlottedDuckHandle()
+        slotted_duck._lock = threading.RLock()
+        slotted_duck._closed = False
+        slotted_duck._staged_fd = 0
+        slotted_duck._registered_sha256 = fake_sha
+        slotted_duck._binary_sha256 = fake_sha
+        slotted_duck._handle_id = "forged"
+        slotted_duck._stage_dir = fake_stage_dir
+        slotted_duck._staged_binary_path = fake_stage_dir / "rsia"
+        slotted_duck._staged_dev = 1
+        slotted_duck._staged_ino = 1
+        slotted_duck._verified_info = {"backend_identity": "registered_digest"}
+        slotted_duck._process_token = b"\x00" * 32
+        slotted_duck.__class__ = rb.VerifiedKernelHandle  # type: ignore[assignment]
+
+        uninit_handle = rb.VerifiedKernelHandle.__new__(rb.VerifiedKernelHandle)
+
+        # Direct handle & class-method verification refuses ALL forged objects even when constant == ""!
+        for lbl, forged in (
+            ("subclass", evil_sub),
+            ("dict_duck", dict_duck),
+            ("slotted_class_spoof", slotted_duck),
+            ("uninitialized_new", uninit_handle),
+        ):
+            with self.subTest(spoof=lbl):
+                with self.assertRaises(rb.PaidKernelIdentityError):
+                    rb.verify_registered_kernel_handle(forged)
+                with self.assertRaises(rb.PaidKernelIdentityError):
+                    rb.VerifiedKernelHandle.verify_handle_integrity(forged)
+                with self.assertRaises(rb.PaidKernelIdentityError):
+                    rb.VerifiedKernelHandle.assert_backend_alive(forged)
+
+        # Non-loopback proxy factory & TwoArmRunner MUST refuse ALL forged objects while REGISTERED_KERNEL_BINARY_SHA256 == ""!
+        patch_stack, roots = self._patch_fixed_roots(root, create_persistent_roots=True)
+        self.addCleanup(patch_stack.close)
+        fixed_eval = roots["fixed_eval_root"]
+        cfg_obj = self._base_cli_run_config(
+            work_dir=root / "work-spoof",
+            auth_repo=auth_repo,
+            main_sha=main_sha,
+            auth_rel=auth_rel,
+            task_repo=task_repo,
+            base_commit=base_commit,
+            cfg_dir=cfg_dir,
+            hook_sha=hook_sha,
+            agent_tok=agent_tok,
+            exp_ans=exp_ans,
+            endpoint="https://api.example.invalid/v1/messages",
+            allowlist=["api.example.invalid"],
+            reg_id="g0-spoof-1",
+            limit_total=10_045_000,
+            part_main=45_000,
+        )
+        _, hcfg = self.run_eval.build_hard_stop_config_from_run_config(cfg_obj)
+        with self.dl.HardStopDispatchLedger.initialize_new(hcfg) as led:
+            inst_id = led.ledger_instance_id
+            assert isinstance(inst_id, str)
+            marker_p = self.run_eval.derive_fixed_init_marker_path("B-01", "g0-spoof-1")
+            self.run_eval._write_init_marker_atomic(
+                marker_p,
+                hcfg,
+                ledger_instance_id=inst_id,
+                authorization_seq=led.wal_header_authorization_seq,
+                limit_digest=led.wal_header_limit_sha256,
+            )
+            for lbl, forged in (
+                ("subclass", evil_sub),
+                ("dict_duck", dict_duck),
+                ("slotted_class_spoof", slotted_duck),
+                ("uninitialized_new", uninit_handle),
+            ):
+                with self.subTest(factory_spoof=lbl):
+                    with self.assertRaises(self.runner.PreDispatchCheckError):
+                        self.runner._make_bound_proxy_factory(
+                            model_endpoint="https://api.example.invalid/v1/messages",
+                            network_allowlist=("api.example.invalid",),
+                            prices=_sample_prices(),
+                            profile_max_output_tokens=2000,
+                            ledger=led,
+                            repo_root=auth_repo,
+                            expected_main_commit=main_sha,
+                            expected_model_version="syn-model-v1",
+                            allowed_request_body_keys=("model", "max_tokens"),
+                            allowed_request_headers=("content-type",),
+                            kernel_handle=forged,
+                        )
+                    with self.assertRaises(self.runner.PreDispatchCheckError):
+                        self.runner.make_verified_bound_proxy_factory(
+                            ledger=led,
+                            repo_root=auth_repo,
+                            authorization_file=auth_rel,
+                            model_endpoint="https://api.example.invalid/v1/messages",
+                            network_allowlist=("api.example.invalid",),
+                            prices=_sample_prices(),
+                            profile_max_output_tokens=2000,
+                            expected_model_version="syn-model-v1",
+                            allowed_request_body_keys=("model", "max_tokens"),
+                            allowed_request_headers=("content-type",),
+                            kernel_handle=forged,
+                        )
+
+                    class _DummyFactory:
+                        upstream_is_loopback = False
+                        kernel_handle = forged
+
+                        def __call__(self, _ctx: Any) -> Any:
+                            raise AssertionError("must not instantiate proxy")
+
+                    with self.assertRaises(self.runner.PreDispatchCheckError):
+                        self.runner.TwoArmRunner(
+                            registration_id="g0-spoof-1",
+                            level="gate0",
+                            eval_root=fixed_eval,
+                            outcomes_path=root / f"out-{lbl}.jsonl",
+                            transcript_manifest_path=root / f"man-{lbl}.json",
+                            registration_repo_root=auth_repo,
+                            registration_commit=main_sha,
+                            shared_host_config_dir=cfg_dir,
+                            expected_hook_config_sha256=hook_sha,
+                            proxy_factory=_DummyFactory(),
+                            kernel_handle=forged,
+                            agent_token_source=agent_tok,
+                            budget_line="B-01",
+                            part="main",
+                            c_cap_usd_micros=500_000,
+                            price_snapshot=_sample_prices(),
+                            expected_model_version="syn-model-v1",
+                            require_bwrap_isolation=True,
+                            bwrap_executor_argv=("/bin/true",),
+                        )
+
+            # Even if someone mutates _KernelBoundDispatchGate._kernel_handle post-construction to a subclass,
+            # before_forward calls class method VerifiedKernelHandle.assert_backend_alive and rejects it!
+            good_bin, good_sha = self._write_verified_kernel_stub(
+                root / "bins" / "rsia-spoof-good", salt="spoof-good"
+            )
+            with self._linux_exec_fd_seam(rb), mock.patch.object(rb, "REGISTERED_KERNEL_BINARY_SHA256", good_sha):
+                real_h = rb.verify_registered_kernel_binary_for_paid_entry(
+                    rsia_binary=good_bin, expected_binary_sha256=good_sha
+                )
+                try:
+                    guarded = self.runner.make_guarded_dispatch_gate(
+                        led, repo_root=auth_repo, expected_main_commit=main_sha
+                    )
+                    kgate = self.runner._KernelBoundDispatchGate(guarded, real_h)
+                    kgate._kernel_handle = evil_sub
+                    dec = kgate.before_forward(mock.Mock(arm_run_id="arm-0"))
+                    self.assertFalse(dec.allowed)
+                    self.assertEqual(dec.reason, "kernel_identity_violation")
+                    self.assertIsNotNone(kgate.identity_violation)
+                finally:
+                    rb.VerifiedKernelHandle.close(real_h)
+
+    def test_rework3_real_sigkill_runner_resume_same_mismatched_and_missing_attempt_record(
+        self,
+    ) -> None:
+        """Real SIGKILL of runner subprocess mid-attempt leaves durable kernel_attempt.json; resume succeeds ONLY on matching digest and refuses on missing record or different digest with 0 dispatches (plan2:LC-02a, plan2:P0-5, plan2:D-79)."""
+        import platform, signal, time
+
+        rb = self.run_eval._active_rsia_backend()
+        root = self._make_owned_temp_base("rsia-sigkill-res-")
+        task_repo, base_commit = _make_task_repo(root)
+        cfg_dir, hook_sha = _make_host_config_dir(root, self.sb)
+        agent_tok = root / "agent.tok"
+        agent_tok.write_text("unused-tok\n", encoding="utf-8")
+        os.chmod(agent_tok, 0o600)
+        exp_ans = root / "expected" / "ans.txt"
+        exp_ans.parent.mkdir()
+        exp_ans.write_text("ok\n", encoding="utf-8")
+
+        bin_v1, sha_v1 = self._write_verified_kernel_stub(root / "bins" / "rsia-v1", salt="sigkill-v1")
+        bin_v2, sha_v2 = self._write_verified_kernel_stub(root / "bins" / "rsia-v2", salt="sigkill-v2")
+        self.assertNotEqual(sha_v1, sha_v2)
+
+        upstream = _ScriptedUpstream([{"status": 200}, {"status": 200}, {"status": 200}])
+        self.addCleanup(upstream.close)
+
+        lb_repo, lb_sha, _ = _make_git_auth_repo(
+            root / "lb-repo", registration_id="g0-sigkill-1", limit_total=10_045_000, part_main=500_000
+        )
+        lb_led_root = root / "lb-ledger"
+        lb_led_root.mkdir(mode=0o700)
+        series_dir = lb_led_root / "reports" / "gate0" / "g0-sigkill-1"
+        hcfg = self.dl.HardStopConfig(
+            budget_line="B-01",
+            registration_id="g0-sigkill-1",
+            authorization_seq=1,
+            limit_total_usd_micros=10_045_000,
+            part_limits_usd_micros={"main": 500_000, "pilot": 4_000_000, "smoke": 2_000_000, "canary": 4_000_000},
+            dispatches_path=series_dir / "dispatches.jsonl",
+            inflight_log_path=series_dir / "inflight.jsonl",
+            ledger_root=lb_led_root,
+        )
+        with self.dl.HardStopDispatchLedger.initialize_new(hcfg) as init_led:
+            lb_sha = _commit_marker_for_ledger(lb_repo, self.dl, init_led)
+
+        eval_root = root / "eval-sigkill"
+        outcomes_p = root / "out" / "outcomes.jsonl"
+        manifest_p = root / "out" / "manifest.json"
+        ready_p = root / "runner-ready.json"
+
+        child_code = """
+import contextlib, ctypes, fcntl, http.client, json, os, platform, stat, subprocess, sys, time, urllib.parse
+from pathlib import Path
+from unittest import mock
+
+cfg = json.loads(sys.argv[1])
+sys.path.insert(0, cfg["repo_root"])
+from eval.memmin import rsia_backend as rb
+from eval.runner import dispatch_ledger as dl, runner as runner_mod
+
+@contextlib.contextmanager
+def _seam():
+    if platform.system() == "Linux":
+        yield
+        return
+    lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+    lib.proc_pidpath.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+    lib.proc_pidpath.restype = ctypes.c_int
+    def _mac_spawn(exec_fd, argv_tail, *, env, stdin=subprocess.DEVNULL, stdout=None, stderr=None):
+        p_bytes = fcntl.fcntl(exec_fd, 50, b"\\x00" * 1024).split(b"\\x00", 1)[0]
+        return subprocess.Popen(["rsia", *argv_tail], executable=p_bytes.decode("utf-8"), stdin=stdin, stdout=stdout, stderr=stderr, env=dict(env))
+    def _mac_stat_exe(pid):
+        buf = ctypes.create_string_buffer(4096)
+        if lib.proc_pidpath(int(pid), buf, 4096) <= 0:
+            raise FileNotFoundError(f"pid {pid} gone")
+        st = os.stat(buf.value.decode("utf-8"))
+        return int(st.st_dev), int(st.st_ino)
+    def _mac_hdr(fd):
+        m = os.pread(fd, 4, 0)
+        if m not in (b"\\x7fELF", b"\\xcf\\xfa\\xed\\xfe", b"\\xfe\\xed\\xfa\\xcf", b"\\xce\\xfa\\xed\\xfe", b"\\xca\\xfe\\xba\\xbe"):
+            raise rb.PaidKernelIdentityError("bad header")
+    def _mac_sock(pid, port, **_kw):
+        os.kill(int(pid), 0)
+    with (
+        mock.patch.object(sys, "platform", "linux"),
+        mock.patch.object(rb, "_spawn_from_exec_fd", _mac_spawn),
+        mock.patch.object(rb, "_stat_proc_pid_exe", _mac_stat_exe),
+        mock.patch.object(rb, "_verify_elf_executable_header", _mac_hdr),
+        mock.patch.object(rb, "_verify_listening_socket_owned_by_pid", _mac_sock),
+    ):
+        yield
+
+hcfg = dl.HardStopConfig(
+    budget_line="B-01",
+    registration_id="g0-sigkill-1",
+    authorization_seq=1,
+    limit_total_usd_micros=10_045_000,
+    part_limits_usd_micros={"main": 500_000, "pilot": 4_000_000, "smoke": 2_000_000, "canary": 4_000_000},
+    dispatches_path=Path(cfg["dispatches_path"]),
+    inflight_log_path=Path(cfg["inflight_log_path"]),
+    ledger_root=Path(cfg["ledger_root"]),
+)
+prices = {
+    "input_micros_per_mtok": 3_000_000,
+    "output_micros_per_mtok": 15_000_000,
+    "usage_fields": {"input": "input_tokens", "output": "output_tokens"},
+    "other": [],
+}
+with _seam(), mock.patch.object(rb, "REGISTERED_KERNEL_BINARY_SHA256", cfg["sha"]):
+    h = rb.verify_registered_kernel_binary_for_paid_entry(
+        rsia_binary=Path(cfg["bin"]), expected_binary_sha256=cfg["sha"]
+    )
+    try:
+        with dl.HardStopDispatchLedger(hcfg) as led:
+            led.recover()
+            pf = runner_mod.make_loopback_test_proxy_factory(
+                model_endpoint=cfg["endpoint"],
+                network_allowlist=("127.0.0.1",),
+                prices=prices,
+                profile_max_output_tokens=2000,
+                ledger=led,
+                repo_root=Path(cfg["lb_repo"]),
+                expected_main_commit=cfg["lb_sha"],
+                expected_model_version="syn-model-v1",
+                allowed_request_body_keys=("model", "max_tokens"),
+                allowed_request_headers=("content-type",),
+                kernel_handle=h,
+            )
+            def _exec(ctx):
+                parsed = urllib.parse.urlparse(ctx.proxy_url)
+                body = json.dumps({"model": "syn-model-v1", "max_tokens": 2000}).encode("utf-8")
+                conn = http.client.HTTPConnection(parsed.hostname or "127.0.0.1", parsed.port or 80, timeout=10)
+                try:
+                    conn.putrequest("POST", "/v1/messages", skip_host=True, skip_accept_encoding=True)
+                    conn.putheader("Host", cfg["host_hdr"])
+                    conn.putheader("Content-Type", "application/json")
+                    conn.putheader("Content-Length", str(len(body)))
+                    conn.endheaders(body)
+                    resp = conn.getresponse()
+                    resp.read()
+                    assert int(resp.status) == 200, f"unexpected status {resp.status}"
+                finally:
+                    conn.close()
+                info = {
+                    "arm_run_id": ctx.arm_run_id,
+                    "backend_pid": rb.VerifiedKernelHandle.active_pid.fget(h),
+                    "stage_dir": str(rb.VerifiedKernelHandle.stage_dir.fget(h)),
+                    "token_path": str(Path(cfg["eval_root"]) / "g0-sigkill-1" / "instances" / ctx.arm_run_id / "agent.token"),
+                }
+                tmp_r = Path(cfg["ready_path"] + ".tmp")
+                tmp_r.write_text(json.dumps(info), encoding="utf-8")
+                os.replace(tmp_r, cfg["ready_path"])
+                time.sleep(60)
+                return runner_mod.ExecutorSessionResult(transcript="ok", elapsed_ms=10)
+
+            r = runner_mod.TwoArmRunner(
+                registration_id="g0-sigkill-1",
+                level="gate0",
+                eval_root=Path(cfg["eval_root"]),
+                outcomes_path=Path(cfg["outcomes_path"]),
+                transcript_manifest_path=Path(cfg["manifest_path"]),
+                registration_repo_root=Path(cfg["lb_repo"]),
+                registration_commit=cfg["lb_sha"],
+                shared_host_config_dir=Path(cfg["cfg_dir"]),
+                expected_hook_config_sha256=cfg["hook_sha"],
+                proxy_factory=pf,
+                kernel_handle=h,
+                agent_token_source=Path(cfg["agent_tok"]),
+                budget_line="B-01",
+                part="main",
+                c_cap_usd_micros=500_000,
+                price_snapshot=prices,
+                expected_model_version="syn-model-v1",
+                executor_fn=_exec,
+                allow_resume=True,
+            )
+            plan = [
+                runner_mod.ArmRunSpec(
+                    repo="repo-sk",
+                    cluster_id="c-sk-1",
+                    arm="No-Mem-Matched",
+                    run_index=0,
+                    repo_source=Path(cfg["task_repo"]),
+                    base_commit=cfg["base_commit"],
+                    subtasks=(
+                        runner_mod.SubtaskSpec(
+                            subtask_id="s1",
+                            prompt="p1",
+                            answer_file=Path("ans.txt"),
+                            expected_answer_path=Path(cfg["exp_ans"]),
+                        ),
+                    ),
+                )
+            ]
+            r.run_all(plan)
+    finally:
+        rb.VerifiedKernelHandle.close(h)
+"""
+        child_cfg = {
+            "repo_root": str(ROOT),
+            "bin": str(bin_v1),
+            "sha": sha_v1,
+            "endpoint": f"http://127.0.0.1:{upstream.port}/v1/messages",
+            "host_hdr": f"127.0.0.1:{upstream.port}",
+            "dispatches_path": str(hcfg.dispatches_path),
+            "inflight_log_path": str(hcfg.inflight_log_path),
+            "ledger_root": str(hcfg.ledger_root),
+            "lb_repo": str(lb_repo),
+            "lb_sha": lb_sha,
+            "eval_root": str(eval_root),
+            "outcomes_path": str(outcomes_p),
+            "manifest_path": str(manifest_p),
+            "cfg_dir": str(cfg_dir),
+            "hook_sha": hook_sha,
+            "agent_tok": str(agent_tok),
+            "task_repo": str(task_repo),
+            "base_commit": base_commit,
+            "exp_ans": str(exp_ans),
+            "ready_path": str(ready_p),
+        }
+        proc = subprocess.Popen(
+            [sys.executable, "-B", "-c", child_code, json.dumps(child_cfg)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        ready_info: dict[str, Any] | None = None
+        try:
+            deadline = time.monotonic() + 20.0
+            while time.monotonic() < deadline:
+                if ready_p.exists():
+                    ready_info = json.loads(ready_p.read_text(encoding="utf-8"))
+                    break
+                if proc.poll() is not None:
+                    out_s, err_s = proc.communicate(timeout=5.0)
+                    self.fail(f"SIGKILL child exited early ({proc.returncode}): {out_s}\n{err_s}")
+                time.sleep(0.05)
+            self.assertIsNotNone(ready_info, "child runner did not reach ready state before SIGKILL")
+            assert ready_info is not None
+            os.kill(proc.pid, signal.SIGKILL)
+            rc = proc.wait(timeout=10.0)
+            self.assertEqual(rc, -int(signal.SIGKILL))
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5.0)
+            if proc.stdout is not None:
+                proc.stdout.close()
+            if proc.stderr is not None:
+                proc.stderr.close()
+            if ready_info is not None:
+                bpid = int(ready_info["backend_pid"])
+                if platform.system() == "Linux":
+                    # On Linux, PR_SET_PDEATHSIG(SIGTERM) MUST kill the backend even on runner SIGKILL!
+                    dead = False
+                    dl_end = time.monotonic() + 5.0
+                    while time.monotonic() < dl_end:
+                        try:
+                            os.kill(bpid, 0)
+                        except ProcessLookupError:
+                            dead = True
+                            break
+                        time.sleep(0.05)
+                    self.assertTrue(dead, f"Linux PR_SET_PDEATHSIG did not terminate backend pid={bpid}")
+                else:
+                    try:
+                        os.kill(bpid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                rb._unlock_and_remove_stage_dir(Path(ready_info["stage_dir"]))
+
+        assert ready_info is not None
+        aid0 = str(ready_info["arm_run_id"])
+        # Confirm mid-attempt SIGKILL left NO outcomes row, NO manifest, real spend, and durable kernel_attempt.json!
+        self.assertFalse(outcomes_p.exists())
+        self.assertFalse(manifest_p.exists())
+        self.assertEqual(upstream.call_count, 1)
+        inst_aid0 = eval_root / "g0-sigkill-1" / "instances" / aid0
+        rec_path = inst_aid0 / rb.KERNEL_ATTEMPT_RECORD_NAME
+        self.assertTrue(rec_path.is_file())
+        self.assertEqual(
+            rb.read_kernel_attempt_record_strict(inst_aid0, expected_arm_run_id=aid0),
+            sha_v1,
+        )
+
+        plan_one = [
+            self.runner.ArmRunSpec(
+                repo="repo-sk",
+                cluster_id="c-sk-1",
+                arm="No-Mem-Matched",
+                run_index=0,
+                repo_source=task_repo,
+                base_commit=base_commit,
+                subtasks=(
+                    self.runner.SubtaskSpec(
+                        subtask_id="s1",
+                        prompt="p1",
+                        answer_file=Path("ans.txt"),
+                        expected_answer_path=exp_ans,
+                    ),
+                ),
+            )
+        ]
+
+        def _exec_resume_ok(ctx: Any) -> Any:
+            self.assertEqual(_post_model_call(ctx.proxy_url, f"127.0.0.1:{upstream.port}"), 200)
+            (ctx.sandbox.worktree_dir / "ans.txt").write_text("ANSWER: ok\n", encoding="utf-8")
+            return self.runner.ExecutorSessionResult(transcript="ANSWER: ok\n", elapsed_ms=15)
+
+        with self._linux_exec_fd_seam(rb), self.dl.HardStopDispatchLedger(hcfg) as led:
+            led.recover()
+
+            # (A) Missing kernel_attempt.json -> MUST REFUSE (never backfill from current handle), 0 launches, 0 dispatches!
+            backup_rec = inst_aid0 / "kernel_attempt.json.bak"
+            os.replace(rec_path, backup_rec)
+            try:
+                with mock.patch.object(rb, "REGISTERED_KERNEL_BINARY_SHA256", sha_v1):
+                    h_miss = rb.verify_registered_kernel_binary_for_paid_entry(
+                        rsia_binary=bin_v1, expected_binary_sha256=sha_v1
+                    )
+                    try:
+                        pf_miss = self.runner.make_loopback_test_proxy_factory(
+                            model_endpoint=f"http://127.0.0.1:{upstream.port}/v1/messages",
+                            network_allowlist=("127.0.0.1",),
+                            prices=_sample_prices(),
+                            profile_max_output_tokens=2000,
+                            ledger=led,
+                            repo_root=lb_repo,
+                            expected_main_commit=lb_sha,
+                            expected_model_version="syn-model-v1",
+                            allowed_request_body_keys=("model", "max_tokens"),
+                            allowed_request_headers=("content-type",),
+                            kernel_handle=h_miss,
+                        )
+                        r_miss = self.runner.TwoArmRunner(
+                            registration_id="g0-sigkill-1",
+                            level="gate0",
+                            eval_root=eval_root,
+                            outcomes_path=outcomes_p,
+                            transcript_manifest_path=manifest_p,
+                            registration_repo_root=lb_repo,
+                            registration_commit=lb_sha,
+                            shared_host_config_dir=cfg_dir,
+                            expected_hook_config_sha256=hook_sha,
+                            proxy_factory=pf_miss,
+                            kernel_handle=h_miss,
+                            agent_token_source=agent_tok,
+                            budget_line="B-01",
+                            part="main",
+                            c_cap_usd_micros=500_000,
+                            price_snapshot=_sample_prices(),
+                            expected_model_version="syn-model-v1",
+                            executor_fn=_exec_resume_ok,
+                            allow_resume=True,
+                        )
+                        with self.assertRaisesRegex(
+                            self.runner.PreDispatchCheckError,
+                            "missing or invalid kernel digest record",
+                        ):
+                            r_miss.run_all(plan_one)
+                        self.assertEqual(h_miss.managed_launches, 0)
+                        self.assertEqual(upstream.call_count, 1)
+                    finally:
+                        rb.VerifiedKernelHandle.close(h_miss)
+            finally:
+                os.replace(backup_rec, rec_path)
+
+            # (B) Different binary digest (sha_v2) -> MUST REFUSE, 0 launches, 0 dispatches!
+            with mock.patch.object(rb, "REGISTERED_KERNEL_BINARY_SHA256", sha_v2):
+                h_diff = rb.verify_registered_kernel_binary_for_paid_entry(
+                    rsia_binary=bin_v2, expected_binary_sha256=sha_v2
+                )
+                try:
+                    pf_diff = self.runner.make_loopback_test_proxy_factory(
+                        model_endpoint=f"http://127.0.0.1:{upstream.port}/v1/messages",
+                        network_allowlist=("127.0.0.1",),
+                        prices=_sample_prices(),
+                        profile_max_output_tokens=2000,
+                        ledger=led,
+                        repo_root=lb_repo,
+                        expected_main_commit=lb_sha,
+                        expected_model_version="syn-model-v1",
+                        allowed_request_body_keys=("model", "max_tokens"),
+                        allowed_request_headers=("content-type",),
+                        kernel_handle=h_diff,
+                    )
+                    r_diff = self.runner.TwoArmRunner(
+                        registration_id="g0-sigkill-1",
+                        level="gate0",
+                        eval_root=eval_root,
+                        outcomes_path=outcomes_p,
+                        transcript_manifest_path=manifest_p,
+                        registration_repo_root=lb_repo,
+                        registration_commit=lb_sha,
+                        shared_host_config_dir=cfg_dir,
+                        expected_hook_config_sha256=hook_sha,
+                        proxy_factory=pf_diff,
+                        kernel_handle=h_diff,
+                        agent_token_source=agent_tok,
+                        budget_line="B-01",
+                        part="main",
+                        c_cap_usd_micros=500_000,
+                        price_snapshot=_sample_prices(),
+                        expected_model_version="syn-model-v1",
+                        executor_fn=_exec_resume_ok,
+                        allow_resume=True,
+                    )
+                    with self.assertRaisesRegex(
+                        self.runner.PreDispatchCheckError,
+                        "does not match current VerifiedKernelHandle",
+                    ):
+                        r_diff.run_all(plan_one)
+                    self.assertEqual(h_diff.managed_launches, 0)
+                    self.assertEqual(upstream.call_count, 1)
+                finally:
+                    rb.VerifiedKernelHandle.close(h_diff)
+
+            # (C) Matching binary digest (sha_v1) -> SUCCEEDS on attempt 1, preserves attempt 0 spend & verified digest,
+            #     deletes attempt 1's agent.token, and coexists backend_identity + endpoint_class!
+            with mock.patch.object(rb, "REGISTERED_KERNEL_BINARY_SHA256", sha_v1):
+                h_same = rb.verify_registered_kernel_binary_for_paid_entry(
+                    rsia_binary=bin_v1, expected_binary_sha256=sha_v1
+                )
+                try:
+                    pf_same = self.runner.make_loopback_test_proxy_factory(
+                        model_endpoint=f"http://127.0.0.1:{upstream.port}/v1/messages",
+                        network_allowlist=("127.0.0.1",),
+                        prices=_sample_prices(),
+                        profile_max_output_tokens=2000,
+                        ledger=led,
+                        repo_root=lb_repo,
+                        expected_main_commit=lb_sha,
+                        expected_model_version="syn-model-v1",
+                        allowed_request_body_keys=("model", "max_tokens"),
+                        allowed_request_headers=("content-type",),
+                        kernel_handle=h_same,
+                    )
+                    r_same = self.runner.TwoArmRunner(
+                        registration_id="g0-sigkill-1",
+                        level="gate0",
+                        eval_root=eval_root,
+                        outcomes_path=outcomes_p,
+                        transcript_manifest_path=manifest_p,
+                        registration_repo_root=lb_repo,
+                        registration_commit=lb_sha,
+                        shared_host_config_dir=cfg_dir,
+                        expected_hook_config_sha256=hook_sha,
+                        proxy_factory=pf_same,
+                        kernel_handle=h_same,
+                        agent_token_source=agent_tok,
+                        budget_line="B-01",
+                        part="main",
+                        c_cap_usd_micros=500_000,
+                        price_snapshot=_sample_prices(),
+                        expected_model_version="syn-model-v1",
+                        executor_fn=_exec_resume_ok,
+                        allow_resume=True,
+                    )
+                    summary = r_same.run_all(plan_one)
+                    self.assertEqual(len(summary["outcomes"]), 1)
+                    self.assertEqual(summary["outcomes"][0]["y"], 1)
+                    self.assertEqual(summary["outcomes"][0]["kernel_binary_sha256"], sha_v1)
+                    self.assertEqual(summary["outcomes"][0]["endpoint_class"], "loopback")
+                    self.assertEqual(summary["backend_identity"], "registered_digest")
+                    self.assertEqual(summary["endpoint_class"], "loopback")
+                    self.assertEqual(h_same.managed_launches, 1)
+                    self.assertEqual(upstream.call_count, 2)
+                    man = json.loads(manifest_p.read_text(encoding="utf-8"))
+                    atts = man["entries"][0]["attempts"]
+                    self.assertEqual(len(atts), 2)
+                    self.assertEqual(atts[0]["arm_run_id"], aid0)
+                    self.assertEqual(atts[0]["status"], "prior_used_attempt")
+                    self.assertEqual(atts[0]["kernel_binary_sha256"], sha_v1)
+                    self.assertGreater(atts[0]["cost_usd_micros"], 0)
+                    aid1 = atts[1]["arm_run_id"]
+                    self.assertNotEqual(aid1, aid0)
+                    self.assertEqual(atts[1]["status"], "completed")
+                    self.assertEqual(atts[1]["kernel_binary_sha256"], sha_v1)
+                    # Attempt 1 agent.token deleted after attempt ends while kernel_attempt.json stays!
+                    self.assertFalse((eval_root / "g0-sigkill-1" / "instances" / aid1 / "agent.token").exists())
+                    self.assertTrue((eval_root / "g0-sigkill-1" / "instances" / aid1 / rb.KERNEL_ATTEMPT_RECORD_NAME).is_file())
+                    reconciled = self.runner.reconcile_manifest_spend_with_ledger(
+                        manifest_p, hcfg.dispatches_path
+                    )
+                    self.assertEqual(
+                        reconciled["manifest_total_usd_micros"],
+                        reconciled["ledger_total_usd_micros"],
+                    )
+                    self.assertEqual(reconciled["attempts_reconciled"], 2)
+
+                    # (D) Exhausted prior attempts (0..2) with missing/mismatched kernel_attempt.json MUST refuse!
+                    ex_eval = root / "eval-exhausted"
+                    ex_out = root / "out-ex" / "outcomes.jsonl"
+                    ex_man = root / "out-ex" / "manifest.json"
+                    ex_spec = self.runner.ArmRunSpec(
+                        repo="repo-sk",
+                        cluster_id="c-ex-1",
+                        arm="No-Mem-Matched",
+                        run_index=0,
+                        repo_source=task_repo,
+                        base_commit=base_commit,
+                        subtasks=plan_one[0].subtasks,
+                    )
+                    ex_aids = [
+                        self.dl.derive_arm_run_id(
+                            registration_id="g0-sigkill-1",
+                            cluster_id="c-ex-1",
+                            arm="No-Mem-Matched",
+                            candidate_id=None,
+                            run_index=0,
+                            attempt_no=att,
+                        )
+                        for att in range(3)
+                    ]
+                    for idx_ex, ex_aid in enumerate(ex_aids):
+                        ex_inst = ex_eval / "g0-sigkill-1" / "instances" / ex_aid
+                        ex_inst.mkdir(mode=0o700, parents=True)
+                        if idx_ex < 2:
+                            rb.persist_kernel_attempt_record(
+                                ex_inst, arm_run_id=ex_aid, kernel_binary_sha256=sha_v1
+                            )
+                    # Attempt 2 is missing kernel_attempt.json -> MUST REFUSE (no backfill on start_attempt > max_infra_reruns)!
+                    r_ex = self.runner.TwoArmRunner(
+                        registration_id="g0-sigkill-1",
+                        level="gate0",
+                        eval_root=ex_eval,
+                        outcomes_path=ex_out,
+                        transcript_manifest_path=ex_man,
+                        registration_repo_root=lb_repo,
+                        registration_commit=lb_sha,
+                        shared_host_config_dir=cfg_dir,
+                        expected_hook_config_sha256=hook_sha,
+                        proxy_factory=pf_same,
+                        kernel_handle=h_same,
+                        agent_token_source=agent_tok,
+                        budget_line="B-01",
+                        part="main",
+                        c_cap_usd_micros=500_000,
+                        price_snapshot=_sample_prices(),
+                        expected_model_version="syn-model-v1",
+                        executor_fn=_exec_resume_ok,
+                        allow_resume=True,
+                    )
+                    with self.assertRaisesRegex(
+                        self.runner.PreDispatchCheckError, "missing or invalid kernel digest record"
+                    ):
+                        r_ex.run_all([ex_spec])
+                    self.assertFalse(ex_out.exists())
+                    # Persist matching kernel_attempt.json for attempt 2 -> exhausted resume succeeds cleanly!
+                    rb.persist_kernel_attempt_record(
+                        ex_eval / "g0-sigkill-1" / "instances" / ex_aids[2],
+                        arm_run_id=ex_aids[2],
+                        kernel_binary_sha256=sha_v1,
+                    )
+                    ex_sum = r_ex.run_all([ex_spec])
+                    self.assertEqual(ex_sum["outcomes"][0]["invalid_reason"], "infra_failure")
+                    self.assertEqual(ex_sum["outcomes"][0]["kernel_binary_sha256"], sha_v1)
+                    self.assertEqual(upstream.call_count, 2)
+                finally:
+                    rb.VerifiedKernelHandle.close(h_same)
+
+    def test_rework3_mutation_killers_pre_exec_liveness_and_constant_comparison_layers(
+        self,
+    ) -> None:
+        """Isolated single-layer killers for (1) pre-execution _assert_managed_kernel_alive before executor_fn and (2) REGISTERED_KERNEL_BINARY_SHA256 comparison layers before downstream re-checks (plan2:LC-02a, plan2:P0-5)."""
+        import signal, time
+
+        rb = self.run_eval._active_rsia_backend()
+        root = self._make_owned_temp_base("rsia-mutkill-r3-")
+        task_repo, base_commit = _make_task_repo(root)
+        cfg_dir, hook_sha = _make_host_config_dir(root, self.sb)
+        agent_tok = root / "agent.tok"
+        agent_tok.write_text("unused\n", encoding="utf-8")
+        os.chmod(agent_tok, 0o600)
+        exp_ans = root / "expected" / "ans.txt"
+        exp_ans.parent.mkdir()
+        exp_ans.write_text("ok\n", encoding="utf-8")
+
+        bin_a, sha_a = self._write_verified_kernel_stub(root / "bins" / "rsia-a", salt="mut-a")
+        bin_b, sha_b = self._write_verified_kernel_stub(root / "bins" / "rsia-b", salt="mut-b")
+        self.assertNotEqual(sha_a, sha_b)
+
+        with self._linux_exec_fd_seam(rb):
+            # --- Layer B1: verify_registered_kernel_binary_for_paid_entry MUST reject exp_norm != reg_norm
+            #     BEFORE _copy_and_hash_binary_from_single_fd is ever called (0 calls)! ---
+            with (
+                mock.patch.object(rb, "REGISTERED_KERNEL_BINARY_SHA256", sha_a),
+                mock.patch.object(
+                    rb,
+                    "_copy_and_hash_binary_from_single_fd",
+                    side_effect=AssertionError("must fail exp_norm != reg_norm before staging copy"),
+                ) as spy_copy,
+            ):
+                with self.assertRaisesRegex(
+                    rb.PaidKernelIdentityError, "does not equal REGISTERED_KERNEL_BINARY_SHA256"
+                ):
+                    rb.verify_registered_kernel_binary_for_paid_entry(
+                        rsia_binary=bin_a,
+                        expected_binary_sha256=sha_b,
+                    )
+                self.assertEqual(spy_copy.call_count, 0)
+
+            # --- Layer B2: VerifiedKernelHandle.verify_handle_integrity MUST reject constant mismatch
+            #     BEFORE require_registered_kernel_binary_for_paid_entry runs (isolated constant check)! ---
+            with mock.patch.object(rb, "REGISTERED_KERNEL_BINARY_SHA256", sha_a):
+                h_const = rb.verify_registered_kernel_binary_for_paid_entry(
+                    rsia_binary=bin_a, expected_binary_sha256=sha_a
+                )
+            try:
+                with (
+                    mock.patch.object(rb, "REGISTERED_KERNEL_BINARY_SHA256", sha_b),
+                    mock.patch.object(
+                        rb,
+                        "require_registered_kernel_binary_for_paid_entry",
+                        return_value=sha_a,
+                    ) as spy_req,
+                ):
+                    with self.assertRaisesRegex(
+                        rb.PaidKernelIdentityError,
+                        "VerifiedKernelHandle digest does not match REGISTERED_KERNEL_BINARY_SHA256",
+                    ):
+                        rb.VerifiedKernelHandle.verify_handle_integrity(h_const)
+                    self.assertEqual(spy_req.call_count, 0)
+            finally:
+                rb.VerifiedKernelHandle.close(h_const)
+
+            # --- Layer B3: require_registered_kernel_binary_for_paid_entry isolated constant check ---
+            crafted_info = {
+                "backend_identity": rb.BACKEND_IDENTITY_REGISTERED_DIGEST,
+                "paid_entry_eligible": True,
+                "git_sha_matches": True,
+                "schema_digests_match": True,
+                "binary_sha256_matches_registered": True,
+                "binary_sha256": sha_a,
+            }
+            with mock.patch.object(rb, "REGISTERED_KERNEL_BINARY_SHA256", sha_b):
+                with self.assertRaisesRegex(
+                    rb.PaidKernelIdentityError, "does not equal REGISTERED_KERNEL_BINARY_SHA256"
+                ):
+                    rb.require_registered_kernel_binary_for_paid_entry(crafted_info)
+
+            # --- Layer A: Pre-execution _assert_managed_kernel_alive BEFORE executor_fn!
+            #     Kill managed backend in memory_ingest_fn AFTER subtask 1 completes and BEFORE subtask 2 starts.
+            #     Subtask 2 MUST receive 0 executor_fn calls on attempt 0, triggering infra_failure rerun on attempt 1! ---
+            upstream = _ScriptedUpstream([{"status": 200}] * 6)
+            self.addCleanup(upstream.close)
+            lb_repo, lb_sha, _ = _make_git_auth_repo(
+                root / "lb-preexec", registration_id="g0-preexec-1", limit_total=10_045_000, part_main=500_000
+            )
+            lb_led_root = root / "lb-led-preexec"
+            lb_led_root.mkdir(mode=0o700)
+            sdir = lb_led_root / "reports" / "gate0" / "g0-preexec-1"
+            hcfg = self.dl.HardStopConfig(
+                budget_line="B-01",
+                registration_id="g0-preexec-1",
+                authorization_seq=1,
+                limit_total_usd_micros=10_045_000,
+                part_limits_usd_micros={"main": 500_000, "pilot": 4_000_000, "smoke": 2_000_000, "canary": 4_000_000},
+                dispatches_path=sdir / "dispatches.jsonl",
+                inflight_log_path=sdir / "inflight.jsonl",
+                ledger_root=lb_led_root,
+            )
+            eval_root = root / "eval-preexec"
+            exec_calls: list[tuple[int, str]] = []
+            killed_once = [False]
+            seen_aids: list[str] = []
+
+            with mock.patch.object(rb, "REGISTERED_KERNEL_BINARY_SHA256", sha_a):
+                h_pre = rb.verify_registered_kernel_binary_for_paid_entry(
+                    rsia_binary=bin_a, expected_binary_sha256=sha_a
+                )
+                try:
+                    with self.dl.HardStopDispatchLedger.initialize_new(hcfg) as led:
+                        lb_sha = _commit_marker_for_ledger(lb_repo, self.dl, led)
+                        pf = self.runner.make_loopback_test_proxy_factory(
+                            model_endpoint=f"http://127.0.0.1:{upstream.port}/v1/messages",
+                            network_allowlist=("127.0.0.1",),
+                            prices=_sample_prices(),
+                            profile_max_output_tokens=2000,
+                            ledger=led,
+                            repo_root=lb_repo,
+                            expected_main_commit=lb_sha,
+                            expected_model_version="syn-model-v1",
+                            allowed_request_body_keys=("model", "max_tokens"),
+                            allowed_request_headers=("content-type",),
+                            kernel_handle=h_pre,
+                        )
+
+                        def _exec_2st(ctx: Any) -> Any:
+                            exec_calls.append((ctx.attempt_no, ctx.subtask.subtask_id))
+                            if ctx.arm_run_id not in seen_aids:
+                                seen_aids.append(ctx.arm_run_id)
+                            self.assertEqual(
+                                _post_model_call(ctx.proxy_url, f"127.0.0.1:{upstream.port}"), 200
+                            )
+                            (ctx.sandbox.worktree_dir / "ans.txt").write_text("ANSWER: ok\n", encoding="utf-8")
+                            return self.runner.ExecutorSessionResult(transcript="ANSWER: ok\n", elapsed_ms=10)
+
+                        def _ingest_kill_before_s2(_arm: str, _aid: str, st_id: str, _tr: str) -> None:
+                            if st_id == "s1" and not killed_once[0]:
+                                killed_once[0] = True
+                                pid = rb.VerifiedKernelHandle.active_pid.fget(h_pre)
+                                assert pid is not None
+                                os.kill(pid, signal.SIGKILL)
+                                # Wait until child is dead so pre-exec liveness check observes exited child.
+                                dl_end = time.monotonic() + 5.0
+                                while time.monotonic() < dl_end:
+                                    srv = h_pre._active_serve
+                                    if srv is not None and srv._proc is not None and srv._proc.poll() is not None:
+                                        break
+                                    time.sleep(0.02)
+
+                        runner_pre = self.runner.TwoArmRunner(
+                            registration_id="g0-preexec-1",
+                            level="gate0",
+                            eval_root=eval_root,
+                            outcomes_path=root / "out-preexec" / "outcomes.jsonl",
+                            transcript_manifest_path=root / "out-preexec" / "manifest.json",
+                            registration_repo_root=lb_repo,
+                            registration_commit=lb_sha,
+                            shared_host_config_dir=cfg_dir,
+                            expected_hook_config_sha256=hook_sha,
+                            proxy_factory=pf,
+                            kernel_handle=h_pre,
+                            agent_token_source=agent_tok,
+                            budget_line="B-01",
+                            part="main",
+                            c_cap_usd_micros=500_000,
+                            price_snapshot=_sample_prices(),
+                            expected_model_version="syn-model-v1",
+                            executor_fn=_exec_2st,
+                            memory_ingest_fn=_ingest_kill_before_s2,
+                        )
+                        plan_2st = [
+                            self.runner.ArmRunSpec(
+                                repo="repo-pre",
+                                cluster_id="c-pre-1",
+                                arm="No-Mem-Matched",
+                                run_index=0,
+                                repo_source=task_repo,
+                                base_commit=base_commit,
+                                subtasks=(
+                                    self.runner.SubtaskSpec(
+                                        subtask_id="s1",
+                                        prompt="p1",
+                                        answer_file=Path("ans.txt"),
+                                        expected_answer_path=exp_ans,
+                                    ),
+                                    self.runner.SubtaskSpec(
+                                        subtask_id="s2",
+                                        prompt="p2",
+                                        answer_file=Path("ans.txt"),
+                                        expected_answer_path=exp_ans,
+                                    ),
+                                ),
+                            )
+                        ]
+                        res_pre = runner_pre.run_all(plan_2st)
+                        self.assertEqual(res_pre["outcomes"][0]["y"], 1)
+                        self.assertEqual(exec_calls, [(0, "s1"), (1, "s1"), (1, "s2")])
+                        self.assertNotIn((0, "s2"), exec_calls)
+                        self.assertEqual(len(seen_aids), 2)
+                        # Both attempt 0 (infra_failure) and attempt 1 (completed) MUST unlink agent.token!
+                        for aid in seen_aids:
+                            inst_d = eval_root / "g0-preexec-1" / "instances" / aid
+                            self.assertFalse((inst_d / "agent.token").exists())
+                            self.assertTrue((inst_d / rb.KERNEL_ATTEMPT_RECORD_NAME).is_file())
+                finally:
+                    rb.VerifiedKernelHandle.close(h_pre)
+
+    def test_rework3_sigterm_cleanup_pre_exec_elf_socket_owner_and_pdeathsig(
+        self,
+    ) -> None:
+        """Real SIGTERM runner cleanup (backend exits, stage_dir & agent.token removed), unmocked pre-exec ELF header check refusing #! scripts with 0 runs, /proc/net/tcp + /proc/pid/fd socket owner checks before /v1/health, and PR_SET_PDEATHSIG helper verification (plan2:LC-02a, plan2:P0-5)."""
+        import signal, socket, struct, time
+
+        rb = self.run_eval._active_rsia_backend()
+        root = self._make_owned_temp_base("rsia-same-time-r3-")
+        task_repo, base_commit = _make_task_repo(root)
+        cfg_dir, hook_sha = _make_host_config_dir(root, self.sb)
+        agent_tok = root / "agent.tok"
+        agent_tok.write_text("unused\n", encoding="utf-8")
+        os.chmod(agent_tok, 0o600)
+        exp_ans = root / "expected" / "ans.txt"
+        exp_ans.parent.mkdir()
+        exp_ans.write_text("ok\n", encoding="utf-8")
+
+        # ------------------------------------------------------------------
+        # 1) Pre-execution ELF magic check (UNMOCKED _verify_elf_executable_header):
+        #    #! script whose digest IS registered MUST be refused BEFORE _spawn_from_exec_fd runs (0 runs)!
+        # ------------------------------------------------------------------
+        script_marker = root / "script-executed.marker"
+        script_bin = root / "fake-script-rsia"
+        script_bin.write_text(
+            f"#!/bin/sh\necho RAN > {script_marker}\nexit 0\n",
+            encoding="utf-8",
+        )
+        os.chmod(script_bin, 0o755)
+        script_sha = hashlib.sha256(script_bin.read_bytes()).hexdigest()
+        with (
+            mock.patch.object(sys, "platform", "linux"),
+            mock.patch.object(rb, "REGISTERED_KERNEL_BINARY_SHA256", script_sha),
+            mock.patch.object(
+                rb,
+                "_spawn_from_exec_fd",
+                side_effect=AssertionError("must reject non-ELF script before spawning"),
+            ) as spy_spawn,
+        ):
+            with self.assertRaisesRegex(rb.PaidKernelIdentityError, "not a native ELF executable"):
+                rb.verify_registered_kernel_binary_for_paid_entry(
+                    rsia_binary=script_bin,
+                    expected_binary_sha256=script_sha,
+                )
+            self.assertEqual(spy_spawn.call_count, 0)
+        self.assertFalse(script_marker.exists())
+
+        # Direct unmocked _verify_elf_executable_header positive + negative vectors:
+        elf_sample = root / "sample.elf"
+        elf_sample.write_bytes(b"\x7fELF\x02\x01\x01\x00" + b"\x00" * 16)
+        macho_sample = root / "sample.macho"
+        macho_sample.write_bytes(b"\xcf\xfa\xed\xfe\x07\x00\x00\x01" + b"\x00" * 16)
+        fd_e = os.open(os.fsencode(str(elf_sample)), os.O_RDONLY)
+        try:
+            rb._verify_elf_executable_header(fd_e)
+        finally:
+            os.close(fd_e)
+        fd_m = os.open(os.fsencode(str(macho_sample)), os.O_RDONLY)
+        try:
+            with self.assertRaisesRegex(rb.PaidKernelIdentityError, "not a native ELF executable"):
+                rb._verify_elf_executable_header(fd_m)
+        finally:
+            os.close(fd_m)
+
+        # ------------------------------------------------------------------
+        # 2) Listening socket PID ownership (/proc/net/tcp + /proc/<pid>/fd) UNMOCKED parser & verifier:
+        # ------------------------------------------------------------------
+        port = 40730
+        lo_hex = f"{struct.unpack('=I', socket.inet_aton('127.0.0.1'))[0]:08X}"
+        port_hex = f"{port:04X}"
+        proc_tcp_ok = (
+            "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+            f"   0: {lo_hex}:{port_hex} 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 554433 1 0000000000000000 100 0 0 10 0\n"
+            f"   1: {lo_hex}:{port_hex} {lo_hex}:BEEF 01 00000000:00000000 00:00000000 00000000  1000        0 999999 1 0000000000000000 100 0 0 10 0\n"
+        )
+        self.assertEqual(
+            rb._parse_proc_net_tcp_listen_inodes(proc_tcp_ok, port=port),
+            frozenset({"554433"}),
+        )
+        tcp_file = root / "fake_proc_net_tcp"
+        tcp_file.write_text(proc_tcp_ok, encoding="ascii")
+        with mock.patch.object(sys, "platform", "linux"):
+            # Matching inode -> PASSES
+            with mock.patch.object(rb, "_read_proc_pid_socket_inodes", return_value=frozenset({"111", "554433"})):
+                rb._verify_listening_socket_owned_by_pid(4242, port, proc_net_tcp_path=tcp_file)
+            # Rogue owner (different inode) -> REFUSED
+            with mock.patch.object(rb, "_read_proc_pid_socket_inodes", return_value=frozenset({"111", "777777"})):
+                with self.assertRaisesRegex(rb.PaidKernelIdentityError, "not exclusively owned by backend pid=4242"):
+                    rb._verify_listening_socket_owned_by_pid(4242, port, proc_net_tcp_path=tcp_file)
+            # SO_REUSEPORT extra rogue listener on same port -> REFUSED
+            proc_tcp_reuse = proc_tcp_ok + (
+                f"   2: {lo_hex}:{port_hex} 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 888888 1 0000000000000000 100 0 0 10 0\n"
+            )
+            tcp_file.write_text(proc_tcp_reuse, encoding="ascii")
+            with mock.patch.object(rb, "_read_proc_pid_socket_inodes", return_value=frozenset({"554433"})):
+                with self.assertRaisesRegex(rb.PaidKernelIdentityError, "not exclusively owned by backend pid=4242"):
+                    rb._verify_listening_socket_owned_by_pid(4242, port, proc_net_tcp_path=tcp_file)
+            # Wildcard 0.0.0.0:<port> or non-LISTEN (01) -> REFUSED
+            proc_tcp_any = (
+                "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+                f"   0: 00000000:{port_hex} 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 554433 1 0000000000000000 100 0 0 10 0\n"
+                f"   1: {lo_hex}:{port_hex} {lo_hex}:BEEF 01 00000000:00000000 00:00000000 00000000  1000        0 554433 1 0000000000000000 100 0 0 10 0\n"
+            )
+            tcp_file.write_text(proc_tcp_any, encoding="ascii")
+            with mock.patch.object(rb, "_read_proc_pid_socket_inodes", return_value=frozenset({"554433"})):
+                with self.assertRaisesRegex(rb.PaidKernelIdentityError, "no TCP_LISTEN socket"):
+                    rb._verify_listening_socket_owned_by_pid(4242, port, proc_net_tcp_path=tcp_file)
+
+        # Verify socket owner check runs BEFORE fetch_v1_health (token never sent to rogue listener)!
+        good_bin, good_sha = self._write_verified_kernel_stub(root / "bins" / "rsia-sock", salt="sock")
+        with self._linux_exec_fd_seam(rb), mock.patch.object(rb, "REGISTERED_KERNEL_BINARY_SHA256", good_sha):
+            h_sock = rb.verify_registered_kernel_binary_for_paid_entry(
+                rsia_binary=good_bin, expected_binary_sha256=good_sha
+            )
+            try:
+                with (
+                    mock.patch.object(
+                        rb,
+                        "_verify_listening_socket_owned_by_pid",
+                        side_effect=rb.PaidKernelIdentityError("rogue listener owns port"),
+                    ),
+                    mock.patch.object(
+                        rb.RsiaServeProcess,
+                        "fetch_v1_health",
+                        side_effect=AssertionError("must not send bearer token before socket owner check"),
+                    ) as spy_health,
+                ):
+                    with self.assertRaisesRegex(rb.PaidKernelIdentityError, "rogue listener"):
+                        rb.VerifiedKernelHandle.start_arm_attempt(
+                            h_sock,
+                            arm_run_id="sock-check-0",
+                            instance_dir=root / "sock-inst" / "sock-check-0",
+                            arm="No-Mem-Matched",
+                            namespace="ns-sock",
+                            actor="actor-sock",
+                        )
+                    self.assertEqual(spy_health.call_count, 0)
+            finally:
+                rb.VerifiedKernelHandle.close(h_sock)
+
+        # ------------------------------------------------------------------
+        # 3) Linux PR_SET_PDEATHSIG preexec_fn unit check:
+        # ------------------------------------------------------------------
+        prctl_calls: list[tuple[int, int, int, int, int]] = []
+
+        def _fake_prctl(opt: int, a2: int, a3: int, a4: int, a5: int) -> int:
+            prctl_calls.append((opt, a2, a3, a4, a5))
+            return 0
+
+        with (
+            mock.patch.object(rb.platform, "system", return_value="Linux"),
+            mock.patch.object(rb, "_get_libc_prctl", return_value=_fake_prctl),
+            mock.patch.object(rb.os, "getppid", return_value=7777),
+        ):
+            fn = rb._make_pdeathsig_preexec_fn(7777)
+            assert fn is not None
+            fn()
+            self.assertEqual(prctl_calls, [(1, int(signal.SIGTERM), 0, 0, 0)])
+        with (
+            mock.patch.object(rb.platform, "system", return_value="Linux"),
+            mock.patch.object(rb, "_get_libc_prctl", return_value=_fake_prctl),
+            mock.patch.object(rb.os, "getppid", return_value=1),
+            mock.patch.object(rb.os, "_exit", side_effect=SystemExit(127)),
+        ):
+            fn_race = rb._make_pdeathsig_preexec_fn(7777)
+            assert fn_race is not None
+            with self.assertRaises(SystemExit):
+                fn_race()
+
+        # ------------------------------------------------------------------
+        # 4) Real SIGTERM on runner subprocess: backend PID exits, stage_dir & agent.token removed!
+        # ------------------------------------------------------------------
+        upstream_term = _ScriptedUpstream([{"status": 200}])
+        self.addCleanup(upstream_term.close)
+        lb_repo_t, lb_sha_t, _ = _make_git_auth_repo(
+            root / "lb-term", registration_id="g0-term-1", limit_total=10_045_000, part_main=500_000
+        )
+        lb_led_t = root / "lb-led-term"
+        lb_led_t.mkdir(mode=0o700)
+        sdir_t = lb_led_t / "reports" / "gate0" / "g0-term-1"
+        hcfg_t = self.dl.HardStopConfig(
+            budget_line="B-01",
+            registration_id="g0-term-1",
+            authorization_seq=1,
+            limit_total_usd_micros=10_045_000,
+            part_limits_usd_micros={"main": 500_000, "pilot": 4_000_000, "smoke": 2_000_000, "canary": 4_000_000},
+            dispatches_path=sdir_t / "dispatches.jsonl",
+            inflight_log_path=sdir_t / "inflight.jsonl",
+            ledger_root=lb_led_t,
+        )
+        with self.dl.HardStopDispatchLedger.initialize_new(hcfg_t) as init_led_t:
+            lb_sha_t = _commit_marker_for_ledger(lb_repo_t, self.dl, init_led_t)
+
+        eval_root_t = root / "eval-term"
+        ready_t = root / "term-ready.json"
+        term_child_code = """
+import contextlib, ctypes, fcntl, json, os, platform, subprocess, sys, time
+from pathlib import Path
+from unittest import mock
+
+cfg = json.loads(sys.argv[1])
+sys.path.insert(0, cfg["repo_root"])
+from eval.memmin import rsia_backend as rb
+from eval.runner import dispatch_ledger as dl, runner as runner_mod
+
+@contextlib.contextmanager
+def _seam():
+    if platform.system() == "Linux":
+        yield
+        return
+    lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+    lib.proc_pidpath.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+    lib.proc_pidpath.restype = ctypes.c_int
+    def _mac_spawn(exec_fd, argv_tail, *, env, stdin=subprocess.DEVNULL, stdout=None, stderr=None):
+        p_bytes = fcntl.fcntl(exec_fd, 50, b"\\x00" * 1024).split(b"\\x00", 1)[0]
+        return subprocess.Popen(["rsia", *argv_tail], executable=p_bytes.decode("utf-8"), stdin=stdin, stdout=stdout, stderr=stderr, env=dict(env))
+    def _mac_stat_exe(pid):
+        buf = ctypes.create_string_buffer(4096)
+        if lib.proc_pidpath(int(pid), buf, 4096) <= 0:
+            raise FileNotFoundError(f"pid {pid} gone")
+        st = os.stat(buf.value.decode("utf-8"))
+        return int(st.st_dev), int(st.st_ino)
+    def _mac_hdr(fd):
+        m = os.pread(fd, 4, 0)
+        if m not in (b"\\x7fELF", b"\\xcf\\xfa\\xed\\xfe", b"\\xfe\\xed\\xfa\\xcf", b"\\xce\\xfa\\xed\\xfe", b"\\xca\\xfe\\xba\\xbe"):
+            raise rb.PaidKernelIdentityError("bad header")
+    def _mac_sock(pid, port, **_kw):
+        os.kill(int(pid), 0)
+    with (
+        mock.patch.object(sys, "platform", "linux"),
+        mock.patch.object(rb, "_spawn_from_exec_fd", _mac_spawn),
+        mock.patch.object(rb, "_stat_proc_pid_exe", _mac_stat_exe),
+        mock.patch.object(rb, "_verify_elf_executable_header", _mac_hdr),
+        mock.patch.object(rb, "_verify_listening_socket_owned_by_pid", _mac_sock),
+    ):
+        yield
+
+hcfg = dl.HardStopConfig(
+    budget_line="B-01",
+    registration_id="g0-term-1",
+    authorization_seq=1,
+    limit_total_usd_micros=10_045_000,
+    part_limits_usd_micros={"main": 500_000, "pilot": 4_000_000, "smoke": 2_000_000, "canary": 4_000_000},
+    dispatches_path=Path(cfg["dispatches_path"]),
+    inflight_log_path=Path(cfg["inflight_log_path"]),
+    ledger_root=Path(cfg["ledger_root"]),
+)
+prices = {
+    "input_micros_per_mtok": 1_000_000,
+    "output_micros_per_mtok": 2_000_000,
+    "usage_fields": {"input": "input_tokens", "output": "output_tokens"},
+    "other": [],
+}
+with _seam(), mock.patch.object(rb, "REGISTERED_KERNEL_BINARY_SHA256", cfg["sha"]):
+    h = rb.verify_registered_kernel_binary_for_paid_entry(
+        rsia_binary=Path(cfg["bin"]), expected_binary_sha256=cfg["sha"]
+    )
+    try:
+        with dl.HardStopDispatchLedger(hcfg) as led:
+            led.recover()
+            pf = runner_mod.make_loopback_test_proxy_factory(
+                model_endpoint=cfg["endpoint"],
+                network_allowlist=("127.0.0.1",),
+                prices=prices,
+                profile_max_output_tokens=2000,
+                ledger=led,
+                repo_root=Path(cfg["lb_repo"]),
+                expected_main_commit=cfg["lb_sha"],
+                expected_model_version="syn-model-v1",
+                allowed_request_body_keys=("model", "max_tokens"),
+                allowed_request_headers=("content-type",),
+                kernel_handle=h,
+            )
+            def _exec_wait(ctx):
+                info = {
+                    "arm_run_id": ctx.arm_run_id,
+                    "backend_pid": rb.VerifiedKernelHandle.active_pid.fget(h),
+                    "stage_dir": str(rb.VerifiedKernelHandle.stage_dir.fget(h)),
+                    "token_path": str(Path(cfg["eval_root"]) / "g0-term-1" / "instances" / ctx.arm_run_id / "agent.token"),
+                }
+                tmp_r = Path(cfg["ready_path"] + ".tmp")
+                tmp_r.write_text(json.dumps(info), encoding="utf-8")
+                os.replace(tmp_r, cfg["ready_path"])
+                time.sleep(60)
+                return runner_mod.ExecutorSessionResult(transcript="ok", elapsed_ms=10)
+
+            r = runner_mod.TwoArmRunner(
+                registration_id="g0-term-1",
+                level="gate0",
+                eval_root=Path(cfg["eval_root"]),
+                outcomes_path=Path(cfg["outcomes_path"]),
+                transcript_manifest_path=Path(cfg["manifest_path"]),
+                registration_repo_root=Path(cfg["lb_repo"]),
+                registration_commit=cfg["lb_sha"],
+                shared_host_config_dir=Path(cfg["cfg_dir"]),
+                expected_hook_config_sha256=cfg["hook_sha"],
+                proxy_factory=pf,
+                kernel_handle=h,
+                agent_token_source=Path(cfg["agent_tok"]),
+                budget_line="B-01",
+                part="main",
+                c_cap_usd_micros=500_000,
+                price_snapshot=prices,
+                expected_model_version="syn-model-v1",
+                executor_fn=_exec_wait,
+                allow_resume=False,
+            )
+            plan = [
+                runner_mod.ArmRunSpec(
+                    repo="repo-t",
+                    cluster_id="c-t-1",
+                    arm="No-Mem-Matched",
+                    run_index=0,
+                    repo_source=Path(cfg["task_repo"]),
+                    base_commit=cfg["base_commit"],
+                    subtasks=(
+                        runner_mod.SubtaskSpec(
+                            subtask_id="s1",
+                            prompt="p1",
+                            answer_file=Path("ans.txt"),
+                            expected_answer_path=Path(cfg["exp_ans"]),
+                        ),
+                    ),
+                )
+            ]
+            r.run_all(plan)
+    finally:
+        rb.VerifiedKernelHandle.close(h)
+"""
+        term_cfg = {
+            "repo_root": str(ROOT),
+            "bin": str(good_bin),
+            "sha": good_sha,
+            "endpoint": f"http://127.0.0.1:{upstream_term.port}/v1/messages",
+            "dispatches_path": str(hcfg_t.dispatches_path),
+            "inflight_log_path": str(hcfg_t.inflight_log_path),
+            "ledger_root": str(hcfg_t.ledger_root),
+            "lb_repo": str(lb_repo_t),
+            "lb_sha": lb_sha_t,
+            "eval_root": str(eval_root_t),
+            "outcomes_path": str(root / "out-term" / "outcomes.jsonl"),
+            "manifest_path": str(root / "out-term" / "manifest.json"),
+            "cfg_dir": str(cfg_dir),
+            "hook_sha": hook_sha,
+            "agent_tok": str(agent_tok),
+            "task_repo": str(task_repo),
+            "base_commit": base_commit,
+            "exp_ans": str(exp_ans),
+            "ready_path": str(ready_t),
+        }
+        tproc = subprocess.Popen(
+            [sys.executable, "-B", "-c", term_child_code, json.dumps(term_cfg)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        tinfo: dict[str, Any] | None = None
+        try:
+            deadline = time.monotonic() + 20.0
+            while time.monotonic() < deadline:
+                if ready_t.exists():
+                    tinfo = json.loads(ready_t.read_text(encoding="utf-8"))
+                    break
+                if tproc.poll() is not None:
+                    out_s, err_s = tproc.communicate(timeout=5.0)
+                    self.fail(f"SIGTERM child exited early ({tproc.returncode}): {out_s}\n{err_s}")
+                time.sleep(0.05)
+            self.assertIsNotNone(tinfo, "SIGTERM child did not reach ready state")
+            assert tinfo is not None
+            bpid_t = int(tinfo["backend_pid"])
+            sdir_path = Path(tinfo["stage_dir"])
+            tok_path_t = Path(tinfo["token_path"])
+            # Before SIGTERM: backend alive, stage_dir exists, agent.token exists.
+            os.kill(bpid_t, 0)
+            self.assertTrue(sdir_path.is_dir())
+            self.assertTrue(tok_path_t.is_file())
+
+            # Send SIGTERM to runner -> runner MUST exit, backend PID MUST exit, stage_dir & agent.token MUST be deleted!
+            os.kill(tproc.pid, signal.SIGTERM)
+            rc_t = tproc.wait(timeout=10.0)
+            self.assertEqual(rc_t, 128 + int(signal.SIGTERM))
+
+            backend_dead = False
+            dl_dead = time.monotonic() + 5.0
+            while time.monotonic() < dl_dead:
+                try:
+                    os.kill(bpid_t, 0)
+                except ProcessLookupError:
+                    backend_dead = True
+                    break
+                time.sleep(0.05)
+            self.assertTrue(backend_dead, f"backend pid={bpid_t} still alive after runner SIGTERM")
+            self.assertFalse(sdir_path.exists(), f"stage_dir still exists after runner SIGTERM: {sdir_path}")
+            self.assertFalse(tok_path_t.exists(), f"agent.token still exists after runner SIGTERM: {tok_path_t}")
+        finally:
+            if tproc.poll() is None:
+                tproc.kill()
+                tproc.wait(timeout=5.0)
+            if tproc.stdout is not None:
+                tproc.stdout.close()
+            if tproc.stderr is not None:
+                tproc.stderr.close()
+            if tinfo is not None:
+                try:
+                    os.kill(int(tinfo["backend_pid"]), signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                rb._unlock_and_remove_stage_dir(Path(tinfo["stage_dir"]))
 
     def test_zzz_real_host_fixed_roots_untouched_after_suite(self) -> None:
         """Test (k): real /var/lib/rsia-eval-ledger, /var/lib/rsia-eval-ledger-init, and /var/tmp/rsia-eval-root/ledger existence matches pre-suite snapshot."""

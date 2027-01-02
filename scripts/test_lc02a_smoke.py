@@ -3862,6 +3862,25 @@ class Lc02aLoopbackSmokeTests(unittest.TestCase):
                 finally:
                     git_cfg_path.write_text(orig_git_cfg, encoding="utf-8")
 
+    def test_verify_real_rsia_kernel_handle_smoke_isolation_and_refusal(self) -> None:
+        """Offline real-rsia kernel handle smoke runs in an isolated child without mutating parent REGISTERED_KERNEL_BINARY_SHA256 and fails closed on invalid binaries (plan2:LC-02a)."""
+        from eval.memmin import rsia_backend
+
+        self.assertEqual(rsia_backend.REGISTERED_KERNEL_BINARY_SHA256, "")
+        with tempfile.TemporaryDirectory(prefix="rsia-handle-smoke-test-") as td:
+            base = Path(td)
+            fake_script = base / "not-an-elf"
+            fake_script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            os.chmod(fake_script, 0o755)
+            fake_sha = hashlib.sha256(fake_script.read_bytes()).hexdigest()
+            res = self.smoke.verify_real_rsia_kernel_handle_smoke(
+                fake_script,
+                expected_sha256=fake_sha,
+                work_root=base,
+            )
+            self.assertFalse(res["passed"])
+            self.assertEqual(rsia_backend.REGISTERED_KERNEL_BINARY_SHA256, "")
+
 
 if __name__ == "__main__":
     unittest.main()

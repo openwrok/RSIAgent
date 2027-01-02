@@ -8,6 +8,9 @@ probes, and deterministic teardown.
 """
 from __future__ import annotations
 
+import atexit
+import contextlib
+import ctypes
 import errno
 import hashlib
 import hmac
@@ -18,9 +21,11 @@ import platform
 import re
 import secrets
 import shutil
+import signal
 import socket
 import sqlite3
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -28,7 +33,7 @@ import threading
 import time
 import tomllib
 from dataclasses import dataclass
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Iterator, Mapping, Sequence
 import urllib.error
 import urllib.request
 import zlib
@@ -87,6 +92,18 @@ _PROCESS_TAG_BUILD_SECRET = secrets.token_bytes(32)
 # Per-process secret used to bind live VerifiedKernelHandle instances minted
 # exclusively by verify_registered_kernel_binary_for_paid_entry.
 _PROCESS_KERNEL_HANDLE_SECRET = secrets.token_bytes(32)
+_ELF_MAGIC = b"\x7fELF"
+KERNEL_ATTEMPT_RECORD_NAME = "kernel_attempt.json"
+KERNEL_ATTEMPT_RECORD_SCHEMA = "rsia.kernel_attempt_record.v1"
+_PR_SET_PDEATHSIG = 1
+_SOCKET_INODE_RE = re.compile(r"\Asocket:\[(\d+)\]\Z")
+_RLOCK_TYPE = type(threading.RLock())
+_ACTIVE_HANDLES_LOCK = threading.Lock()
+_ACTIVE_KERNEL_HANDLES: set[Any] = set()
+_SIGNAL_CLEANUP_LOCK = threading.Lock()
+_SIGNAL_CLEANUP_IN_PROGRESS = False
+_LIBC_PRCTL_CACHE: Any = None
+_LIBC_PRCTL_LOADED = False
 
 # Strictly allowlisted host keys passed to `cargo build` when compiling the
 # pinned rsia-v1.0.1-kernel tag in a clean detached worktree. Never inherit
@@ -1575,6 +1592,302 @@ def _require_linux_for_paid_kernel() -> None:
         )
 
 
+def _fsync_dir(path: Path) -> None:
+    """Best-effort strict fsync on a directory file descriptor."""
+    dir_fd = os.open(os.fsencode(str(path)), os.O_RDONLY)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
+def _strict_json_loads_no_dup(raw: str) -> Any:
+    def _pairs_hook(pairs: Sequence[tuple[str, Any]]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for k, v in pairs:
+            if k in out:
+                raise ValueError(f"duplicate JSON key: {k!r}")
+            out[k] = v
+        return out
+
+    return json.loads(raw, object_pairs_hook=_pairs_hook)
+
+
+def persist_kernel_attempt_record(
+    instance_dir: Path,
+    *,
+    arm_run_id: str,
+    kernel_binary_sha256: str,
+) -> Path:
+    """Durably persist `{arm_run_id, kernel_binary_sha256}` with fsync BEFORE spawning backend."""
+    if type(arm_run_id) is not str or not arm_run_id:
+        raise PaidKernelIdentityError("kernel attempt record requires non-empty arm_run_id")
+    if not _is_sha256_hex(kernel_binary_sha256):
+        raise PaidKernelIdentityError(
+            "kernel attempt record requires 64-hex lowercase kernel_binary_sha256"
+        )
+    inst_dir = Path(instance_dir)
+    try:
+        dir_st = os.lstat(inst_dir)
+    except OSError as exc:
+        raise PaidKernelIdentityError(
+            f"kernel attempt record instance_dir missing or unreadable: {inst_dir}: {exc}"
+        ) from exc
+    if stat.S_ISLNK(dir_st.st_mode) or not stat.S_ISDIR(dir_st.st_mode):
+        raise PaidKernelIdentityError(
+            f"kernel attempt record instance_dir is not a real directory: {inst_dir}"
+        )
+    rec_path = inst_dir / KERNEL_ATTEMPT_RECORD_NAME
+    payload = (
+        json.dumps(
+            {
+                "schema": KERNEL_ATTEMPT_RECORD_SCHEMA,
+                "arm_run_id": arm_run_id,
+                "kernel_binary_sha256": kernel_binary_sha256,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        + "\n"
+    ).encode("utf-8")
+    try:
+        fd = os.open(
+            os.fsencode(str(rec_path)),
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+        )
+        try:
+            view = memoryview(payload)
+            written = 0
+            while written < len(view):
+                n = os.write(fd, view[written:])
+                if n <= 0:
+                    raise OSError("short write while persisting kernel_attempt.json")
+                written += n
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        _fsync_dir(inst_dir)
+        _fsync_dir(inst_dir.parent)
+    except OSError as exc:
+        raise PaidKernelIdentityError(
+            f"failed to persist durable kernel attempt record at {rec_path}: {exc}"
+        ) from exc
+    return rec_path
+
+
+def read_kernel_attempt_record_strict(
+    instance_dir: Path,
+    *,
+    expected_arm_run_id: str,
+) -> str:
+    """Strictly read and validate `<instance_dir>/kernel_attempt.json`, returning 64-hex digest."""
+    if type(expected_arm_run_id) is not str or not expected_arm_run_id:
+        raise PaidKernelIdentityError("expected_arm_run_id must be a non-empty string")
+    inst_dir = Path(instance_dir)
+    try:
+        dir_st = os.lstat(inst_dir)
+    except OSError as exc:
+        raise PaidKernelIdentityError(
+            f"prior attempt instance directory missing or unreadable ({inst_dir}): {exc}"
+        ) from exc
+    if stat.S_ISLNK(dir_st.st_mode) or not stat.S_ISDIR(dir_st.st_mode):
+        raise PaidKernelIdentityError(
+            f"prior attempt instance directory is not a real directory: {inst_dir}"
+        )
+    rec_path = inst_dir / KERNEL_ATTEMPT_RECORD_NAME
+    try:
+        fd = os.open(
+            os.fsencode(str(rec_path)),
+            os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0),
+        )
+    except OSError as exc:
+        raise PaidKernelIdentityError(
+            f"prior attempt kernel digest record missing or unreadable ({rec_path}): {exc}"
+        ) from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > 4096:
+            raise PaidKernelIdentityError(
+                f"prior attempt kernel digest record is not a valid regular file: {rec_path}"
+            )
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw = fh.read(4097)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(raw) > 4096:
+        raise PaidKernelIdentityError(
+            f"prior attempt kernel digest record exceeds size cap: {rec_path}"
+        )
+    try:
+        doc = _strict_json_loads_no_dup(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise PaidKernelIdentityError(
+            f"corrupt prior attempt kernel digest record ({rec_path}): {exc}"
+        ) from exc
+    if not isinstance(doc, dict):
+        raise PaidKernelIdentityError(
+            f"prior attempt kernel digest record must be a JSON object: {rec_path}"
+        )
+    if doc.get("schema") != KERNEL_ATTEMPT_RECORD_SCHEMA:
+        raise PaidKernelIdentityError(
+            f"prior attempt kernel digest record has invalid schema ({doc.get('schema')!r}): {rec_path}"
+        )
+    if doc.get("arm_run_id") != expected_arm_run_id:
+        raise PaidKernelIdentityError(
+            f"prior attempt kernel digest record arm_run_id ({doc.get('arm_run_id')!r}) "
+            f"does not match expected {expected_arm_run_id!r}"
+        )
+    digest = doc.get("kernel_binary_sha256")
+    if not _is_sha256_hex(digest):
+        raise PaidKernelIdentityError(
+            f"prior attempt kernel digest record has invalid kernel_binary_sha256: {digest!r}"
+        )
+    return digest
+
+
+def _verify_elf_executable_header(fd: int) -> None:
+    """Verify open binary fd starts with the 4-byte ELF magic header before any execution."""
+    try:
+        magic = os.pread(fd, 4, 0)
+    except OSError as exc:
+        raise PaidKernelIdentityError(
+            f"paid evaluation refused: cannot read executable header from binary fd: {exc}"
+        ) from exc
+    if magic != _ELF_MAGIC:
+        raise PaidKernelIdentityError(
+            "paid evaluation refused: staged binary is not a native ELF executable "
+            f"(header={magic!r})"
+        )
+
+
+def _parse_proc_net_tcp_listen_inodes(
+    proc_net_tcp_text: str,
+    *,
+    port: int,
+    host: str = "127.0.0.1",
+) -> frozenset[str]:
+    """Extract socket inode strings in TCP_LISTEN (0A) state on `<host>:<port>` from /proc/net/tcp text."""
+    port_i = int(port)
+    if not (1 <= port_i <= 65535):
+        raise ValueError(f"invalid TCP port: {port!r}")
+    packed_ip = struct.unpack("=I", socket.inet_aton(host))[0]
+    expected_local = f"{packed_ip:08X}:{port_i:04X}"
+    inodes: set[str] = set()
+    for line_idx, raw_line in enumerate(proc_net_tcp_text.splitlines()):
+        if line_idx == 0:
+            continue
+        parts = raw_line.split()
+        if len(parts) < 10:
+            continue
+        if parts[1].upper() != expected_local:
+            continue
+        if parts[3].upper() != "0A":
+            continue
+        inode_str = parts[9]
+        if inode_str.isdigit() and int(inode_str) > 0:
+            inodes.add(inode_str)
+    return frozenset(inodes)
+
+
+def _read_proc_pid_socket_inodes(pid: int) -> frozenset[str]:
+    """Return all `socket:[<inode>]` inodes held open in `/proc/<pid>/fd` on Linux."""
+    inodes: set[str] = set()
+    fd_dir = f"/proc/{int(pid)}/fd"
+    with os.scandir(fd_dir) as entries:
+        for entry in entries:
+            try:
+                target = os.readlink(entry.path)
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            m = _SOCKET_INODE_RE.match(target)
+            if m is not None:
+                inodes.add(m.group(1))
+    return frozenset(inodes)
+
+
+def _verify_listening_socket_owned_by_pid(
+    pid: int,
+    port: int,
+    *,
+    proc_net_tcp_path: Path = Path("/proc/net/tcp"),
+) -> None:
+    """Verify the loopback listening TCP socket on `127.0.0.1:<port>` belongs exclusively to `pid`."""
+    _require_linux_for_paid_kernel()
+    try:
+        tcp_text = Path(proc_net_tcp_path).read_text(encoding="ascii", errors="strict")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise PaidKernelIdentityError(
+            f"paid evaluation refused: cannot read {proc_net_tcp_path}: {exc}"
+        ) from exc
+    listen_inodes = _parse_proc_net_tcp_listen_inodes(tcp_text, port=int(port), host="127.0.0.1")
+    if not listen_inodes:
+        raise PaidKernelIdentityError(
+            f"paid evaluation refused: no TCP_LISTEN socket for 127.0.0.1:{int(port)} "
+            f"in {proc_net_tcp_path}"
+        )
+    try:
+        pid_inodes = _read_proc_pid_socket_inodes(int(pid))
+    except (FileNotFoundError, ProcessLookupError) as exc:
+        raise ManagedBackendExitedError(
+            f"managed kernel backend process (pid={int(pid)}) exited during socket ownership check"
+        ) from exc
+    except OSError as exc:
+        raise PaidKernelIdentityError(
+            f"paid evaluation refused: cannot inspect /proc/{int(pid)}/fd for socket ownership: {exc}"
+        ) from exc
+    if not listen_inodes.issubset(pid_inodes):
+        raise PaidKernelIdentityError(
+            f"paid evaluation refused: listening socket on 127.0.0.1:{int(port)} "
+            f"(inodes={sorted(listen_inodes)}) is not exclusively owned by backend pid={int(pid)}"
+        )
+
+
+def _get_libc_prctl() -> Any:
+    """Load libc `prctl` symbol once on Linux before forking child processes."""
+    global _LIBC_PRCTL_CACHE, _LIBC_PRCTL_LOADED
+    if _LIBC_PRCTL_LOADED:
+        return _LIBC_PRCTL_CACHE
+    _LIBC_PRCTL_LOADED = True
+    if platform.system() != "Linux":
+        _LIBC_PRCTL_CACHE = None
+        return None
+    libc = ctypes.CDLL("libc.so.6", use_errno=True)
+    prctl_fn = libc.prctl
+    prctl_fn.argtypes = [
+        ctypes.c_int,
+        ctypes.c_ulong,
+        ctypes.c_ulong,
+        ctypes.c_ulong,
+        ctypes.c_ulong,
+    ]
+    prctl_fn.restype = ctypes.c_int
+    _LIBC_PRCTL_CACHE = prctl_fn
+    return _LIBC_PRCTL_CACHE
+
+
+def _make_pdeathsig_preexec_fn(parent_pid: int) -> Callable[[], None] | None:
+    """Build a Linux `preexec_fn` setting PR_SET_PDEATHSIG(SIGTERM) with ppid race guard."""
+    if platform.system() != "Linux":
+        return None
+    prctl_fn = _get_libc_prctl()
+    if prctl_fn is None:
+        return None
+    expected_ppid = int(parent_pid)
+    term_sig = int(signal.SIGTERM)
+
+    def _set_pdeathsig() -> None:
+        rc = prctl_fn(_PR_SET_PDEATHSIG, term_sig, 0, 0, 0)
+        if rc != 0:
+            os._exit(127)
+        if os.getppid() != expected_ppid:
+            os._exit(127)
+
+    return _set_pdeathsig
+
+
 def _stat_proc_pid_exe(pid: int) -> tuple[int, int]:
     """Return (st_dev, st_ino) of /proc/<pid>/exe on Linux."""
     st = os.stat(f"/proc/{int(pid)}/exe")
@@ -1590,7 +1903,7 @@ def _spawn_from_exec_fd(
     stdout: Any = None,
     stderr: Any = None,
 ) -> subprocess.Popen[bytes]:
-    """Spawn a child process strictly via /proc/self/fd/<N> from a verified open read-only fd."""
+    """Spawn a child process strictly via /proc/self/fd/<N> from a verified open read-only ELF fd."""
     _require_linux_for_paid_kernel()
     fd_st = os.fstat(exec_fd)
     if not stat.S_ISREG(fd_st.st_mode) or fd_st.st_uid != os.geteuid():
@@ -1601,6 +1914,8 @@ def _spawn_from_exec_fd(
         raise PaidKernelIdentityError(
             f"paid evaluation refused: verified binary fd mode must be 0500 (got {oct(stat.S_IMODE(fd_st.st_mode))})"
         )
+    _verify_elf_executable_header(exec_fd)
+    preexec_fn = _make_pdeathsig_preexec_fn(os.getpid())
     dup_fd = os.dup(exec_fd)
     try:
         fd_path = f"/proc/self/fd/{dup_fd}"
@@ -1612,6 +1927,7 @@ def _spawn_from_exec_fd(
             stderr=stderr,
             env=dict(env),
             pass_fds=(dup_fd,),
+            preexec_fn=preexec_fn,
         )
     finally:
         os.close(dup_fd)
@@ -2032,6 +2348,8 @@ def _copy_and_hash_binary_from_single_fd(
             raise PaidKernelIdentityError(
                 "paid evaluation refused: reopened staged binary fd does not match copied inode/mode"
             )
+        # Pre-execution ELF magic check: refuse scripts (#!) and non-ELF files before launching anything.
+        _verify_elf_executable_header(staged_fd)
         return (
             stage_dir,
             staged_bin,
@@ -2295,18 +2613,129 @@ def _surrogate_mode_for_arm(arm: str) -> str | None:
     return None
 
 
+def _require_exact_verified_handle(handle: Any) -> "VerifiedKernelHandle":
+    """Require exact `VerifiedKernelHandle` class (refuse subclasses and duck objects)."""
+    if type(handle) is not VerifiedKernelHandle:
+        raise PaidKernelIdentityError(
+            "paid evaluation refused: exact VerifiedKernelHandle instance is required "
+            f"(got {type(handle).__name__})"
+        )
+    return handle
+
+
+def _get_handle_lock(handle: Any) -> Any:
+    _require_exact_verified_handle(handle)
+    try:
+        lock = object.__getattribute__(handle, "_lock")
+    except AttributeError as exc:
+        raise PaidKernelIdentityError(
+            "paid evaluation refused: uninitialized or forged VerifiedKernelHandle"
+        ) from exc
+    if type(lock) is not _RLOCK_TYPE:
+        raise PaidKernelIdentityError(
+            "paid evaluation refused: forged or tampered VerifiedKernelHandle lock"
+        )
+    return lock
+
+
+def cleanup_all_active_kernel_handles() -> None:
+    """Stop every live managed backend/surrogate and remove every private staging directory."""
+    with _ACTIVE_HANDLES_LOCK:
+        handles = list(_ACTIVE_KERNEL_HANDLES)
+    for h in handles:
+        try:
+            if type(h) is VerifiedKernelHandle:
+                VerifiedKernelHandle.close(h)
+        except Exception:
+            pass
+
+
+atexit.register(cleanup_all_active_kernel_handles)
+
+
+@contextlib.contextmanager
+def install_kernel_handle_signal_cleanup() -> Iterator[None]:
+    """Install main-thread SIGTERM/SIGINT handlers that close all active VerifiedKernelHandles."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    prev_handlers: dict[int, Any] = {}
+
+    def _handle_termination_signal(signum: int, _frame: Any) -> None:
+        global _SIGNAL_CLEANUP_IN_PROGRESS
+        with _SIGNAL_CLEANUP_LOCK:
+            if _SIGNAL_CLEANUP_IN_PROGRESS:
+                return
+            _SIGNAL_CLEANUP_IN_PROGRESS = True
+        try:
+            cleanup_all_active_kernel_handles()
+        finally:
+            with _SIGNAL_CLEANUP_LOCK:
+                _SIGNAL_CLEANUP_IN_PROGRESS = False
+        raise SystemExit(128 + int(signum))
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            prev_handlers[int(sig)] = signal.getsignal(sig)
+            signal.signal(sig, _handle_termination_signal)
+        except (OSError, ValueError):
+            pass
+    try:
+        yield
+    finally:
+        for sig_num, prev in prev_handlers.items():
+            try:
+                signal.signal(sig_num, prev)
+            except (OSError, ValueError):
+                pass
+
+
 class VerifiedKernelHandle:
     """Process-bound handle owning a private staged verified `rsia` fd and per-attempt backend/surrogate lifecycle.
 
     Minted exclusively by `verify_registered_kernel_binary_for_paid_entry`.
-    External callers cannot forge a valid handle, registered digest is read
-    exclusively from the module constant `REGISTERED_KERNEL_BINARY_SHA256`,
-    each attempt launches a fresh isolated `rsia serve` strictly via
-    `/proc/self/fd/<N>` against a brand-new empty DB under
+    Uses strict `__slots__` (no `__dict__`), exact-type checks (`type(h) is
+    VerifiedKernelHandle`), and unbound class-method verification so subclasses
+    and `__class__`-spoofed duck objects are refused even when
+    `REGISTERED_KERNEL_BINARY_SHA256` is empty. External callers cannot forge a
+    valid handle, registered digest is read exclusively from the module constant
+    `REGISTERED_KERNEL_BINARY_SHA256`, each attempt durably persists
+    `kernel_attempt.json` before launching a fresh isolated `rsia serve`
+    strictly via `/proc/self/fd/<N>` against a brand-new empty DB under
     `<eval_root>/<registration_id>/instances/<arm_run_id>/` (plus a fresh
-    `MemMinSurrogateServer` for Gate 0 arms), and never reuses or restarts an
-    instance in place.
+    `MemMinSurrogateServer` for Gate 0 arms), verifies listening socket PID
+    ownership before probing `/v1/health` or handing out tokens, and never
+    reuses or restarts an instance in place.
     """
+
+    __slots__ = (
+        "_lock",
+        "_handle_id",
+        "_stage_dir",
+        "_staged_binary_path",
+        "_staged_fd",
+        "_source_binary_path",
+        "_binary_sha256",
+        "_staged_dev",
+        "_staged_ino",
+        "_registered_sha256",
+        "_verified_info",
+        "_canonical_tools_list_bytes",
+        "_process_token",
+        "_closed",
+        "_active_arm_run_id",
+        "_active_serve",
+        "_active_surrogate",
+        "_active_pid",
+        "_active_backend_port",
+        "_active_backend_token",
+        "_active_port",
+        "_active_http_token",
+        "_managed_launches",
+        "_used_arm_run_ids",
+        "_attempt_history",
+    )
 
     def __init__(
         self,
@@ -2349,6 +2778,8 @@ class VerifiedKernelHandle:
         self._managed_launches = 0
         self._used_arm_run_ids: set[str] = set()
         self._attempt_history: list[dict[str, Any]] = []
+        with _ACTIVE_HANDLES_LOCK:
+            _ACTIVE_KERNEL_HANDLES.add(self)
 
     @property
     def handle_id(self) -> str:
@@ -2414,46 +2845,76 @@ class VerifiedKernelHandle:
             return [dict(item) for item in self._attempt_history]
 
     def verify_handle_integrity(self) -> None:
-        """Fail closed unless on Linux, unclosed, HMAC-authentic, matching module constant, and staged fd intact."""
-        with self._lock:
+        """Fail closed unless exact class, Linux, unclosed, HMAC-authentic, matching module constant, and staged fd intact."""
+        lock = _get_handle_lock(self)
+        with lock:
             _require_linux_for_paid_kernel()
-            if self._closed or self._staged_fd is None:
+            try:
+                closed = object.__getattribute__(self, "_closed")
+                staged_fd = object.__getattribute__(self, "_staged_fd")
+                registered_sha256 = object.__getattribute__(self, "_registered_sha256")
+                binary_sha256 = object.__getattribute__(self, "_binary_sha256")
+                verified_info = object.__getattribute__(self, "_verified_info")
+                handle_id = object.__getattribute__(self, "_handle_id")
+                stage_dir = object.__getattribute__(self, "_stage_dir")
+                staged_binary_path = object.__getattribute__(self, "_staged_binary_path")
+                staged_dev = object.__getattribute__(self, "_staged_dev")
+                staged_ino = object.__getattribute__(self, "_staged_ino")
+                process_token = object.__getattribute__(self, "_process_token")
+            except AttributeError as exc:
+                raise PaidKernelIdentityError(
+                    "paid evaluation refused: forged or uninitialized VerifiedKernelHandle"
+                ) from exc
+            if closed is not False or type(staged_fd) is not int or staged_fd < 0:
                 raise PaidKernelIdentityError(
                     "paid evaluation refused: VerifiedKernelHandle has been closed"
                 )
             reg_norm = _authoritative_registered_digest()
             if (
-                not hmac.compare_digest(self._registered_sha256, reg_norm)
-                or not hmac.compare_digest(self._binary_sha256, reg_norm)
+                type(registered_sha256) is not str
+                or type(binary_sha256) is not str
+                or not hmac.compare_digest(registered_sha256, reg_norm)
+                or not hmac.compare_digest(binary_sha256, reg_norm)
             ):
                 raise PaidKernelIdentityError(
                     "paid evaluation refused: VerifiedKernelHandle digest does not match REGISTERED_KERNEL_BINARY_SHA256"
                 )
-            require_registered_kernel_binary_for_paid_entry(self._verified_info)
+            require_registered_kernel_binary_for_paid_entry(verified_info)
+            if (
+                type(handle_id) is not str
+                or not isinstance(stage_dir, Path)
+                or not isinstance(staged_binary_path, Path)
+                or type(staged_dev) is not int
+                or type(staged_ino) is not int
+                or not isinstance(verified_info, Mapping)
+            ):
+                raise PaidKernelIdentityError(
+                    "paid evaluation refused: forged or malformed VerifiedKernelHandle fields"
+                )
             expected_token = _compute_kernel_handle_hmac(
-                handle_id=self._handle_id,
-                stage_dir=self._stage_dir,
-                staged_binary_path=self._staged_binary_path,
-                binary_sha256=self._binary_sha256,
-                staged_dev=self._staged_dev,
-                staged_ino=self._staged_ino,
-                registered_sha256=self._registered_sha256,
-                git_sha=str(self._verified_info.get("binary_git_sha", "")),
-                schema_bundle_sha256=str(self._verified_info.get("schema_bundle_sha256", "")),
+                handle_id=handle_id,
+                stage_dir=stage_dir,
+                staged_binary_path=staged_binary_path,
+                binary_sha256=binary_sha256,
+                staged_dev=staged_dev,
+                staged_ino=staged_ino,
+                registered_sha256=registered_sha256,
+                git_sha=str(verified_info.get("binary_git_sha", "")),
+                schema_bundle_sha256=str(verified_info.get("schema_bundle_sha256", "")),
             )
-            if not isinstance(self._process_token, (bytes, bytearray)) or not hmac.compare_digest(
-                bytes(self._process_token), expected_token
+            if not isinstance(process_token, (bytes, bytearray)) or not hmac.compare_digest(
+                bytes(process_token), expected_token
             ):
                 raise PaidKernelIdentityError(
                     "paid evaluation refused: forged or tampered VerifiedKernelHandle"
                 )
             _verify_staged_fd_and_dir(
-                self._stage_dir,
-                self._staged_binary_path,
-                self._staged_fd,
-                expected_sha256=self._binary_sha256,
-                expected_dev=self._staged_dev,
-                expected_ino=self._staged_ino,
+                stage_dir,
+                staged_binary_path,
+                staged_fd,
+                expected_sha256=binary_sha256,
+                expected_dev=staged_dev,
+                expected_ino=staged_ino,
             )
 
     def start_arm_attempt(
@@ -2469,11 +2930,16 @@ class VerifiedKernelHandle:
     ) -> tuple[int, str, int]:
         """Start a fresh per-attempt backend (and surrogate for Gate 0 arms) strictly from verified exec_fd.
 
+        Durably persists `{arm_run_id, kernel_binary_sha256}` to
+        `<instance_dir>/kernel_attempt.json` (with fsync) BEFORE spawning any
+        backend process, verifies `/proc/<pid>/exe` and listening socket PID
+        ownership BEFORE probing `/v1/health` or handing out tokens, and
+        refuses to reuse any previous `arm_run_id` or existing `instance_dir`.
         Returns `(sandbox_arm_port, sandbox_agent_token, backend_pid)`.
-        Refuses to reuse any previous `arm_run_id` or existing `instance_dir`.
         """
-        with self._lock:
-            self.verify_handle_integrity()
+        lock = _get_handle_lock(self)
+        with lock:
+            VerifiedKernelHandle.verify_handle_integrity(self)
             assert self._staged_fd is not None
             if not isinstance(arm_run_id, str) or not arm_run_id:
                 raise PaidKernelIdentityError("paid evaluation refused: arm_run_id is required")
@@ -2481,7 +2947,7 @@ class VerifiedKernelHandle:
                 raise PaidKernelIdentityError(
                     f"paid evaluation refused: refusing to reuse or restart arm_run_id {arm_run_id!r}"
                 )
-            self.stop_arm_attempt()
+            VerifiedKernelHandle.stop_arm_attempt(self)
 
             inst_dir = Path(instance_dir).resolve()
             if os.path.lexists(inst_dir):
@@ -2490,6 +2956,11 @@ class VerifiedKernelHandle:
                 )
             inst_dir.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             os.mkdir(inst_dir, 0o700)
+            persist_kernel_attempt_record(
+                inst_dir,
+                arm_run_id=arm_run_id,
+                kernel_binary_sha256=self._binary_sha256,
+            )
             db_path = inst_dir / "rsia.sqlite3"
             forb = {int(p) for p in forbidden_ports if p is not None}
 
@@ -2525,6 +2996,7 @@ class VerifiedKernelHandle:
                         expected_dev=self._staged_dev,
                         expected_ino=self._staged_ino,
                     )
+                    _verify_listening_socket_owned_by_pid(int(proc.pid), int(srv.port))
                     health_v1 = srv.fetch_v1_health(timeout_secs=min(10.0, startup_timeout_secs))
                     _verify_health_payload_matches_kernel(health_v1)
                     _probe_wrong_token_rejected(
@@ -2634,22 +3106,24 @@ class VerifiedKernelHandle:
         self, arm_run_id: str, subtask_id: str, transcript: str
     ) -> int:
         """Forward completed session transcript to the active arm surrogate (no-op when absent)."""
-        with self._lock:
+        lock = _get_handle_lock(self)
+        with lock:
             surr = self._active_surrogate
             if surr is None:
                 return 0
             return int(surr.ingest_session_transcript(arm_run_id, subtask_id, transcript))
 
     def assert_backend_alive(self, *, timeout_secs: float = 5.0) -> None:
-        """Verify managed backend process is alive, matches verified fd via /proc/pid/exe, and answers /v1/health.
+        """Verify managed backend process is alive, matches verified fd via /proc/pid/exe, owns its listening socket, and answers /v1/health.
 
         Raises `ManagedBackendExitedError` when the child exited or lost
         connectivity mid-attempt (eligible for infra_failure rerun), and raises
-        `PaidKernelIdentityError` on handle tampering, constant mismatch, or
-        /proc/<pid>/exe mismatch (immediate fail-closed refusal).
+        `PaidKernelIdentityError` on handle tampering, constant mismatch, socket
+        hijack, or `/proc/<pid>/exe` mismatch (immediate fail-closed refusal).
         """
-        with self._lock:
-            self.verify_handle_integrity()
+        lock = _get_handle_lock(self)
+        with lock:
+            VerifiedKernelHandle.verify_handle_integrity(self)
             assert self._staged_fd is not None
             srv = self._active_serve
             proc = None if srv is None else srv._proc
@@ -2676,6 +3150,7 @@ class VerifiedKernelHandle:
                     expected_dev=self._staged_dev,
                     expected_ino=self._staged_ino,
                 )
+                _verify_listening_socket_owned_by_pid(int(proc.pid), int(srv.port))
                 try:
                     health_v1 = srv.fetch_v1_health(timeout_secs=timeout_secs)
                 except Exception as exc:
@@ -2716,20 +3191,21 @@ class VerifiedKernelHandle:
                         f"managed kernel backend process (pid={self._active_pid}) exited during health check"
                     )
             except ManagedBackendExitedError:
-                self.stop_arm_attempt()
+                VerifiedKernelHandle.stop_arm_attempt(self)
                 raise
             except PaidKernelIdentityError:
-                self.stop_arm_attempt()
+                VerifiedKernelHandle.stop_arm_attempt(self)
                 raise
             except Exception as exc:
-                self.stop_arm_attempt()
+                VerifiedKernelHandle.stop_arm_attempt(self)
                 raise ManagedBackendExitedError(
                     f"managed kernel backend liveness check failed: {exc}"
                 ) from exc
 
     def stop_arm_attempt(self) -> None:
         """Stop both the active surrogate server and managed `rsia serve` process if running."""
-        with self._lock:
+        lock = _get_handle_lock(self)
+        with lock:
             surr = self._active_surrogate
             srv = self._active_serve
             self._active_arm_run_id = None
@@ -2753,7 +3229,7 @@ class VerifiedKernelHandle:
 
     def stop_backend(self) -> None:
         """Alias for `stop_arm_attempt`."""
-        self.stop_arm_attempt()
+        VerifiedKernelHandle.stop_arm_attempt(self)
 
     def finalize_summary_identity(
         self,
@@ -2770,8 +3246,9 @@ class VerifiedKernelHandle:
         outcome row carrying matching `kernel_binary_sha256` and positive
         `backend_pid`.
         """
-        with self._lock:
-            self.verify_handle_integrity()
+        lock = _get_handle_lock(self)
+        with lock:
+            VerifiedKernelHandle.verify_handle_integrity(self)
             if not all_arms_completed or not outcomes:
                 return summary
             if expected_outcome_count is not None and len(outcomes) != int(expected_outcome_count):
@@ -2786,15 +3263,18 @@ class VerifiedKernelHandle:
                     or row_pid <= 0
                 ):
                     return summary
-            summary["backend_identity"] = self.backend_identity
+            summary["backend_identity"] = VerifiedKernelHandle.backend_identity.fget(self)
             summary["verified_kernel_binary_sha256"] = self._binary_sha256
             summary["managed_kernel_launches"] = self._managed_launches
             return summary
 
     def close(self) -> None:
         """Stop any active backend/surrogate, close staged fd, invalidate handle, and delete stage_dir."""
-        with self._lock:
-            self.stop_arm_attempt()
+        lock = _get_handle_lock(self)
+        with _ACTIVE_HANDLES_LOCK:
+            _ACTIVE_KERNEL_HANDLES.discard(self)
+        with lock:
+            VerifiedKernelHandle.stop_arm_attempt(self)
             self._closed = True
             fd = self._staged_fd
             self._staged_fd = None
@@ -2806,27 +3286,25 @@ class VerifiedKernelHandle:
             _unlock_and_remove_stage_dir(self._stage_dir)
 
     def __enter__(self) -> "VerifiedKernelHandle":
+        _require_exact_verified_handle(self)
         return self
 
     def __exit__(self, _exc_type: Any, _exc_val: Any, _exc_tb: Any) -> None:
-        self.close()
+        VerifiedKernelHandle.close(self)
 
     def __del__(self) -> None:
         try:
-            self.close()
+            if type(self) is VerifiedKernelHandle:
+                VerifiedKernelHandle.close(self)
         except Exception:
             pass
 
 
 def verify_registered_kernel_handle(handle: Any) -> VerifiedKernelHandle:
-    """Validate that `handle` is an untampered, unclosed, registered-digest `VerifiedKernelHandle`."""
-    if not isinstance(handle, VerifiedKernelHandle):
-        raise PaidKernelIdentityError(
-            "paid evaluation refused: valid VerifiedKernelHandle is required "
-            f"(got {type(handle).__name__})"
-        )
-    handle.verify_handle_integrity()
-    return handle
+    """Validate that `handle` is an exact, untampered, unclosed, registered-digest `VerifiedKernelHandle`."""
+    exact = _require_exact_verified_handle(handle)
+    VerifiedKernelHandle.verify_handle_integrity(exact)
+    return exact
 
 
 def verify_registered_kernel_binary_for_paid_entry(
@@ -2950,6 +3428,7 @@ def verify_registered_kernel_binary_for_paid_entry(
                     expected_dev=staged_dev,
                     expected_ino=staged_ino,
                 )
+                _verify_listening_socket_owned_by_pid(int(srv._proc.pid), int(srv.port))
                 health_v1 = srv.fetch_v1_health()
                 _verify_health_payload_matches_kernel(health_v1)
                 _probe_wrong_token_rejected(srv.base_url, valid_token=probe_token)
@@ -2960,6 +3439,7 @@ def verify_registered_kernel_binary_for_paid_entry(
                     expected_dev=staged_dev,
                     expected_ino=staged_ino,
                 )
+                _verify_listening_socket_owned_by_pid(int(srv._proc.pid), int(srv.port))
             finally:
                 srv.close()
 
@@ -3249,6 +3729,7 @@ class RsiaServeProcess:
                     stdout=self._stdout_file,
                     stderr=self._stderr_file,
                     env=clean_env,
+                    preexec_fn=_make_pdeathsig_preexec_fn(os.getpid()),
                 )
             deadline = time.monotonic() + self.startup_timeout_secs
             last_err = ""

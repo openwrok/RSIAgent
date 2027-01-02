@@ -3566,6 +3566,23 @@ def verify_unified_bwrap_real_backend_smoke(
         and health_v1_a.get("schema_digests") == health_v1_b.get("schema_digests")
     )
 
+    kernel_handle_smoke: dict[str, Any] | str = "skipped_not_v1_0_1_tag_build"
+    kernel_handle_smoke_ok = True
+    if (
+        use_live_bwrap
+        and in_process_tag_build is not None
+        and sys.platform.startswith("linux")
+        and backend_binary_info.get("matches_v1_0_1_kernel_tag") is True
+    ):
+        kernel_handle_smoke = verify_real_rsia_kernel_handle_smoke(
+            binary,
+            expected_sha256=str(backend_binary_info["binary_sha256"]),
+            work_root=base,
+        )
+        kernel_handle_smoke_ok = bool(
+            isinstance(kernel_handle_smoke, Mapping) and kernel_handle_smoke.get("passed") is True
+        )
+
     # Verify every reported backend run ID exists in SQLite (`objects` + `idempotency`).
     sqlite_check_a = rsia_backend.verify_run_ids_in_sqlite(
         db_a, namespace="lc02a-real", expected_run_ids=arm_a_run_ids, actor="arm-a-agent"
@@ -3807,6 +3824,7 @@ def verify_unified_bwrap_real_backend_smoke(
         and mcp_executed_inside_sandbox
         and len(env_dump_paths) == 6
         and health_consistent
+        and kernel_handle_smoke_ok
         and len(rsia_mcp_sha) == 64
         and arm_a_prepare_calls == 6
         and arm_b_prepare_calls == 6
@@ -3875,6 +3893,7 @@ def verify_unified_bwrap_real_backend_smoke(
         "backend_identity": backend_binary_info["backend_identity"],
         "paid_entry_eligible": backend_binary_info["paid_entry_eligible"],
         "backend_binary": backend_binary_info,
+        "kernel_handle_lifecycle_smoke": kernel_handle_smoke,
         "f7_passed": f7_passed,
         "outcome_delivered_items_by_arm": outcome_deliv_by_arm,
         "memmin_jsonl_echo_leaks": echo_leaks,
@@ -3890,6 +3909,124 @@ def verify_unified_bwrap_real_backend_smoke(
         "skill_deliveries_treat": measured_skill_treat,
         "skill_deliveries_ctrl": measured_skill_ctrl,
     }
+
+
+_REAL_KERNEL_HANDLE_SMOKE_CHILD = """
+import json
+import os
+from pathlib import Path
+import sys
+import time
+
+repo_root = sys.argv[1]
+rsia_binary = Path(sys.argv[2]).resolve()
+expected_sha = sys.argv[3].strip().lower()
+work_dir = Path(sys.argv[4]).resolve()
+sys.path.insert(0, repo_root)
+
+from eval.memmin import rsia_backend as rb
+
+assert rb.REGISTERED_KERNEL_BINARY_SHA256 == "", "source REGISTERED_KERNEL_BINARY_SHA256 must remain empty"
+rb.REGISTERED_KERNEL_BINARY_SHA256 = expected_sha
+
+inst_dir = work_dir / "instances" / "smoke-handle-attempt-0"
+handle = rb.verify_registered_kernel_binary_for_paid_entry(
+    rsia_binary=rsia_binary,
+    expected_binary_sha256=expected_sha,
+    forbidden_roots=(work_dir,),
+)
+stage_dir = rb.VerifiedKernelHandle.stage_dir.fget(handle)
+try:
+    sandbox_port, sandbox_tok, backend_pid = rb.VerifiedKernelHandle.start_arm_attempt(
+        handle,
+        arm_run_id="smoke-handle-attempt-0",
+        instance_dir=inst_dir,
+        arm="mem_min",
+        namespace="lc02a-handle-smoke",
+        actor="handle-smoke-agent",
+    )
+    assert isinstance(sandbox_tok, str) and len(sandbox_tok) >= 16
+    persisted_sha = rb.read_kernel_attempt_record_strict(
+        inst_dir, expected_arm_run_id="smoke-handle-attempt-0"
+    )
+    assert persisted_sha == expected_sha, (persisted_sha, expected_sha)
+    rb.VerifiedKernelHandle.assert_backend_alive(handle)
+    rb.VerifiedKernelHandle.stop_arm_attempt(handle)
+    pid_exited = False
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        try:
+            os.kill(backend_pid, 0)
+        except ProcessLookupError:
+            pid_exited = True
+            break
+        time.sleep(0.05)
+    assert pid_exited, f"backend pid {backend_pid} still alive after stop_arm_attempt"
+finally:
+    rb.VerifiedKernelHandle.close(handle)
+
+stage_dir_deleted = not stage_dir.exists()
+assert stage_dir_deleted, f"stage_dir still exists after close: {stage_dir}"
+print(
+    json.dumps(
+        {
+            "passed": True,
+            "binary_sha256": expected_sha,
+            "backend_pid": int(backend_pid),
+            "sandbox_port": int(sandbox_port),
+            "kernel_attempt_verified": True,
+            "pid_exited": pid_exited,
+            "stage_dir_deleted": stage_dir_deleted,
+        },
+        sort_keys=True,
+    )
+)
+"""
+
+
+def verify_real_rsia_kernel_handle_smoke(
+    rsia_binary: Path,
+    *,
+    expected_sha256: str,
+    work_root: Path,
+    timeout_secs: float = 60.0,
+) -> dict[str, Any]:
+    """Exercise VerifiedKernelHandle start/alive/stop/close on a real compiled rsia binary (offline loopback).
+
+    Runs in an isolated child Python process so the parent process's
+    `rsia_backend.REGISTERED_KERNEL_BINARY_SHA256` remains untouched (`""`).
+    """
+    smoke_dir = Path(work_root).resolve() / "kernel-handle-lifecycle-smoke"
+    smoke_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            "-c",
+            _REAL_KERNEL_HANDLE_SMOKE_CHILD,
+            str(REPO_ROOT),
+            str(Path(rsia_binary).resolve()),
+            str(expected_sha256).strip().lower(),
+            str(smoke_dir),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=float(timeout_secs),
+        check=False,
+    )
+    if proc.returncode != 0:
+        return {
+            "passed": False,
+            "returncode": int(proc.returncode),
+            "stderr": (proc.stderr or proc.stdout)[-1200:],
+        }
+    lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+    if not lines:
+        return {"passed": False, "returncode": int(proc.returncode), "stderr": "empty output"}
+    doc = json.loads(lines[-1])
+    if not isinstance(doc, dict):
+        return {"passed": False, "returncode": int(proc.returncode), "stderr": "non-object output"}
+    return doc
 
 
 def verify_real_backend_and_shared_hooks_smoke(

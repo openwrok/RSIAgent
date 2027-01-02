@@ -29,11 +29,13 @@ plan2:RV-101, plan2:RV-104, plan2:RV-107, and plan2:LC-02a.
 
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import fcntl
 from fractions import Fraction
 import hashlib
+import hmac
 import importlib
 import importlib.util
 import json
@@ -369,12 +371,24 @@ def _validate_ledger_root_for_endpoint(*, model_endpoint: str, ledger: Any) -> N
 
 
 def _validate_kernel_handle_strict(kernel_handle: Any) -> Any:
-    """Validate that `kernel_handle` is a live, untampered, registered-digest VerifiedKernelHandle."""
+    """Validate that `kernel_handle` is an exact, live, untampered, registered-digest VerifiedKernelHandle."""
     rb = _active_rsia_backend()
     try:
         return rb.verify_registered_kernel_handle(kernel_handle)
     except rb.PaidKernelIdentityError as exc:
         raise PreDispatchCheckError(str(exc)) from exc
+
+
+def _kernel_handle_prop(kernel_handle: Any, prop_name: str) -> Any:
+    """Read a VerifiedKernelHandle property via unbound class descriptor after exact-type check."""
+    rb = _active_rsia_backend()
+    if type(kernel_handle) is not rb.VerifiedKernelHandle:
+        raise PreDispatchCheckError(
+            "paid evaluation refused: exact VerifiedKernelHandle instance is required "
+            f"(got {type(kernel_handle).__name__})"
+        )
+    prop = getattr(rb.VerifiedKernelHandle, prop_name)
+    return prop.fget(kernel_handle)
 
 
 class _KernelBoundDispatchGate:
@@ -390,7 +404,7 @@ class _KernelBoundDispatchGate:
 
     def __init__(self, inner_gate: Any, kernel_handle: Any) -> None:
         self._inner_gate = inner_gate
-        self._kernel_handle = kernel_handle
+        self._kernel_handle = _validate_kernel_handle_strict(kernel_handle)
         self._lock = threading.Lock()
         self._lost_by_arm_id: dict[str, str] = {}
         self._identity_violation: str | None = None
@@ -430,7 +444,12 @@ class _KernelBoundDispatchGate:
                     layers_hit=(),
                 )
         try:
-            self._kernel_handle.assert_backend_alive()
+            if type(self._kernel_handle) is not rb.VerifiedKernelHandle:
+                raise rb.PaidKernelIdentityError(
+                    "paid evaluation refused: exact VerifiedKernelHandle instance is required "
+                    f"(got {type(self._kernel_handle).__name__})"
+                )
+            rb.VerifiedKernelHandle.assert_backend_alive(self._kernel_handle)
         except rb.ManagedBackendExitedError as exc:
             with self._lock:
                 self._lost_by_arm_id[unit_id or "__unknown__"] = str(exc)
@@ -2013,9 +2032,10 @@ class TwoArmRunner:
         factory_kernel_handle = getattr(proxy_factory, "kernel_handle", None)
         if kernel_handle is not None:
             _validate_kernel_handle_strict(kernel_handle)
-            if _paths_overlap(Path(kernel_handle.stage_dir), eval_root_p):
+            kh_stage_dir = Path(_kernel_handle_prop(kernel_handle, "stage_dir"))
+            if _paths_overlap(kh_stage_dir, eval_root_p):
                 raise PreDispatchCheckError(
-                    f"VerifiedKernelHandle stage_dir ({kernel_handle.stage_dir}) "
+                    f"VerifiedKernelHandle stage_dir ({kh_stage_dir}) "
                     f"must not overlap eval_root ({eval_root_p})"
                 )
         if factory_is_non_loopback:
@@ -2112,7 +2132,7 @@ class TwoArmRunner:
         if self.bait_credential:
             tokens.append(str(self.bait_credential))
         if self.kernel_handle is not None:
-            active_tok = getattr(self.kernel_handle, "active_http_token", None)
+            active_tok = _kernel_handle_prop(self.kernel_handle, "active_http_token")
             if isinstance(active_tok, str) and active_tok and active_tok not in tokens:
                 tokens.append(active_tok)
         try:
@@ -2138,10 +2158,10 @@ class TwoArmRunner:
             raise RunnerError(f"proxy_url missing loopback port: {sb.proxy_url!r}")
         extra_forb: list[Path] = [sb.moved_out_dir, *self.bwrap_forbidden_paths]
         if self.kernel_handle is not None:
-            stage_d = getattr(self.kernel_handle, "stage_dir", None)
+            stage_d = _kernel_handle_prop(self.kernel_handle, "stage_dir")
             if stage_d is not None:
                 extra_forb.append(Path(stage_d))
-            staged_p = getattr(self.kernel_handle, "staged_binary_path", None)
+            staged_p = _kernel_handle_prop(self.kernel_handle, "staged_binary_path")
             if staged_p is not None and Path(staged_p).parent not in extra_forb:
                 extra_forb.append(Path(staged_p).parent)
         forbidden = tuple(extra_forb)
@@ -2281,7 +2301,12 @@ class TwoArmRunner:
         assert self.kernel_handle is not None
         rb = _active_rsia_backend()
         try:
-            self.kernel_handle.assert_backend_alive()
+            if type(self.kernel_handle) is not rb.VerifiedKernelHandle:
+                raise rb.PaidKernelIdentityError(
+                    "paid evaluation refused: exact VerifiedKernelHandle instance is required "
+                    f"(got {type(self.kernel_handle).__name__})"
+                )
+            rb.VerifiedKernelHandle.assert_backend_alive(self.kernel_handle)
         except rb.PaidKernelIdentityError as exc:
             raise PreDispatchCheckError(
                 f"non-loopback model endpoint requires live managed kernel backend child process: {exc}"
@@ -2296,16 +2321,21 @@ class TwoArmRunner:
         """Check managed kernel liveness/identity; route mid-run death to InfraFailureError rerun."""
         if self.kernel_handle is None:
             return
+        rb = _active_rsia_backend()
+        if type(self.kernel_handle) is not rb.VerifiedKernelHandle:
+            raise PreDispatchCheckError(
+                "paid evaluation refused: exact VerifiedKernelHandle instance is required "
+                f"(got {type(self.kernel_handle).__name__})"
+            )
         gate = getattr(getattr(proxy, "config", None), "dispatch_gate", None)
         id_violation = getattr(gate, "identity_violation", None)
         if id_violation is not None:
-            self.kernel_handle.stop_arm_attempt()
+            rb.VerifiedKernelHandle.stop_arm_attempt(self.kernel_handle)
             raise PreDispatchCheckError(
                 f"managed kernel identity violation during dispatch: {id_violation}"
             )
         lost_fn = getattr(gate, "lost_reason_for", None)
         gate_lost = lost_fn(arm_run_id) if callable(lost_fn) else None
-        rb = _active_rsia_backend()
 
         def _has_real_budget_stop() -> bool:
             st = _read_proxy_stop_status(proxy, arm_run_id)
@@ -2322,14 +2352,14 @@ class TwoArmRunner:
             return False
 
         if gate_lost is not None:
-            self.kernel_handle.stop_arm_attempt()
+            rb.VerifiedKernelHandle.stop_arm_attempt(self.kernel_handle)
             if _has_real_budget_stop():
                 return
             raise InfraFailureError(
                 f"managed kernel backend exited during dispatch: {gate_lost}"
             )
         try:
-            self.kernel_handle.assert_backend_alive()
+            rb.VerifiedKernelHandle.assert_backend_alive(self.kernel_handle)
         except rb.ManagedBackendExitedError as exc:
             if _has_real_budget_stop():
                 return
@@ -2457,7 +2487,7 @@ class TwoArmRunner:
                     )
 
         if self.kernel_handle is not None:
-            stage_dir_p = Path(self.kernel_handle.stage_dir)
+            stage_dir_p = Path(_kernel_handle_prop(self.kernel_handle, "stage_dir"))
             for m_label, mp in mount_sources:
                 if _paths_overlap(stage_dir_p, mp):
                     raise PreDispatchCheckError(
@@ -2635,10 +2665,10 @@ class TwoArmRunner:
             if exp_path is not None:
                 forb.append(Path(exp_path))
         if self.kernel_handle is not None:
-            stage_d = getattr(self.kernel_handle, "stage_dir", None)
+            stage_d = _kernel_handle_prop(self.kernel_handle, "stage_dir")
             if stage_d is not None:
                 forb.append(Path(stage_d))
-            staged_p = getattr(self.kernel_handle, "staged_binary_path", None)
+            staged_p = _kernel_handle_prop(self.kernel_handle, "staged_binary_path")
             if staged_p is not None:
                 forb.append(Path(staged_p).parent)
         if proxy is not None:
@@ -2904,7 +2934,11 @@ class TwoArmRunner:
             row["kernel_binary_sha256"] = (
                 kernel_binary_sha256
                 if kernel_binary_sha256 is not None
-                else (self.kernel_handle.binary_sha256 if self.kernel_handle is not None else None)
+                else (
+                    _kernel_handle_prop(self.kernel_handle, "binary_sha256")
+                    if self.kernel_handle is not None
+                    else None
+                )
             )
             row["backend_pid"] = backend_pid
         if endpoint_class is not None:
@@ -2950,8 +2984,11 @@ class TwoArmRunner:
         invalid_reason = ""
         budget_stopped = False
         attempt_backend_pid: int | None = None
+        attempt_token_path: Path | None = None
         attempt_kernel_sha256: str | None = (
-            self.kernel_handle.binary_sha256 if self.kernel_handle is not None else None
+            _kernel_handle_prop(self.kernel_handle, "binary_sha256")
+            if self.kernel_handle is not None
+            else None
         )
         propagating_exc: BaseException | None = None
         try:
@@ -2979,8 +3016,14 @@ class TwoArmRunner:
                     )
                     rb = _active_rsia_backend()
                     try:
+                        if type(self.kernel_handle) is not rb.VerifiedKernelHandle:
+                            raise rb.PaidKernelIdentityError(
+                                "paid evaluation refused: exact VerifiedKernelHandle instance is required "
+                                f"(got {type(self.kernel_handle).__name__})"
+                            )
                         effective_arm_port, managed_tok, attempt_backend_pid = (
-                            self.kernel_handle.start_arm_attempt(
+                            rb.VerifiedKernelHandle.start_arm_attempt(
+                                self.kernel_handle,
                                 arm_run_id=arm_run_id,
                                 instance_dir=instance_dir,
                                 arm=spec.arm,
@@ -2997,6 +3040,7 @@ class TwoArmRunner:
                     )
                     assert isinstance(managed_tok, str) and len(managed_tok) >= 16
                     tok_path = instance_dir / "agent.token"
+                    attempt_token_path = tok_path
                     tfd = os.open(
                         os.fsencode(str(tok_path)),
                         os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
@@ -3223,8 +3267,12 @@ class TwoArmRunner:
 
                     # Feed transcript to arm memory module BEFORE grading (grader output never enters memory).
                     if self.kernel_handle is not None:
-                        self.kernel_handle.ingest_session_transcript(
-                            arm_run_id, subtask.subtask_id, exec_res.transcript
+                        rb_ing = _active_rsia_backend()
+                        rb_ing.VerifiedKernelHandle.ingest_session_transcript(
+                            self.kernel_handle,
+                            arm_run_id,
+                            subtask.subtask_id,
+                            exec_res.transcript,
                         )
                     if self.memory_ingest_fn is not None:
                         self.memory_ingest_fn(
@@ -3279,7 +3327,14 @@ class TwoArmRunner:
         finally:
             proxy.close()
             if self.kernel_handle is not None:
-                self.kernel_handle.stop_arm_attempt()
+                rb_fin = _active_rsia_backend()
+                if type(self.kernel_handle) is rb_fin.VerifiedKernelHandle:
+                    rb_fin.VerifiedKernelHandle.stop_arm_attempt(self.kernel_handle)
+            if attempt_token_path is not None:
+                try:
+                    attempt_token_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
             if isinstance(propagating_exc, InfraFailureError):
                 try:
                     propagating_exc._settled_metrics = self._extract_proxy_metrics(proxy, arm_run_id)  # type: ignore[attr-defined]
@@ -3662,12 +3717,44 @@ class TwoArmRunner:
             )
         return recovered
 
+    def _verify_prior_used_attempt_kernel_digest(
+        self,
+        *,
+        aid: str,
+        instances_parent: Path,
+        expected_ksha: str,
+    ) -> str:
+        """Read and verify `<instances_parent>/<aid>/kernel_attempt.json` against `expected_ksha`.
+
+        Never backfills a missing digest from the current handle; fails closed
+        with `PreDispatchCheckError` whenever the durable per-attempt record is
+        missing, corrupt, unreadable, or recorded under a different kernel digest.
+        """
+        rb = _active_rsia_backend()
+        try:
+            prior_ksha = rb.read_kernel_attempt_record_strict(
+                instances_parent / aid,
+                expected_arm_run_id=aid,
+            )
+        except rb.PaidKernelIdentityError as exc:
+            raise PreDispatchCheckError(
+                f"resume refused: prior used attempt {aid!r} has missing or invalid "
+                f"kernel digest record: {exc}"
+            ) from exc
+        if not hmac.compare_digest(prior_ksha, expected_ksha):
+            raise PreDispatchCheckError(
+                f"resume refused: prior used attempt {aid!r} kernel_binary_sha256 "
+                f"({prior_ksha!r}) does not match current VerifiedKernelHandle ({expected_ksha!r})"
+            )
+        return prior_ksha
+
     def _recover_missing_manifest_entries(
         self,
         *,
         existing_rows: Sequence[Mapping[str, Any]],
         manifest_entries: list[dict[str, Any]],
         runs_parent: Path,
+        instances_parent: Path | None = None,
         existing_exposure_ids: frozenset[str],
         existing_ledger_ids: frozenset[str],
     ) -> bool:
@@ -3675,6 +3762,16 @@ class TwoArmRunner:
         known_aids = {str(e.get("arm_run_id", "")) for e in manifest_entries}
         sum_fn = getattr(self.proxy_factory, "arm_spend_summary", None)
         has_ledger_sum = callable(sum_fn)
+        eff_instances_parent = (
+            instances_parent
+            if instances_parent is not None
+            else (self.eval_root / self.registration_id / "instances")
+        )
+        expected_ksha = (
+            _kernel_handle_prop(self.kernel_handle, "binary_sha256")
+            if self.kernel_handle is not None
+            else None
+        )
         recovered_any = False
 
         for row in existing_rows:
@@ -3702,6 +3799,7 @@ class TwoArmRunner:
                     matched_attempts.append((att, aid))
                 elif (
                     os.path.lexists(runs_parent / aid)
+                    or os.path.lexists(eff_instances_parent / aid)
                     or aid in existing_exposure_ids
                     or aid in existing_ledger_ids
                 ):
@@ -3749,7 +3847,14 @@ class TwoArmRunner:
                     "unclassified_usage_requests": unclass,
                     "latency_ms": lat_ms,
                 }
-                if "kernel_binary_sha256" in row:
+                if aid != final_aid and expected_ksha is not None:
+                    rec_entry["kernel_binary_sha256"] = self._verify_prior_used_attempt_kernel_digest(
+                        aid=aid,
+                        instances_parent=eff_instances_parent,
+                        expected_ksha=expected_ksha,
+                    )
+                    rec_entry["backend_pid"] = None
+                elif aid == final_aid and "kernel_binary_sha256" in row:
                     rec_entry["kernel_binary_sha256"] = row.get("kernel_binary_sha256")
                 if aid == final_aid and "backend_pid" in row:
                     rec_entry["backend_pid"] = row.get("backend_pid")
@@ -3811,145 +3916,132 @@ class TwoArmRunner:
         )
 
         lock_fd, lock_key = self._acquire_outcomes_dir_lock()
+        sig_cm: Any = (
+            _active_rsia_backend().install_kernel_handle_signal_cleanup()
+            if self.kernel_handle is not None
+            else contextlib.nullcontext()
+        )
         try:
-            # FIRST check after lock: durable halt marker or prior budget_stopped outcome blocks ALL work
-            # (zero self_check_bwrap, zero proxy, zero sandbox, zero dispatches).
-            halt_doc = self._load_halt_marker_strict()
-            existing_rows_early, _ = self._load_existing_outcome_rows_strict()
-            has_budget_stopped_row = any(
-                r.get("invalid_reason") == "budget_stopped" for r in existing_rows_early
-            )
-            if halt_doc is not None or has_budget_stopped_row:
-                early_manifest_entries = self._load_existing_transcript_manifest_strict()
-                if halt_doc is not None:
-                    halt_result = str(halt_doc["result"])
-                    halt_reason = str(halt_doc["reason"])
-                    halted_cleanup = halt_reason == "cleanup_unconfirmed"
-                else:
-                    halt_result = "invalid_budget_stopped"
-                    halt_reason = "budget_stopped"
-                    halted_cleanup = False
-                return {
-                    "registration_id": self.registration_id,
-                    "level": self.level,
-                    "outcomes": existing_rows_early,
-                    "stopped_reason": halt_reason,
-                    "result": halt_result,
-                    "halted_unconfirmed_cleanup": halted_cleanup,
-                    "bwrap_env_record": self.bwrap_env_record,
-                    "interim_result": self._snapshot_interim_result(),
-                    "total_cost_usd_micros_all_attempts": self._manifest_total_cost_all_attempts(
-                        early_manifest_entries
-                    ),
-                }
-
-            if self.kernel_handle is not None:
-                _validate_kernel_handle_strict(self.kernel_handle)
-
-            existing_rows: list[dict[str, Any]] = []
-            existing_keys: set[tuple[Any, ...]] = set()
-            existing_exposure_ids: frozenset[str] = frozenset()
-            existing_ledger_ids: frozenset[str] = frozenset()
-            manifest_entries: list[dict[str, Any]] = []
-            planned_arm_run_ids: frozenset[str] | None = None
-            runs_parent = self.eval_root / self.registration_id / "runs"
-            instances_parent = self.eval_root / self.registration_id / "instances"
-
-            if self.allow_resume:
-                plan_keys: set[tuple[Any, ...]] = set()
-                for spec in plan:
-                    key = self._outcome_key_from_spec(spec)
-                    if key in plan_keys:
-                        raise PreDispatchCheckError(
-                            f"plan contains duplicate outcome key: {key!r}"
-                        )
-                    plan_keys.add(key)
-                existing_rows, existing_keys = self._load_existing_outcome_rows_strict()
-                manifest_entries = self._load_existing_transcript_manifest_strict()
-                if self.kernel_handle is not None:
-                    expected_ksha = self.kernel_handle.binary_sha256
-                    for idx, prior_row in enumerate(existing_rows):
-                        prior_ksha = prior_row.get("kernel_binary_sha256")
-                        if type(prior_ksha) is not str or prior_ksha != expected_ksha:
-                            raise PreDispatchCheckError(
-                                f"resume refused: prior outcomes.jsonl row[{idx}] kernel_binary_sha256 "
-                                f"({prior_ksha!r}) does not match current VerifiedKernelHandle ({expected_ksha!r})"
-                            )
-                    for m_idx, m_entry in enumerate(manifest_entries):
-                        attempts = m_entry.get("attempts")
-                        if not isinstance(attempts, list):
-                            continue
-                        for a_idx, att_obj in enumerate(attempts):
-                            if not isinstance(att_obj, Mapping):
-                                continue
-                            att_ksha = att_obj.get("kernel_binary_sha256")
-                            if type(att_ksha) is not str or att_ksha != expected_ksha:
-                                raise PreDispatchCheckError(
-                                    f"resume refused: prior transcript_manifest entry[{m_idx}].attempts[{a_idx}] "
-                                    f"kernel_binary_sha256 ({att_ksha!r}) does not match current "
-                                    f"VerifiedKernelHandle ({expected_ksha!r})"
-                                )
-                if self.exposure_ledger is not None:
-                    existing_exposure_ids = self.exposure_ledger.recorded_arm_run_ids()
-                rec_fn = getattr(self.proxy_factory, "recorded_arm_run_ids", None)
-                if callable(rec_fn):
-                    existing_ledger_ids = frozenset(rec_fn())
-                self._recover_missing_manifest_entries(
-                    existing_rows=existing_rows,
-                    manifest_entries=manifest_entries,
-                    runs_parent=runs_parent,
-                    existing_exposure_ids=existing_exposure_ids,
-                    existing_ledger_ids=existing_ledger_ids,
+            with sig_cm:
+                return self._run_all_locked(
+                    plan,
+                    plan_has_test_command=plan_has_test_command,
                 )
+        finally:
+            self._release_outcomes_dir_lock(lock_fd, lock_key)
+
+    def _run_all_locked(
+        self,
+        plan: Sequence[ArmRunSpec],
+        *,
+        plan_has_test_command: bool,
+    ) -> dict[str, Any]:
+        # FIRST check after lock: durable halt marker or prior budget_stopped outcome blocks ALL work
+        # (zero self_check_bwrap, zero proxy, zero sandbox, zero dispatches).
+        halt_doc = self._load_halt_marker_strict()
+        existing_rows_early, _ = self._load_existing_outcome_rows_strict()
+        has_budget_stopped_row = any(
+            r.get("invalid_reason") == "budget_stopped" for r in existing_rows_early
+        )
+        if halt_doc is not None or has_budget_stopped_row:
+            early_manifest_entries = self._load_existing_transcript_manifest_strict()
+            if halt_doc is not None:
+                halt_result = str(halt_doc["result"])
+                halt_reason = str(halt_doc["reason"])
+                halted_cleanup = halt_reason == "cleanup_unconfirmed"
             else:
-                planned_arm_run_ids = self._preflight_no_resume_and_outcome_keys(plan)
+                halt_result = "invalid_budget_stopped"
+                halt_reason = "budget_stopped"
+                halted_cleanup = False
+            return {
+                "registration_id": self.registration_id,
+                "level": self.level,
+                "outcomes": existing_rows_early,
+                "stopped_reason": halt_reason,
+                "result": halt_result,
+                "halted_unconfirmed_cleanup": halted_cleanup,
+                "bwrap_env_record": self.bwrap_env_record,
+                "interim_result": self._snapshot_interim_result(),
+                "total_cost_usd_micros_all_attempts": self._manifest_total_cost_all_attempts(
+                    early_manifest_entries
+                ),
+            }
 
-            if self.require_bwrap_isolation or self._grader_isolation_enabled:
-                rec = bwrap_mod.self_check_bwrap(self.bwrap_path)
-                self.bwrap_env_record = rec.to_dict() if hasattr(rec, "to_dict") else dict(rec)
-                if self.bwrap_env_record_path is not None:
-                    self.bwrap_env_record_path.parent.mkdir(parents=True, exist_ok=True)
-                    self.bwrap_env_record_path.write_text(
-                        json.dumps(self.bwrap_env_record, indent=2, sort_keys=True) + "\n",
-                        encoding="utf-8",
-                    )
+        if self.kernel_handle is not None:
+            _validate_kernel_handle_strict(self.kernel_handle)
 
-            self._run_pre_first_dispatch_once()
-            outcomes: list[dict[str, Any]] = list(existing_rows)
-            stopped_reason: str | None = None
-            result_label: str | None = None
-            halted_unconfirmed_cleanup = False
-            first_proxy_ledger_checked = self.allow_resume
+        existing_rows: list[dict[str, Any]] = []
+        existing_keys: set[tuple[Any, ...]] = set()
+        existing_exposure_ids: frozenset[str] = frozenset()
+        existing_ledger_ids: frozenset[str] = frozenset()
+        manifest_entries: list[dict[str, Any]] = []
+        planned_arm_run_ids: frozenset[str] | None = None
+        runs_parent = self.eval_root / self.registration_id / "runs"
+        instances_parent = self.eval_root / self.registration_id / "instances"
+        verified_prior_attempt_digests: dict[str, str] = {}
 
-            if self.allow_resume and self.on_arm_complete is not None:
-                for prev_row in existing_rows:
-                    if not self.on_arm_complete(prev_row):
-                        stopped_reason = "callback_stop"
-                        return {
-                            "registration_id": self.registration_id,
-                            "level": self.level,
-                            "outcomes": outcomes,
-                            "stopped_reason": stopped_reason,
-                            "result": result_label,
-                            "halted_unconfirmed_cleanup": halted_unconfirmed_cleanup,
-                            "bwrap_env_record": self.bwrap_env_record,
-                            "interim_result": self._snapshot_interim_result(),
-                            "total_cost_usd_micros_all_attempts": self._manifest_total_cost_all_attempts(
-                                manifest_entries
-                            ),
-                        }
-
+        if self.allow_resume:
+            plan_keys: set[tuple[Any, ...]] = set()
             for spec in plan:
-                if self.allow_resume and self._outcome_key_from_spec(spec) in existing_keys:
-                    continue
-
-                start_attempt = 0
-                used_attempts: list[int] = []
-                used_arm_ids: list[str] = []
-                attempt_records: list[dict[str, Any]] = []
-                if self.allow_resume:
-                    max_att = self.max_infra_reruns
-                    for att in range(max_att + 1):
+                key = self._outcome_key_from_spec(spec)
+                if key in plan_keys:
+                    raise PreDispatchCheckError(
+                        f"plan contains duplicate outcome key: {key!r}"
+                    )
+                plan_keys.add(key)
+            existing_rows, existing_keys = self._load_existing_outcome_rows_strict()
+            manifest_entries = self._load_existing_transcript_manifest_strict()
+            expected_ksha: str | None = (
+                _kernel_handle_prop(self.kernel_handle, "binary_sha256")
+                if self.kernel_handle is not None
+                else None
+            )
+            if expected_ksha is not None:
+                for idx, prior_row in enumerate(existing_rows):
+                    prior_ksha = prior_row.get("kernel_binary_sha256")
+                    if type(prior_ksha) is not str or not hmac.compare_digest(
+                        prior_ksha, expected_ksha
+                    ):
+                        raise PreDispatchCheckError(
+                            f"resume refused: prior outcomes.jsonl row[{idx}] kernel_binary_sha256 "
+                            f"({prior_ksha!r}) does not match current VerifiedKernelHandle ({expected_ksha!r})"
+                        )
+                for m_idx, m_entry in enumerate(manifest_entries):
+                    attempts = m_entry.get("attempts")
+                    if not isinstance(attempts, list):
+                        continue
+                    for a_idx, att_obj in enumerate(attempts):
+                        if not isinstance(att_obj, Mapping):
+                            continue
+                        att_ksha = att_obj.get("kernel_binary_sha256")
+                        if type(att_ksha) is not str or not hmac.compare_digest(
+                            att_ksha, expected_ksha
+                        ):
+                            raise PreDispatchCheckError(
+                                f"resume refused: prior transcript_manifest entry[{m_idx}].attempts[{a_idx}] "
+                                f"kernel_binary_sha256 ({att_ksha!r}) does not match current "
+                                f"VerifiedKernelHandle ({expected_ksha!r})"
+                            )
+            if self.exposure_ledger is not None:
+                existing_exposure_ids = self.exposure_ledger.recorded_arm_run_ids()
+            rec_fn = getattr(self.proxy_factory, "recorded_arm_run_ids", None)
+            if callable(rec_fn):
+                existing_ledger_ids = frozenset(rec_fn())
+            self._recover_missing_manifest_entries(
+                existing_rows=existing_rows,
+                manifest_entries=manifest_entries,
+                runs_parent=runs_parent,
+                instances_parent=instances_parent,
+                existing_exposure_ids=existing_exposure_ids,
+                existing_ledger_ids=existing_ledger_ids,
+            )
+            # Preflight EVERY unfinished spec's prior used attempts against durable kernel_attempt.json
+            # BEFORE launching any arm (zero dispatches on missing/mismatched prior digest).
+            if expected_ksha is not None:
+                for spec in plan:
+                    if self._outcome_key_from_spec(spec) in existing_keys:
+                        continue
+                    for att in range(self.max_infra_reruns + 1):
                         aid = dispatch_ledger.derive_arm_run_id(
                             registration_id=self.registration_id,
                             cluster_id=spec.cluster_id,
@@ -3964,184 +4056,344 @@ class TwoArmRunner:
                             or aid in existing_exposure_ids
                             or aid in existing_ledger_ids
                         ):
-                            used_attempts.append(att)
-                            used_arm_ids.append(aid)
-                            prior_m = self._ledger_metrics_for_exhausted_attempts([aid])
-                            prior_att_rec: dict[str, Any] = {
-                                "attempt_no": att,
-                                "arm_run_id": aid,
-                                "status": "prior_used_attempt",
-                                "cost_usd_micros": int(prior_m["cost_usd_micros"]),
-                                "input_tokens": int(prior_m["input_tokens"]),
-                                "output_tokens": int(prior_m["output_tokens"]),
-                                "usage_incomplete_requests": int(
-                                    prior_m["usage_incomplete_requests"]
-                                ),
-                                "over_reserve_requests": 0,
-                                "unclassified_usage_requests": 0,
-                                "latency_ms": None,
-                            }
-                            if self.kernel_handle is not None:
-                                prior_att_rec["kernel_binary_sha256"] = (
-                                    self.kernel_handle.binary_sha256
+                            verified_prior_attempt_digests[aid] = (
+                                self._verify_prior_used_attempt_kernel_digest(
+                                    aid=aid,
+                                    instances_parent=instances_parent,
+                                    expected_ksha=expected_ksha,
                                 )
-                                prior_att_rec["backend_pid"] = None
-                            attempt_records.append(prior_att_rec)
-                    start_attempt = (max(used_attempts) + 1) if used_attempts else 0
+                            )
+        else:
+            planned_arm_run_ids = self._preflight_no_resume_and_outcome_keys(plan)
 
-                if start_attempt > self.max_infra_reruns:
-                    last_aid = used_arm_ids[-1]
-                    final_row = self._build_outcome_row(
+        if self.require_bwrap_isolation or self._grader_isolation_enabled:
+            rec = bwrap_mod.self_check_bwrap(self.bwrap_path)
+            self.bwrap_env_record = rec.to_dict() if hasattr(rec, "to_dict") else dict(rec)
+            if self.bwrap_env_record_path is not None:
+                self.bwrap_env_record_path.parent.mkdir(parents=True, exist_ok=True)
+                self.bwrap_env_record_path.write_text(
+                    json.dumps(self.bwrap_env_record, indent=2, sort_keys=True) + "\n",
+                    encoding="utf-8",
+                )
+
+        self._run_pre_first_dispatch_once()
+        outcomes: list[dict[str, Any]] = list(existing_rows)
+        stopped_reason: str | None = None
+        result_label: str | None = None
+        halted_unconfirmed_cleanup = False
+        first_proxy_ledger_checked = self.allow_resume
+
+        if self.allow_resume and self.on_arm_complete is not None:
+            for prev_row in existing_rows:
+                if not self.on_arm_complete(prev_row):
+                    stopped_reason = "callback_stop"
+                    return {
+                        "registration_id": self.registration_id,
+                        "level": self.level,
+                        "outcomes": outcomes,
+                        "stopped_reason": stopped_reason,
+                        "result": result_label,
+                        "halted_unconfirmed_cleanup": halted_unconfirmed_cleanup,
+                        "bwrap_env_record": self.bwrap_env_record,
+                        "interim_result": self._snapshot_interim_result(),
+                        "total_cost_usd_micros_all_attempts": self._manifest_total_cost_all_attempts(
+                            manifest_entries
+                        ),
+                    }
+
+        for spec in plan:
+            if self.allow_resume and self._outcome_key_from_spec(spec) in existing_keys:
+                continue
+
+            start_attempt = 0
+            used_attempts: list[int] = []
+            used_arm_ids: list[str] = []
+            attempt_records: list[dict[str, Any]] = []
+            if self.allow_resume:
+                max_att = self.max_infra_reruns
+                expected_ksha_loop: str | None = (
+                    _kernel_handle_prop(self.kernel_handle, "binary_sha256")
+                    if self.kernel_handle is not None
+                    else None
+                )
+                for att in range(max_att + 1):
+                    aid = dispatch_ledger.derive_arm_run_id(
+                        registration_id=self.registration_id,
+                        cluster_id=spec.cluster_id,
+                        arm=spec.arm,
+                        candidate_id=spec.candidate_id if self.level == "l1" else None,
+                        run_index=spec.run_index,
+                        attempt_no=att,
+                    )
+                    if (
+                        os.path.lexists(runs_parent / aid)
+                        or os.path.lexists(instances_parent / aid)
+                        or aid in existing_exposure_ids
+                        or aid in existing_ledger_ids
+                    ):
+                        used_attempts.append(att)
+                        used_arm_ids.append(aid)
+                        prior_m = self._ledger_metrics_for_exhausted_attempts([aid])
+                        prior_att_rec: dict[str, Any] = {
+                            "attempt_no": att,
+                            "arm_run_id": aid,
+                            "status": "prior_used_attempt",
+                            "cost_usd_micros": int(prior_m["cost_usd_micros"]),
+                            "input_tokens": int(prior_m["input_tokens"]),
+                            "output_tokens": int(prior_m["output_tokens"]),
+                            "usage_incomplete_requests": int(
+                                prior_m["usage_incomplete_requests"]
+                            ),
+                            "over_reserve_requests": 0,
+                            "unclassified_usage_requests": 0,
+                            "latency_ms": None,
+                        }
+                        if expected_ksha_loop is not None:
+                            prior_ksha_disk = verified_prior_attempt_digests.get(aid)
+                            if prior_ksha_disk is None:
+                                prior_ksha_disk = self._verify_prior_used_attempt_kernel_digest(
+                                    aid=aid,
+                                    instances_parent=instances_parent,
+                                    expected_ksha=expected_ksha_loop,
+                                )
+                            prior_att_rec["kernel_binary_sha256"] = prior_ksha_disk
+                            prior_att_rec["backend_pid"] = None
+                        attempt_records.append(prior_att_rec)
+                start_attempt = (max(used_attempts) + 1) if used_attempts else 0
+
+            if start_attempt > self.max_infra_reruns:
+                last_aid = used_arm_ids[-1]
+                exhausted_ksha = (
+                    attempt_records[-1]["kernel_binary_sha256"]
+                    if self.kernel_handle is not None
+                    else None
+                )
+                final_row = self._build_outcome_row(
+                    spec,
+                    arm_run_id=last_aid,
+                    y=None,
+                    truncation_reason="none",
+                    invalid_reason="infra_failure",
+                    moved_paths=(),
+                    latency_ms=None,
+                    subtasks=None,
+                    metrics=self._ledger_metrics_for_exhausted_attempts(used_arm_ids),
+                    kernel_binary_sha256=exhausted_ksha,
+                    backend_pid=None,
+                    endpoint_class=(
+                        "loopback"
+                        if getattr(self.proxy_factory, "upstream_is_loopback", None) is True
+                        else None
+                    ),
+                )
+                self._append_outcome_row(final_row)
+                outcomes.append(final_row)
+                manifest_entries.append(
+                    {
+                        "arm_run_id": final_row["arm_run_id"],
+                        "cluster_id": spec.cluster_id,
+                        "arm": spec.arm,
+                        "run_index": spec.run_index,
+                        "subtasks": [],
+                        "attempts": attempt_records,
+                        "total_attempts_cost_usd_micros": sum(
+                            int(a["cost_usd_micros"]) for a in attempt_records
+                        ),
+                    }
+                )
+                self._write_transcript_manifest(manifest_entries)
+                if self.on_arm_complete is not None and not self.on_arm_complete(final_row):
+                    stopped_reason = "callback_stop"
+                    break
+                continue
+
+            final_row = None
+            final_hashes: list[dict[str, Any]] = []
+            budget_stopped = False
+            cleanup_halted = False
+            auth_halted = False
+
+            for attempt_no in range(start_attempt, self.max_infra_reruns + 1):
+                # Re-verify online budget authorization before EVERY attempt including reruns (plan2:D-79, plan2:D-105).
+                auth_fail_reason = self._run_per_arm_auth_check()
+                if auth_fail_reason is not None:
+                    attempt_aid = dispatch_ledger.derive_arm_run_id(
+                        registration_id=self.registration_id,
+                        cluster_id=spec.cluster_id,
+                        arm=spec.arm,
+                        candidate_id=spec.candidate_id if self.level == "l1" else None,
+                        run_index=spec.run_index,
+                        attempt_no=attempt_no,
+                    )
+                    self._write_halt_marker(
+                        reason=auth_fail_reason,
+                        result="invalid_budget_stopped",
+                        arm_run_id=attempt_aid,
+                    )
+                    stopped_reason = auth_fail_reason
+                    result_label = "invalid_budget_stopped"
+                    auth_halted = True
+                    break
+                try:
+                    row, hashes, budget_stopped = self._run_one_attempt(
                         spec,
-                        arm_run_id=last_aid,
-                        y=None,
-                        truncation_reason="none",
-                        invalid_reason="infra_failure",
-                        moved_paths=(),
-                        latency_ms=None,
-                        subtasks=None,
-                        metrics=self._ledger_metrics_for_exhausted_attempts(used_arm_ids),
-                        kernel_binary_sha256=(
-                            self.kernel_handle.binary_sha256
+                        attempt_no=attempt_no,
+                        plan_has_test_command=plan_has_test_command,
+                        preflight_planned_ids=(
+                            None if first_proxy_ledger_checked else planned_arm_run_ids
+                        ),
+                    )
+                    first_proxy_ledger_checked = True
+                    attempt_status = (
+                        "budget_stopped"
+                        if budget_stopped
+                        else (
+                            row["invalid_reason"]
+                            or (
+                                row["truncation_reason"]
+                                if row["truncation_reason"] != "none"
+                                else "completed"
+                            )
+                        )
+                    )
+                    att_rec: dict[str, Any] = {
+                        "attempt_no": attempt_no,
+                        "arm_run_id": row["arm_run_id"],
+                        "status": attempt_status,
+                        "cost_usd_micros": int(row["cost_usd_micros"]),
+                        "input_tokens": int(row["input_tokens"]),
+                        "output_tokens": int(row["output_tokens"]),
+                        "usage_incomplete_requests": int(
+                            row["usage_incomplete_requests"]
+                        ),
+                        "over_reserve_requests": int(row["over_reserve_requests"]),
+                        "unclassified_usage_requests": int(
+                            row["unclassified_usage_requests"]
+                        ),
+                        "latency_ms": row["latency_ms"],
+                    }
+                    if "kernel_binary_sha256" in row:
+                        att_rec["kernel_binary_sha256"] = row["kernel_binary_sha256"]
+                    if "backend_pid" in row:
+                        att_rec["backend_pid"] = row["backend_pid"]
+                    attempt_records.append(att_rec)
+                    final_row = row
+                    final_hashes = hashes
+                    break
+                except CleanupHaltError as exc:
+                    first_proxy_ledger_checked = True
+                    arm_run_id = dispatch_ledger.derive_arm_run_id(
+                        registration_id=self.registration_id,
+                        cluster_id=spec.cluster_id,
+                        arm=spec.arm,
+                        candidate_id=spec.candidate_id if self.level == "l1" else None,
+                        run_index=spec.run_index,
+                        attempt_no=attempt_no,
+                    )
+                    settled_m = getattr(exc, "_settled_metrics", None)
+                    m_dict = settled_m if isinstance(settled_m, Mapping) else {}
+                    exc_ksha = getattr(
+                        exc,
+                        "_kernel_binary_sha256",
+                        (
+                            _kernel_handle_prop(self.kernel_handle, "binary_sha256")
                             if self.kernel_handle is not None
                             else None
                         ),
-                        backend_pid=None,
                     )
-                    self._append_outcome_row(final_row)
-                    outcomes.append(final_row)
-                    manifest_entries.append(
-                        {
-                            "arm_run_id": final_row["arm_run_id"],
-                            "cluster_id": spec.cluster_id,
-                            "arm": spec.arm,
-                            "run_index": spec.run_index,
-                            "subtasks": [],
-                            "attempts": attempt_records,
-                            "total_attempts_cost_usd_micros": sum(
-                                int(a["cost_usd_micros"]) for a in attempt_records
-                            ),
-                        }
-                    )
-                    self._write_transcript_manifest(manifest_entries)
-                    if self.on_arm_complete is not None and not self.on_arm_complete(final_row):
-                        stopped_reason = "callback_stop"
-                        break
-                    continue
-
-                final_row = None
-                final_hashes: list[dict[str, Any]] = []
-                budget_stopped = False
-                cleanup_halted = False
-                auth_halted = False
-
-                for attempt_no in range(start_attempt, self.max_infra_reruns + 1):
-                    # Re-verify online budget authorization before EVERY attempt including reruns (plan2:D-79, plan2:D-105).
-                    auth_fail_reason = self._run_per_arm_auth_check()
-                    if auth_fail_reason is not None:
-                        attempt_aid = dispatch_ledger.derive_arm_run_id(
-                            registration_id=self.registration_id,
-                            cluster_id=spec.cluster_id,
-                            arm=spec.arm,
-                            candidate_id=spec.candidate_id if self.level == "l1" else None,
-                            run_index=spec.run_index,
-                            attempt_no=attempt_no,
-                        )
-                        self._write_halt_marker(
-                            reason=auth_fail_reason,
-                            result="invalid_budget_stopped",
-                            arm_run_id=attempt_aid,
-                        )
-                        stopped_reason = auth_fail_reason
-                        result_label = "invalid_budget_stopped"
-                        auth_halted = True
-                        break
-                    try:
-                        row, hashes, budget_stopped = self._run_one_attempt(
-                            spec,
-                            attempt_no=attempt_no,
-                            plan_has_test_command=plan_has_test_command,
-                            preflight_planned_ids=(
-                                None if first_proxy_ledger_checked else planned_arm_run_ids
-                            ),
-                        )
-                        first_proxy_ledger_checked = True
-                        attempt_status = (
-                            "budget_stopped"
-                            if budget_stopped
-                            else (
-                                row["invalid_reason"]
-                                or (
-                                    row["truncation_reason"]
-                                    if row["truncation_reason"] != "none"
-                                    else "completed"
-                                )
-                            )
-                        )
-                        att_rec: dict[str, Any] = {
-                            "attempt_no": attempt_no,
-                            "arm_run_id": row["arm_run_id"],
-                            "status": attempt_status,
-                            "cost_usd_micros": int(row["cost_usd_micros"]),
-                            "input_tokens": int(row["input_tokens"]),
-                            "output_tokens": int(row["output_tokens"]),
-                            "usage_incomplete_requests": int(
-                                row["usage_incomplete_requests"]
-                            ),
-                            "over_reserve_requests": int(row["over_reserve_requests"]),
-                            "unclassified_usage_requests": int(
-                                row["unclassified_usage_requests"]
-                            ),
-                            "latency_ms": row["latency_ms"],
-                        }
-                        if "kernel_binary_sha256" in row:
-                            att_rec["kernel_binary_sha256"] = row["kernel_binary_sha256"]
-                        if "backend_pid" in row:
-                            att_rec["backend_pid"] = row["backend_pid"]
-                        attempt_records.append(att_rec)
-                        final_row = row
-                        final_hashes = hashes
-                        break
-                    except CleanupHaltError as exc:
-                        first_proxy_ledger_checked = True
-                        arm_run_id = dispatch_ledger.derive_arm_run_id(
-                            registration_id=self.registration_id,
-                            cluster_id=spec.cluster_id,
-                            arm=spec.arm,
-                            candidate_id=spec.candidate_id if self.level == "l1" else None,
-                            run_index=spec.run_index,
-                            attempt_no=attempt_no,
-                        )
-                        settled_m = getattr(exc, "_settled_metrics", None)
-                        m_dict = settled_m if isinstance(settled_m, Mapping) else {}
-                        exc_ksha = getattr(
+                    exc_bpid = getattr(exc, "_backend_pid", None)
+                    cl_rec: dict[str, Any] = {
+                        "attempt_no": attempt_no,
+                        "arm_run_id": arm_run_id,
+                        "status": "cleanup_unconfirmed",
+                        "cost_usd_micros": int(m_dict.get("cost_usd_micros", 0) or 0),
+                        "input_tokens": int(m_dict.get("input_tokens", 0) or 0),
+                        "output_tokens": int(m_dict.get("output_tokens", 0) or 0),
+                        "usage_incomplete_requests": int(
+                            m_dict.get("usage_incomplete_requests", 0) or 0
+                        ),
+                        "over_reserve_requests": int(
+                            m_dict.get("over_reserve_requests", 0) or 0
+                        ),
+                        "unclassified_usage_requests": int(
+                            m_dict.get("unclassified_usage_requests", 0) or 0
+                        ),
+                        "latency_ms": getattr(exc, "_latency_ms", None),
+                    }
+                    if self.kernel_handle is not None or exc_ksha is not None:
+                        cl_rec["kernel_binary_sha256"] = exc_ksha
+                        cl_rec["backend_pid"] = exc_bpid
+                    attempt_records.append(cl_rec)
+                    final_row = self._build_outcome_row(
+                        spec,
+                        arm_run_id=arm_run_id,
+                        y=None,
+                        truncation_reason="none",
+                        invalid_reason="infra_failure",
+                        moved_paths=getattr(exc, "_moved_paths", ()),
+                        latency_ms=getattr(exc, "_latency_ms", None),
+                        subtasks=None,
+                        metrics=settled_m,
+                        kernel_binary_sha256=exc_ksha,
+                        backend_pid=exc_bpid,
+                        endpoint_class=getattr(
                             exc,
-                            "_kernel_binary_sha256",
-                            self.kernel_handle.binary_sha256 if self.kernel_handle is not None else None,
-                        )
-                        exc_bpid = getattr(exc, "_backend_pid", None)
-                        cl_rec: dict[str, Any] = {
-                            "attempt_no": attempt_no,
-                            "arm_run_id": arm_run_id,
-                            "status": "cleanup_unconfirmed",
-                            "cost_usd_micros": int(m_dict.get("cost_usd_micros", 0) or 0),
-                            "input_tokens": int(m_dict.get("input_tokens", 0) or 0),
-                            "output_tokens": int(m_dict.get("output_tokens", 0) or 0),
-                            "usage_incomplete_requests": int(
-                                m_dict.get("usage_incomplete_requests", 0) or 0
+                            "_endpoint_class",
+                            (
+                                "loopback"
+                                if getattr(self.proxy_factory, "upstream_is_loopback", None) is True
+                                else None
                             ),
-                            "over_reserve_requests": int(
-                                m_dict.get("over_reserve_requests", 0) or 0
-                            ),
-                            "unclassified_usage_requests": int(
-                                m_dict.get("unclassified_usage_requests", 0) or 0
-                            ),
-                            "latency_ms": getattr(exc, "_latency_ms", None),
-                        }
-                        if self.kernel_handle is not None or exc_ksha is not None:
-                            cl_rec["kernel_binary_sha256"] = exc_ksha
-                            cl_rec["backend_pid"] = exc_bpid
-                        attempt_records.append(cl_rec)
+                        ),
+                    )
+                    final_hashes = []
+                    cleanup_halted = True
+                    break
+                except InfraFailureError as exc:
+                    first_proxy_ledger_checked = True
+                    arm_run_id = dispatch_ledger.derive_arm_run_id(
+                        registration_id=self.registration_id,
+                        cluster_id=spec.cluster_id,
+                        arm=spec.arm,
+                        candidate_id=spec.candidate_id if self.level == "l1" else None,
+                        run_index=spec.run_index,
+                        attempt_no=attempt_no,
+                    )
+                    settled_m = getattr(exc, "_settled_metrics", None)
+                    m_dict = settled_m if isinstance(settled_m, Mapping) else {}
+                    exc_ksha = getattr(
+                        exc,
+                        "_kernel_binary_sha256",
+                        (
+                            _kernel_handle_prop(self.kernel_handle, "binary_sha256")
+                            if self.kernel_handle is not None
+                            else None
+                        ),
+                    )
+                    exc_bpid = getattr(exc, "_backend_pid", None)
+                    inf_rec: dict[str, Any] = {
+                        "attempt_no": attempt_no,
+                        "arm_run_id": arm_run_id,
+                        "status": "infra_failure",
+                        "cost_usd_micros": int(m_dict.get("cost_usd_micros", 0) or 0),
+                        "input_tokens": int(m_dict.get("input_tokens", 0) or 0),
+                        "output_tokens": int(m_dict.get("output_tokens", 0) or 0),
+                        "usage_incomplete_requests": int(
+                            m_dict.get("usage_incomplete_requests", 0) or 0
+                        ),
+                        "over_reserve_requests": int(
+                            m_dict.get("over_reserve_requests", 0) or 0
+                        ),
+                        "unclassified_usage_requests": int(
+                            m_dict.get("unclassified_usage_requests", 0) or 0
+                        ),
+                        "latency_ms": getattr(exc, "_latency_ms", None),
+                    }
+                    if self.kernel_handle is not None or exc_ksha is not None:
+                        inf_rec["kernel_binary_sha256"] = exc_ksha
+                        inf_rec["backend_pid"] = exc_bpid
+                    attempt_records.append(inf_rec)
+                    if attempt_no >= self.max_infra_reruns:
                         final_row = self._build_outcome_row(
                             spec,
                             arm_run_id=arm_run_id,
@@ -4165,151 +4417,90 @@ class TwoArmRunner:
                             ),
                         )
                         final_hashes = []
-                        cleanup_halted = True
                         break
-                    except InfraFailureError as exc:
-                        first_proxy_ledger_checked = True
-                        arm_run_id = dispatch_ledger.derive_arm_run_id(
-                            registration_id=self.registration_id,
-                            cluster_id=spec.cluster_id,
-                            arm=spec.arm,
-                            candidate_id=spec.candidate_id if self.level == "l1" else None,
-                            run_index=spec.run_index,
-                            attempt_no=attempt_no,
-                        )
-                        settled_m = getattr(exc, "_settled_metrics", None)
-                        m_dict = settled_m if isinstance(settled_m, Mapping) else {}
-                        exc_ksha = getattr(
-                            exc,
-                            "_kernel_binary_sha256",
-                            self.kernel_handle.binary_sha256 if self.kernel_handle is not None else None,
-                        )
-                        exc_bpid = getattr(exc, "_backend_pid", None)
-                        inf_rec: dict[str, Any] = {
-                            "attempt_no": attempt_no,
-                            "arm_run_id": arm_run_id,
-                            "status": "infra_failure",
-                            "cost_usd_micros": int(m_dict.get("cost_usd_micros", 0) or 0),
-                            "input_tokens": int(m_dict.get("input_tokens", 0) or 0),
-                            "output_tokens": int(m_dict.get("output_tokens", 0) or 0),
-                            "usage_incomplete_requests": int(
-                                m_dict.get("usage_incomplete_requests", 0) or 0
-                            ),
-                            "over_reserve_requests": int(
-                                m_dict.get("over_reserve_requests", 0) or 0
-                            ),
-                            "unclassified_usage_requests": int(
-                                m_dict.get("unclassified_usage_requests", 0) or 0
-                            ),
-                            "latency_ms": getattr(exc, "_latency_ms", None),
-                        }
-                        if self.kernel_handle is not None or exc_ksha is not None:
-                            inf_rec["kernel_binary_sha256"] = exc_ksha
-                            inf_rec["backend_pid"] = exc_bpid
-                        attempt_records.append(inf_rec)
-                        if attempt_no >= self.max_infra_reruns:
-                            final_row = self._build_outcome_row(
-                                spec,
-                                arm_run_id=arm_run_id,
-                                y=None,
-                                truncation_reason="none",
-                                invalid_reason="infra_failure",
-                                moved_paths=getattr(exc, "_moved_paths", ()),
-                                latency_ms=getattr(exc, "_latency_ms", None),
-                                subtasks=None,
-                                metrics=settled_m,
-                                kernel_binary_sha256=exc_ksha,
-                                backend_pid=exc_bpid,
-                                endpoint_class=getattr(
-                                    exc,
-                                    "_endpoint_class",
-                                    (
-                                        "loopback"
-                                        if getattr(self.proxy_factory, "upstream_is_loopback", None) is True
-                                        else None
-                                    ),
-                                ),
-                            )
-                            final_hashes = []
-                            break
 
-                if auth_halted:
-                    break
+            if auth_halted:
+                break
 
-                assert final_row is not None
-                if cleanup_halted:
-                    self._write_halt_marker(
-                        reason="cleanup_unconfirmed",
-                        result="invalid",
-                        arm_run_id=final_row["arm_run_id"],
-                    )
-                elif budget_stopped:
-                    self._write_halt_marker(
-                        reason="budget_stopped",
-                        result="invalid_budget_stopped",
-                        arm_run_id=final_row["arm_run_id"],
-                    )
-
-                self._append_outcome_row(final_row)
-                outcomes.append(final_row)
-                manifest_entries.append(
-                    {
-                        "arm_run_id": final_row["arm_run_id"],
-                        "cluster_id": spec.cluster_id,
-                        "arm": spec.arm,
-                        "run_index": spec.run_index,
-                        "subtasks": final_hashes,
-                        "attempts": attempt_records,
-                        "total_attempts_cost_usd_micros": sum(
-                            int(a["cost_usd_micros"]) for a in attempt_records
-                        ),
-                    }
+            assert final_row is not None
+            if cleanup_halted:
+                self._write_halt_marker(
+                    reason="cleanup_unconfirmed",
+                    result="invalid",
+                    arm_run_id=final_row["arm_run_id"],
                 )
-                self._write_transcript_manifest(manifest_entries)
-
-                if cleanup_halted:
-                    halted_unconfirmed_cleanup = True
-                    stopped_reason = "cleanup_unconfirmed"
-                    result_label = "invalid"
-                    break
-
-                if budget_stopped:
-                    stopped_reason = "budget_stopped"
-                    result_label = "invalid_budget_stopped"
-                    break
-
-                if self.on_arm_complete is not None and not self.on_arm_complete(final_row):
-                    stopped_reason = "callback_stop"
-                    break
-
-            summary_out: dict[str, Any] = {
-                "registration_id": self.registration_id,
-                "level": self.level,
-                "outcomes": outcomes,
-                "stopped_reason": stopped_reason,
-                "result": result_label,
-                "halted_unconfirmed_cleanup": halted_unconfirmed_cleanup,
-                "bwrap_env_record": self.bwrap_env_record,
-                "interim_result": self._snapshot_interim_result(),
-                "total_cost_usd_micros_all_attempts": self._manifest_total_cost_all_attempts(
-                    manifest_entries
-                ),
-            }
-            if self.kernel_handle is not None:
-                self.kernel_handle.finalize_summary_identity(
-                    summary_out,
-                    outcomes=outcomes,
-                    all_arms_completed=(stopped_reason is None),
-                    expected_outcome_count=len(plan),
+            elif budget_stopped:
+                self._write_halt_marker(
+                    reason="budget_stopped",
+                    result="invalid_budget_stopped",
+                    arm_run_id=final_row["arm_run_id"],
                 )
-            if (
-                getattr(self.proxy_factory, "upstream_is_loopback", None) is True
-                or any(r.get("endpoint_class") == "loopback" for r in outcomes)
-            ):
-                summary_out["endpoint_class"] = "loopback"
-            return summary_out
-        finally:
-            self._release_outcomes_dir_lock(lock_fd, lock_key)
+
+            self._append_outcome_row(final_row)
+            outcomes.append(final_row)
+            manifest_entries.append(
+                {
+                    "arm_run_id": final_row["arm_run_id"],
+                    "cluster_id": spec.cluster_id,
+                    "arm": spec.arm,
+                    "run_index": spec.run_index,
+                    "subtasks": final_hashes,
+                    "attempts": attempt_records,
+                    "total_attempts_cost_usd_micros": sum(
+                        int(a["cost_usd_micros"]) for a in attempt_records
+                    ),
+                }
+            )
+            self._write_transcript_manifest(manifest_entries)
+
+            if cleanup_halted:
+                halted_unconfirmed_cleanup = True
+                stopped_reason = "cleanup_unconfirmed"
+                result_label = "invalid"
+                break
+
+            if budget_stopped:
+                stopped_reason = "budget_stopped"
+                result_label = "invalid_budget_stopped"
+                break
+
+            if self.on_arm_complete is not None and not self.on_arm_complete(final_row):
+                stopped_reason = "callback_stop"
+                break
+
+        summary_out: dict[str, Any] = {
+            "registration_id": self.registration_id,
+            "level": self.level,
+            "outcomes": outcomes,
+            "stopped_reason": stopped_reason,
+            "result": result_label,
+            "halted_unconfirmed_cleanup": halted_unconfirmed_cleanup,
+            "bwrap_env_record": self.bwrap_env_record,
+            "interim_result": self._snapshot_interim_result(),
+            "total_cost_usd_micros_all_attempts": self._manifest_total_cost_all_attempts(
+                manifest_entries
+            ),
+        }
+        if self.kernel_handle is not None:
+            rb_sum = _active_rsia_backend()
+            if type(self.kernel_handle) is not rb_sum.VerifiedKernelHandle:
+                raise PreDispatchCheckError(
+                    "paid evaluation refused: exact VerifiedKernelHandle instance is required "
+                    f"(got {type(self.kernel_handle).__name__})"
+                )
+            rb_sum.VerifiedKernelHandle.finalize_summary_identity(
+                self.kernel_handle,
+                summary_out,
+                outcomes=outcomes,
+                all_arms_completed=(stopped_reason is None),
+                expected_outcome_count=len(plan),
+            )
+        if (
+            getattr(self.proxy_factory, "upstream_is_loopback", None) is True
+            or any(r.get("endpoint_class") == "loopback" for r in outcomes)
+        ):
+            summary_out["endpoint_class"] = "loopback"
+        return summary_out
 
 
 def reconcile_manifest_spend_with_ledger(
