@@ -169,6 +169,11 @@ fn max_stdin_bytes_for_command(command: &Command) -> usize {
 }
 
 async fn run() -> std::result::Result<serde_json::Value, FormalHostClientFailure> {
+    if std::env::args_os().nth(1).is_some() {
+        return Err(FormalHostClientFailure::Engine(Error::Invalid(
+            "unexpected command-line arguments".into(),
+        )));
+    }
     let mut bytes = Vec::new();
     std::io::stdin()
         .take((MAX_COMMIT_EXECUTION_REQUEST_FRAME_BYTES + 1) as u64)

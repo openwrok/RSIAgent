@@ -5005,9 +5005,9 @@ fn sanitize_reconciliation_code(code: &str) -> &str {
 }
 
 /// Formats a single-line sanitized stderr reconciliation diagnostic when
-/// `RecordCost` aborts after a usable resource-meter response has already been
-/// captured (`plan2:D-113`, `plan2:D-121`). Never includes the meter body,
-/// credentials, or source content.
+/// `RecordCost` retries or aborts after a usable resource-meter response has
+/// already been captured (`plan2:D-113`, `plan2:D-121`). Never includes the
+/// meter body, credentials, or source content.
 pub fn format_host_record_cost_reconciliation_stderr_line(
     ticket_id: &str,
     request_digest: &str,
@@ -5016,13 +5016,61 @@ pub fn format_host_record_cost_reconciliation_stderr_line(
     meter_response_utf8: &str,
     refusal_code: &str,
 ) -> String {
+    format_host_record_cost_reconciliation_stderr_line_with_status(
+        ticket_id,
+        request_digest,
+        now_unix_seconds,
+        kind,
+        meter_response_utf8,
+        refusal_code,
+        "aborted",
+    )
+}
+
+pub fn format_host_record_cost_reconciliation_stderr_line_with_status(
+    ticket_id: &str,
+    request_digest: &str,
+    now_unix_seconds: i64,
+    kind: HostMeterFailureKind,
+    meter_response_utf8: &str,
+    refusal_code: &str,
+    status: &str,
+) -> String {
     let base =
         format_host_meter_failure_stderr_line(ticket_id, request_digest, now_unix_seconds, kind);
     let response_sha256 = hash(meter_response_utf8.as_bytes());
     let response_bytes = meter_response_utf8.len();
     let code = sanitize_reconciliation_code(refusal_code);
+    let st = sanitize_reconciliation_code(status);
     format!(
-        "{base} response_sha256={response_sha256} response_bytes={response_bytes} refusal_code={code}"
+        "{base} response_sha256={response_sha256} response_bytes={response_bytes} refusal_code={code} status={st}"
+    )
+}
+
+fn format_host_record_cost_committed_stderr_line(
+    ticket_id: &str,
+    request_digest: &str,
+    now_unix_seconds: i64,
+    meter_response_utf8: &str,
+) -> String {
+    let tid = if identifier(ticket_id).is_ok() {
+        ticket_id
+    } else {
+        "invalid"
+    };
+    let dig = if request_digest.len() == 64
+        && request_digest
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        request_digest
+    } else {
+        "invalid"
+    };
+    let response_sha256 = hash(meter_response_utf8.as_bytes());
+    let response_bytes = meter_response_utf8.len();
+    format!(
+        "formal_meter_reconciled ticket_id={tid} request_digest={dig} time={now_unix_seconds} response_sha256={response_sha256} response_bytes={response_bytes} status=committed"
     )
 }
 
@@ -15080,16 +15128,18 @@ pub fn format_call_uncertain_reconciliation_line(
 }
 
 /// Formats a sanitized single-line local reconciliation record when a post-spend
-/// `CommitExecution` (or `RecordCost`) submission aborts while holding a paid
-/// provider or meter response (`plan2:D-113`, `plan2:D-121`). Contains only
-/// ticket identifier, call/dispatch identifier, response SHA-256, byte count,
-/// and refusal code; never includes response text, credentials, or source content.
-pub fn format_post_spend_abort_reconciliation_line(
+/// `CommitExecution` (or `RecordCost`) submission retries, commits after retry,
+/// or aborts while holding a paid provider or meter response (`plan2:D-113`,
+/// `plan2:D-121`). Contains only ticket identifier, call/dispatch identifier,
+/// response SHA-256, byte count, refusal code, and status; never includes
+/// response text, credentials, or source content.
+pub fn format_post_spend_reconciliation_line(
     operation: &str,
     ticket_id: &str,
     call_id: &str,
     response_utf8: &str,
     refusal_code: &str,
+    status: &str,
 ) -> String {
     let tid = if identifier(ticket_id).is_ok() {
         ticket_id
@@ -15103,6 +15153,7 @@ pub fn format_post_spend_abort_reconciliation_line(
     };
     let op = sanitize_reconciliation_code(operation);
     let code = sanitize_reconciliation_code(refusal_code);
+    let st = sanitize_reconciliation_code(status);
     serde_json::json!({
         "event": "formal_post_spend_reconciliation",
         "operation": op,
@@ -15111,8 +15162,114 @@ pub fn format_post_spend_abort_reconciliation_line(
         "response_sha256": hash(response_utf8.as_bytes()),
         "response_bytes": response_utf8.len(),
         "refusal_code": code,
+        "status": st,
     })
     .to_string()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn format_commit_execution_reconciliation_line(
+    ticket_id: &str,
+    call_id: &str,
+    dispatch_id: &str,
+    response_utf8: &str,
+    provider: &RegisteredExternalProviderV3,
+    refusal_code: &str,
+    status: &str,
+) -> String {
+    let tid = if identifier(ticket_id).is_ok() {
+        ticket_id
+    } else {
+        "invalid"
+    };
+    let cid = if identifier(call_id).is_ok() {
+        call_id
+    } else {
+        "invalid"
+    };
+    let did = if identifier(dispatch_id).is_ok() {
+        dispatch_id
+    } else {
+        "invalid"
+    };
+    let code = sanitize_reconciliation_code(refusal_code);
+    let st = sanitize_reconciliation_code(status);
+    let parsed = serde_json::from_str::<Value>(response_utf8).ok();
+    let provider_request_id = match parsed
+        .as_ref()
+        .and_then(|v| v.get("id"))
+        .and_then(Value::as_str)
+    {
+        Some(id) if valid_id_segment_chars(id) && id.len() <= 128 => id,
+        _ => "unrepresentable_provider_request_id",
+    };
+    let usage = parsed.as_ref().and_then(|v| v.get("usage"));
+    let input_tokens = usage
+        .and_then(|u| u.get("prompt_tokens"))
+        .and_then(Value::as_u64);
+    let output_tokens = usage
+        .and_then(|u| u.get("completion_tokens"))
+        .and_then(Value::as_u64);
+    let (registered_cost_micros, cost_accounting_overflow) = match (input_tokens, output_tokens) {
+        (Some(in_tok), Some(out_tok)) => {
+            let computed = u128::from(in_tok)
+                .checked_mul(u128::from(provider.input_micros_per_million_tokens))
+                .and_then(|in_cost| {
+                    let out_cost = u128::from(out_tok)
+                        .checked_mul(u128::from(provider.output_micros_per_million_tokens))?;
+                    in_cost.checked_add(out_cost)
+                })
+                .map(|sum| {
+                    if sum == 0 {
+                        0u128
+                    } else {
+                        (sum - 1) / 1_000_000 + 1
+                    }
+                })
+                .and_then(|micros| i64::try_from(micros).ok());
+            match computed {
+                Some(micros) => (Some(micros), false),
+                None => (None, true),
+            }
+        }
+        _ => (None, false),
+    };
+    serde_json::json!({
+        "event": "formal_post_spend_reconciliation",
+        "operation": "commit_execution",
+        "ticket_id": tid,
+        "call_id": cid,
+        "dispatch_id": did,
+        "provider_request_id": provider_request_id,
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "registered_cost_micros": registered_cost_micros,
+        "cost_accounting_overflow": cost_accounting_overflow,
+        "currency": provider.currency,
+        "pricing_version": provider.pricing_version,
+        "response_sha256": hash(response_utf8.as_bytes()),
+        "response_bytes": response_utf8.len(),
+        "refusal_code": code,
+        "status": st,
+    })
+    .to_string()
+}
+
+pub fn format_post_spend_abort_reconciliation_line(
+    operation: &str,
+    ticket_id: &str,
+    call_id: &str,
+    response_utf8: &str,
+    refusal_code: &str,
+) -> String {
+    format_post_spend_reconciliation_line(
+        operation,
+        ticket_id,
+        call_id,
+        response_utf8,
+        refusal_code,
+        "aborted",
+    )
 }
 
 pub const AUTHORITY_CONNECT_MAX_ATTEMPTS: usize = 2;
@@ -15485,11 +15642,13 @@ async fn operator_exchange_with_credential_timed(
 /// Shared bounded backoff retry loop for idempotent post-spend Unix-socket
 /// submissions (`CommitExecution` within lease window and `RecordCost` with the
 /// exact captured meter body, `plan2:D-113`, `plan2:D-121`). Validates the typed
-/// response payload inside each attempt; retries on transport failures, bare
-/// `{"status":"refused"}`, and unreadable/malformed response frames until
-/// `deadline`, while coded operator refusals stop immediately without retrying.
+/// response payload inside each attempt; never sends once `deadline` has passed;
+/// caps each attempt's read/write timeout to `min(remaining, 300s)`; invokes
+/// `on_first_retry_before_sleep` on the first retryable failure (transport,
+/// bare refusal, or malformed response) before sleeping; coded refusals stop
+/// immediately without retrying.
 #[allow(clippy::too_many_arguments)]
-async fn exchange_post_spend_with_bounded_retry_parsed<T, FParse, FFirstTransport>(
+async fn exchange_post_spend_with_bounded_retry_parsed<T, FParse, FFirstRetry>(
     socket: &str,
     expected_authority_uid: u32,
     credential: &str,
@@ -15500,22 +15659,30 @@ async fn exchange_post_spend_with_bounded_retry_parsed<T, FParse, FFirstTranspor
     retry_max_backoff: std::time::Duration,
     deadline: std::time::Instant,
     mut parse_and_validate: FParse,
-    mut on_first_transport_failure: FFirstTransport,
+    mut on_first_retry_before_sleep: FFirstRetry,
 ) -> std::result::Result<(Value, T), FormalHostClientFailure>
 where
     FParse: FnMut(&Value) -> std::result::Result<T, FormalHostClientFailure>,
-    FFirstTransport: FnMut(),
+    FFirstRetry: FnMut(&FormalHostClientFailure),
 {
-    let mut emitted_first_transport_failure = false;
+    let mut emitted_first_retry = false;
     let mut current_backoff = retry_initial_backoff;
+    let mut last_err: Option<FormalHostClientFailure> = None;
     loop {
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return Err(last_err.unwrap_or(FormalHostClientFailure::TransportTimeout));
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        let attempt_io_timeout = io_timeout.min(OPERATOR_EXCHANGE_IO_TIMEOUT).min(remaining);
+        let attempt_connect_backoff = connect_backoff.min(remaining);
         let attempt_res = match operator_exchange_with_credential_timed(
             socket,
             expected_authority_uid,
             credential,
             command,
-            connect_backoff,
-            io_timeout,
+            attempt_connect_backoff,
+            attempt_io_timeout,
             None,
         )
         .await
@@ -15527,16 +15694,17 @@ where
             Ok(ok) => return Ok(ok),
             Err(err) if !err.is_retryable_post_spend_failure() => return Err(err),
             Err(err) => {
-                if err.is_retryable_transport_failure() && !emitted_first_transport_failure {
-                    emitted_first_transport_failure = true;
-                    on_first_transport_failure();
-                }
-                let now = std::time::Instant::now();
-                if now >= deadline {
+                let now_after = std::time::Instant::now();
+                if now_after >= deadline {
                     return Err(err);
                 }
-                let remaining = deadline.saturating_duration_since(now);
-                let sleep_for = current_backoff.min(remaining);
+                if !emitted_first_retry {
+                    emitted_first_retry = true;
+                    on_first_retry_before_sleep(&err);
+                }
+                let remaining_after = deadline.saturating_duration_since(now_after);
+                let sleep_for = current_backoff.min(remaining_after);
+                last_err = Some(err);
                 if !sleep_for.is_zero() {
                     tokio::time::sleep(sleep_for).await;
                 }
@@ -15599,7 +15767,11 @@ pub async fn run_formal_local_host_operator(
 #[derive(Debug, PartialEq, Eq)]
 enum ProviderCallOutcome {
     Body(Vec<u8>),
-    Failed(&'static str),
+    Failed {
+        reason_kind: &'static str,
+        possibly_billed: bool,
+        received_bytes: usize,
+    },
 }
 
 fn is_strict_pre_write_connect_error(err: &reqwest::Error) -> bool {
@@ -15635,7 +15807,16 @@ async fn send_provider_request_with_pre_write_retries(
             .build()
         {
             Ok(client) => client,
-            Err(_) => return (ProviderCallOutcome::Failed("client_build_failed"), attempts),
+            Err(_) => {
+                return (
+                    ProviderCallOutcome::Failed {
+                        reason_kind: "client_build_failed",
+                        possibly_billed: false,
+                        received_bytes: 0,
+                    },
+                    attempts,
+                );
+            }
         };
         let req = match build_registered_chat_http_request_v3(
             &effective_provider,
@@ -15645,7 +15826,11 @@ async fn send_provider_request_with_pre_write_retries(
             Ok(req) => req,
             Err(_) => {
                 return (
-                    ProviderCallOutcome::Failed("request_build_failed"),
+                    ProviderCallOutcome::Failed {
+                        reason_kind: "request_build_failed",
+                        possibly_billed: false,
+                        received_bytes: 0,
+                    },
                     attempts,
                 );
             }
@@ -15655,7 +15840,11 @@ async fn send_provider_request_with_pre_write_retries(
                 // Connection established and request bytes written: never retry after this point.
                 if !response.status().is_success() {
                     return (
-                        ProviderCallOutcome::Failed("provider_http_non_2xx"),
+                        ProviderCallOutcome::Failed {
+                            reason_kind: "provider_http_non_2xx",
+                            possibly_billed: false,
+                            received_bytes: 0,
+                        },
                         attempts,
                     );
                 }
@@ -15664,7 +15853,11 @@ async fn send_provider_request_with_pre_write_retries(
                     .is_some_and(|n| n > PROVIDER_MAX_RESPONSE_BYTES as u64)
                 {
                     return (
-                        ProviderCallOutcome::Failed("provider_response_over_2mib"),
+                        ProviderCallOutcome::Failed {
+                            reason_kind: "provider_response_over_2mib",
+                            possibly_billed: true,
+                            received_bytes: 0,
+                        },
                         attempts,
                     );
                 }
@@ -15672,19 +15865,24 @@ async fn send_provider_request_with_pre_write_retries(
                 loop {
                     match response.chunk().await {
                         Ok(Some(chunk)) => {
-                            if body
-                                .len()
-                                .checked_add(chunk.len())
-                                .is_none_or(|n| n > PROVIDER_MAX_RESPONSE_BYTES)
-                            {
+                            let next_len = body.len().checked_add(chunk.len());
+                            if next_len.is_none_or(|n| n > PROVIDER_MAX_RESPONSE_BYTES) {
                                 return (
-                                    ProviderCallOutcome::Failed("provider_response_over_2mib"),
+                                    ProviderCallOutcome::Failed {
+                                        reason_kind: "provider_response_over_2mib",
+                                        possibly_billed: true,
+                                        received_bytes: body.len().saturating_add(chunk.len()),
+                                    },
                                     attempts,
                                 );
                             }
                             if body.try_reserve(chunk.len()).is_err() {
                                 return (
-                                    ProviderCallOutcome::Failed("provider_body_alloc_failed"),
+                                    ProviderCallOutcome::Failed {
+                                        reason_kind: "provider_body_alloc_failed",
+                                        possibly_billed: true,
+                                        received_bytes: body.len(),
+                                    },
                                     attempts,
                                 );
                             }
@@ -15697,7 +15895,14 @@ async fn send_provider_request_with_pre_write_retries(
                             } else {
                                 "provider_body_interrupted"
                             };
-                            return (ProviderCallOutcome::Failed(reason), attempts);
+                            return (
+                                ProviderCallOutcome::Failed {
+                                    reason_kind: reason,
+                                    possibly_billed: true,
+                                    received_bytes: body.len(),
+                                },
+                                attempts,
+                            );
                         }
                     }
                 }
@@ -15711,19 +15916,30 @@ async fn send_provider_request_with_pre_write_retries(
                     }
                     continue;
                 }
-                let reason = if err.is_timeout() {
-                    "provider_timeout"
+                let (reason, possibly_billed) = if err.is_timeout() {
+                    ("provider_timeout", true)
                 } else if is_strict_pre_write_connect_error(&err) {
-                    "provider_connect_failed"
+                    ("provider_connect_failed", false)
                 } else {
-                    "provider_transport_failed"
+                    ("provider_transport_failed", true)
                 };
-                return (ProviderCallOutcome::Failed(reason), attempts);
+                return (
+                    ProviderCallOutcome::Failed {
+                        reason_kind: reason,
+                        possibly_billed,
+                        received_bytes: 0,
+                    },
+                    attempts,
+                );
             }
         }
     }
     (
-        ProviderCallOutcome::Failed("provider_connect_retries_exhausted"),
+        ProviderCallOutcome::Failed {
+            reason_kind: "provider_connect_retries_exhausted",
+            possibly_billed: false,
+            received_bytes: 0,
+        },
         attempts,
     )
 }
@@ -15875,21 +16091,54 @@ async fn execute_task_client_inner(
                                                     "event": "formal_host_secret_redacted_to_failed",
                                                     "ticket_id": &input.ticket_id,
                                                     "dispatch_id": &prep.dispatch_id,
+                                                    "call_id": &prep.call_id,
+                                                    "response_sha256": hash(&bytes),
+                                                    "response_bytes": bytes.len(),
+                                                    "refusal_code": "secret_leak_redacted",
                                                 })
                                                 .to_string(),
                                             );
                                             (CommitExecutionOutcome::Failed {}, None)
                                         }
-                                        Err(_) => (CommitExecutionOutcome::Failed {}, None),
+                                        Err(_) => {
+                                            let refusal_code =
+                                                if bytes.len() > PROVIDER_MAX_RESPONSE_BYTES {
+                                                    "response_exceeds_bound"
+                                                } else if std::str::from_utf8(&bytes).is_err() {
+                                                    "response_not_valid_utf8"
+                                                } else {
+                                                    "response_not_valid_json"
+                                                };
+                                            emit_diag(
+                                                serde_json::json!({
+                                                    "event": "formal_host_invalid_response_to_failed",
+                                                    "ticket_id": &input.ticket_id,
+                                                    "dispatch_id": &prep.dispatch_id,
+                                                    "call_id": &prep.call_id,
+                                                    "response_sha256": hash(&bytes),
+                                                    "response_bytes": bytes.len(),
+                                                    "refusal_code": refusal_code,
+                                                })
+                                                .to_string(),
+                                            );
+                                            (CommitExecutionOutcome::Failed {}, None)
+                                        }
                                     }
                                 }
-                                ProviderCallOutcome::Failed(reason_kind) => {
+                                ProviderCallOutcome::Failed {
+                                    reason_kind,
+                                    possibly_billed,
+                                    received_bytes,
+                                } => {
                                     emit_diag(
                                         serde_json::json!({
                                             "event": "formal_host_provider_call_failed",
                                             "ticket_id": &input.ticket_id,
                                             "dispatch_id": &prep.dispatch_id,
+                                            "call_id": &prep.call_id,
                                             "failure_kind": reason_kind,
+                                            "possibly_billed": possibly_billed,
+                                            "received_bytes": received_bytes,
                                         })
                                         .to_string(),
                                     );
@@ -15928,7 +16177,7 @@ async fn execute_task_client_inner(
     } else {
         std::time::Instant::now()
     };
-    let mut reconciliation_emitted = false;
+    let mut pending_retry_emitted = false;
     let commit_res = if validated_response_for_reconcile.is_some() {
         exchange_post_spend_with_bounded_retry_parsed(
             &input.socket,
@@ -15952,17 +16201,19 @@ async fn execute_task_client_inner(
                     .map_err(|_| FormalHostClientFailure::MalformedOperatorResponse)?;
                 Ok(commit_resp)
             },
-            || {
-                if let Some(ref response_utf8) = validated_response_for_reconcile
-                    && let Some(line) = format_call_uncertain_reconciliation_line(
+            |first_err| {
+                if let Some(ref response_utf8) = validated_response_for_reconcile {
+                    let refusal_code = first_err.reconciliation_refusal_code();
+                    emit_diag(format_commit_execution_reconciliation_line(
                         &input.ticket_id,
+                        &prep.call_id,
                         &prep.dispatch_id,
                         response_utf8,
                         &prep.provider_registration,
-                    )
-                {
-                    emit_diag(line);
-                    reconciliation_emitted = true;
+                        &refusal_code,
+                        "pending_retry",
+                    ));
+                    pending_retry_emitted = true;
                 }
             },
         )
@@ -15995,26 +16246,46 @@ async fn execute_task_client_inner(
             // Third combination (plan2:D-113): first submission transitioning call to `uncertain`
             // (e.g. charge_pricing_identity_mismatch or cost_accounting_overflow) returns Ok with
             // `call_state: "uncertain"` and must emit the sanitized reconciliation line.
-            if commit_resp.call_state == CommitExecutionCallState::Uncertain
-                && !reconciliation_emitted
+            if commit_resp.call_state == CommitExecutionCallState::Uncertain {
+                if let Some(ref response_utf8) = validated_response_for_reconcile {
+                    if let Some(line) = format_call_uncertain_reconciliation_line(
+                        &input.ticket_id,
+                        &prep.dispatch_id,
+                        response_utf8,
+                        &prep.provider_registration,
+                    ) {
+                        emit_diag(line);
+                    } else {
+                        emit_diag(format_commit_execution_reconciliation_line(
+                            &input.ticket_id,
+                            &prep.call_id,
+                            &prep.dispatch_id,
+                            response_utf8,
+                            &prep.provider_registration,
+                            "call_uncertain",
+                            "aborted",
+                        ));
+                    }
+                }
+            } else if pending_retry_emitted
                 && let Some(ref response_utf8) = validated_response_for_reconcile
-                && let Some(line) = format_call_uncertain_reconciliation_line(
+            {
+                emit_diag(format_commit_execution_reconciliation_line(
                     &input.ticket_id,
+                    &prep.call_id,
                     &prep.dispatch_id,
                     response_utf8,
                     &prep.provider_registration,
-                )
-            {
-                emit_diag(line);
+                    "none",
+                    "committed",
+                ));
             }
             Ok(envelope)
         }
         Err(FormalHostClientFailure::CodedOperatorRefusal(
             FormalOperatorRefusal::StateConflict(FormalStateConflictState::CallUncertain),
         )) => {
-            if !reconciliation_emitted
-                && let Some(ref response_utf8) = validated_response_for_reconcile
-            {
+            if let Some(ref response_utf8) = validated_response_for_reconcile {
                 if let Some(line) = format_call_uncertain_reconciliation_line(
                     &input.ticket_id,
                     &prep.dispatch_id,
@@ -16023,12 +16294,14 @@ async fn execute_task_client_inner(
                 ) {
                     emit_diag(line);
                 } else {
-                    emit_diag(format_post_spend_abort_reconciliation_line(
-                        "commit_execution",
+                    emit_diag(format_commit_execution_reconciliation_line(
                         &input.ticket_id,
                         &prep.call_id,
+                        &prep.dispatch_id,
                         response_utf8,
+                        &prep.provider_registration,
                         "formal_state_conflict:call_uncertain",
+                        "aborted",
                     ));
                 }
             }
@@ -16037,16 +16310,16 @@ async fn execute_task_client_inner(
             ))
         }
         Err(err) => {
-            if let Some(ref response_utf8) = validated_response_for_reconcile
-                && !(err.is_retryable_transport_failure() && reconciliation_emitted)
-            {
+            if let Some(ref response_utf8) = validated_response_for_reconcile {
                 let refusal_code = err.reconciliation_refusal_code();
-                emit_diag(format_post_spend_abort_reconciliation_line(
-                    "commit_execution",
+                emit_diag(format_commit_execution_reconciliation_line(
                     &input.ticket_id,
                     &prep.call_id,
+                    &prep.dispatch_id,
                     response_utf8,
+                    &prep.provider_registration,
                     &refusal_code,
+                    "aborted",
                 ));
             }
             Err(err)
@@ -16253,9 +16526,9 @@ async fn capture_and_record_cost_client_inner(
     // Phase 3: RecordCost over Unix socket (up to 2 MiB frame bound).
     // Once a usable meter response is obtained, submit this exact body using the shared
     // bounded retry helper across transient socket disconnects/timeouts, bare refusals,
-    // and malformed response frames without re-querying the meter. Emit exactly one
-    // sanitized reconciliation diagnostic line on coded refusal or retry exhaustion
-    // (plan2:D-113, plan2:D-121).
+    // and malformed response frames without re-querying the meter. Emit a live
+    // `pending_retry` reconciliation line before the first retry sleep and always emit
+    // a terminal reconciliation line on eventual success or abort (plan2:D-113, plan2:D-121).
     let record_cmd = FormalOperatorCommand::RecordCost {
         ticket_id: input.ticket_id.clone(),
         profile_registration_id: input.profile_registration_id,
@@ -16267,6 +16540,7 @@ async fn capture_and_record_cost_client_inner(
         .retry_window_override
         .unwrap_or(RECORD_COST_RETRY_WINDOW);
     let record_deadline = std::time::Instant::now() + retry_window;
+    let mut pending_retry_emitted = false;
     let (record_envelope, _record_resp) = match exchange_post_spend_with_bounded_retry_parsed(
         &input.socket,
         input.expected_authority_uid,
@@ -16289,7 +16563,29 @@ async fn capture_and_record_cost_client_inner(
                 .map_err(|_| FormalHostClientFailure::MalformedOperatorResponse)?;
             Ok(record_resp)
         },
-        || {},
+        |first_err| {
+            let kind = if first_err.is_retryable_transport_failure() {
+                HostMeterFailureKind::RecordCostTransportFailed
+            } else {
+                HostMeterFailureKind::RecordCostRefused
+            };
+            let retry_ts = evo_core::now().unwrap_or(now_unix_seconds);
+            let refusal_code = first_err.reconciliation_refusal_code();
+            let line = format_host_record_cost_reconciliation_stderr_line_with_status(
+                &input.ticket_id,
+                &capture.request_digest,
+                retry_ts,
+                kind,
+                &meter_response_utf8,
+                &refusal_code,
+                "pending_retry",
+            );
+            if retry_cfg.emit_live_stderr {
+                eprintln!("{line}");
+            }
+            stderr_sink.push(line);
+            pending_retry_emitted = true;
+        },
     )
     .await
     {
@@ -16302,18 +16598,32 @@ async fn capture_and_record_cost_client_inner(
             };
             let fail_ts = evo_core::now().unwrap_or(now_unix_seconds);
             let refusal_code = err.reconciliation_refusal_code();
-            let line = format_host_record_cost_reconciliation_stderr_line(
+            let line = format_host_record_cost_reconciliation_stderr_line_with_status(
                 &input.ticket_id,
                 &capture.request_digest,
                 fail_ts,
                 kind,
                 &meter_response_utf8,
                 &refusal_code,
+                "aborted",
             );
             stderr_sink.push(line.clone());
             return Err(FormalHostClientFailure::MeterDiagnostic(line));
         }
     };
+    if pending_retry_emitted {
+        let ok_ts = evo_core::now().unwrap_or(now_unix_seconds);
+        let line = format_host_record_cost_committed_stderr_line(
+            &input.ticket_id,
+            &capture.request_digest,
+            ok_ts,
+            &meter_response_utf8,
+        );
+        if retry_cfg.emit_live_stderr {
+            eprintln!("{line}");
+        }
+        stderr_sink.push(line);
+    }
     Ok(record_envelope)
 }
 
@@ -16326,12 +16636,6 @@ pub async fn run_formal_local_host_capture_and_record_cost(
     let result = capture_and_record_cost_client_inner(input, cfg, None, &mut stderr_lines).await;
     #[cfg(not(test))]
     let result = capture_and_record_cost_client_inner(input, cfg, &mut stderr_lines).await;
-    // On MeterDiagnostic failure, the binary prints that single line once in async_main.
-    if !matches!(result, Err(FormalHostClientFailure::MeterDiagnostic(_))) {
-        for line in stderr_lines {
-            eprintln!("{line}");
-        }
-    }
     result
 }
 
@@ -94914,7 +95218,7 @@ mod local_host_pure_client_tests {
             let mut stderr = Vec::new();
             let out = execute_task_client_inner(
                 make_input(&sock, "ticket-2"),
-                fast_retry_cfg(Duration::from_millis(100)),
+                fast_retry_cfg(Duration::from_secs(5)),
                 Duration::ZERO,
                 Some(&endpoint_url),
                 &mut stderr,
@@ -94999,7 +95303,11 @@ mod local_host_pure_client_tests {
             .await;
             assert_eq!(
                 outcome,
-                ProviderCallOutcome::Failed("provider_connect_failed")
+                ProviderCallOutcome::Failed {
+                    reason_kind: "provider_connect_failed",
+                    possibly_billed: false,
+                    received_bytes: 0,
+                }
             );
             assert_eq!(attempts, PROVIDER_PRE_WRITE_MAX_RETRIES + 1);
 
@@ -95705,9 +96013,18 @@ mod local_host_pure_client_tests {
             assert_eq!(hits_9c.load(Ordering::SeqCst), 1);
             let sent_9c = commit_bodies_9c.lock().unwrap().clone();
             assert!(sent_9c.len() >= 2 && sent_9c.iter().all(|b| b == &body_9c));
-            assert_eq!(stderr.len(), 1);
-            let rec_9c: Value = serde_json::from_str(&stderr[0]).unwrap();
+            assert_eq!(
+                stderr.len(),
+                2,
+                "expected pending_retry + aborted lines: {stderr:?}"
+            );
+            let rec_9c_pending: Value = serde_json::from_str(&stderr[0]).unwrap();
+            let rec_9c: Value = serde_json::from_str(&stderr[1]).unwrap();
+            assert_eq!(rec_9c_pending["event"], "formal_post_spend_reconciliation");
+            assert_eq!(rec_9c_pending["status"], "pending_retry");
+            assert_eq!(rec_9c_pending["refusal_code"], "malformed_response");
             assert_eq!(rec_9c["event"], "formal_post_spend_reconciliation");
+            assert_eq!(rec_9c["status"], "aborted");
             assert_eq!(rec_9c["ticket_id"], "ticket-9c");
             assert_eq!(
                 rec_9c["call_id"],
@@ -95717,6 +96034,7 @@ mod local_host_pure_client_tests {
             assert_eq!(rec_9c["response_bytes"], body_9c.len());
             assert_eq!(rec_9c["refusal_code"], "malformed_response");
             assert!(!stderr[0].contains("ok-9c-body-hidden"));
+            assert!(!stderr[1].contains("ok-9c-body-hidden"));
 
             // Without a paid provider response (Failed outcome), invalid CommitExecutionResponse
             // shape preserves Engine(Error::Invalid(_)) and emits zero post-spend reconciliation line.
@@ -95823,10 +96141,17 @@ mod local_host_pure_client_tests {
             assert_eq!(hits.load(Ordering::SeqCst), 1);
             assert_eq!(
                 stderr.len(),
-                1,
-                "first retry must emit exactly 1 reconciliation line: {stderr:?}"
+                2,
+                "retry recovery must emit pending_retry + committed lines: {stderr:?}"
             );
-            assert!(stderr[0].contains("formal_call_uncertain_reconcile"));
+            let rec_10a_p: Value = serde_json::from_str(&stderr[0]).unwrap();
+            let rec_10a_c: Value = serde_json::from_str(&stderr[1]).unwrap();
+            assert_eq!(rec_10a_p["event"], "formal_post_spend_reconciliation");
+            assert_eq!(rec_10a_p["status"], "pending_retry");
+            assert_eq!(rec_10a_p["provider_request_id"], "chatcmpl-cw-10a");
+            assert_eq!(rec_10a_c["event"], "formal_post_spend_reconciliation");
+            assert_eq!(rec_10a_c["status"], "committed");
+            assert_eq!(rec_10a_c["provider_request_id"], "chatcmpl-cw-10a");
 
             let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = tcp.local_addr().unwrap();
@@ -95894,7 +96219,15 @@ mod local_host_pure_client_tests {
             );
             assert_eq!(c1["command"], c2["command"]);
             assert_eq!(hits.load(Ordering::SeqCst), 1);
-            assert_eq!(stderr.len(), 1);
+            assert_eq!(
+                stderr.len(),
+                2,
+                "expected pending_retry + committed lines: {stderr:?}"
+            );
+            let rec_10b_p: Value = serde_json::from_str(&stderr[0]).unwrap();
+            let rec_10b_c: Value = serde_json::from_str(&stderr[1]).unwrap();
+            assert_eq!(rec_10b_p["status"], "pending_retry");
+            assert_eq!(rec_10b_c["status"], "committed");
 
             let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = tcp.local_addr().unwrap();
@@ -95951,9 +96284,17 @@ mod local_host_pure_client_tests {
             srv.await.unwrap();
             assert!(matches!(err, FormalHostClientFailure::AuthorityUnavailable));
             assert_eq!(hits.load(Ordering::SeqCst), 1);
-            assert_eq!(stderr.len(), 1);
+            assert_eq!(
+                stderr.len(),
+                2,
+                "expected pending_retry + aborted lines: {stderr:?}"
+            );
             assert!(stderr[0].contains("chatcmpl-cw-10c"));
+            assert!(stderr[0].contains("\"status\":\"pending_retry\""));
+            assert!(stderr[1].contains("chatcmpl-cw-10c"));
+            assert!(stderr[1].contains("\"status\":\"aborted\""));
             assert!(!stderr[0].contains("never-written-to-disk"));
+            assert!(!stderr[1].contains("never-written-to-disk"));
             let files_after: std::collections::BTreeSet<_> = std::fs::read_dir(&cwd)
                 .unwrap()
                 .map(|e| e.unwrap().file_name())
@@ -96213,11 +96554,16 @@ mod local_host_pure_client_tests {
                 );
                 assert_eq!(
                     stderr.len(),
-                    1,
-                    "{tag}: expected 1 reconciliation line, got {stderr:?}"
+                    2,
+                    "{tag}: expected pending_retry + aborted reconciliation lines, got {stderr:?}"
                 );
-                let rec: Value = serde_json::from_str(&stderr[0]).unwrap();
+                let rec_pending: Value = serde_json::from_str(&stderr[0]).unwrap();
+                let rec: Value = serde_json::from_str(&stderr[1]).unwrap();
+                assert_eq!(rec_pending["event"], "formal_post_spend_reconciliation");
+                assert_eq!(rec_pending["status"], "pending_retry");
+                assert_eq!(rec_pending["refusal_code"], expected_code);
                 assert_eq!(rec["event"], "formal_post_spend_reconciliation");
+                assert_eq!(rec["status"], "aborted");
                 assert_eq!(rec["operation"], "commit_execution");
                 assert_eq!(rec["ticket_id"], format!("ticket-11-{tag}"));
                 assert_eq!(
@@ -96227,11 +96573,13 @@ mod local_host_pure_client_tests {
                 assert_eq!(rec["response_sha256"], hash(body.as_bytes()));
                 assert_eq!(rec["response_bytes"], body.len());
                 assert_eq!(rec["refusal_code"], expected_code);
-                assert!(!stderr[0].contains(secret_marker));
-                assert!(!stderr[0].contains(&format!("secret-mandatory-ctx-11-{tag}")));
-                assert!(!stderr[0].contains(&format!("secret-task-prompt-11-{tag}")));
-                assert!(!stderr[0].contains(PROVIDER_SECRET));
-                assert!(!stderr[0].contains(SOCKET_SECRET));
+                for line in &stderr {
+                    assert!(!line.contains(secret_marker));
+                    assert!(!line.contains(&format!("secret-mandatory-ctx-11-{tag}")));
+                    assert!(!line.contains(&format!("secret-task-prompt-11-{tag}")));
+                    assert!(!line.contains(PROVIDER_SECRET));
+                    assert!(!line.contains(SOCKET_SECRET));
+                }
             }
 
             // 11d) Transient bare refusal (and transient malformed frame) followed by valid
@@ -96302,10 +96650,15 @@ mod local_host_pure_client_tests {
                 );
                 assert_eq!(c1["command"], c2["command"], "{tag}");
                 assert_eq!(prov_hits.load(Ordering::SeqCst), 1, "{tag}");
-                assert!(
-                    stderr.is_empty(),
-                    "{tag}: transient recovery emits no abort line"
+                assert_eq!(
+                    stderr.len(),
+                    2,
+                    "{tag}: transient recovery emits pending_retry + committed lines: {stderr:?}"
                 );
+                let rec_p: Value = serde_json::from_str(&stderr[0]).unwrap();
+                let rec_c: Value = serde_json::from_str(&stderr[1]).unwrap();
+                assert_eq!(rec_p["status"], "pending_retry", "{tag}");
+                assert_eq!(rec_c["status"], "committed", "{tag}");
             }
 
             // 11e) Without a paid response in hand (provider failed -> Failed outcome), bare refusal
@@ -96414,8 +96767,11 @@ mod local_host_pure_client_tests {
                 let sock = cwd.join("e12a.sock");
                 let listener = tokio::net::UnixListener::bind(&sock).unwrap();
                 let prep_v = make_prep_value("disp-12a", true, &prov);
+                let prepare_seen_at = Arc::new(std::sync::Mutex::new(None::<std::time::Instant>));
+                let prepare_seen_c = prepare_seen_at.clone();
                 let auth = tokio::spawn(async move {
                     let (mut s1, _) = listener.accept().await.unwrap();
+                    *prepare_seen_c.lock().unwrap() = Some(std::time::Instant::now());
                     let _ = read_one_framed_json(&mut s1, MAX_DEFAULT_REQUEST_FRAME_BYTES).await;
                     write_one_framed_json(&mut s1, &json!({"status": "complete", "value": prep_v}))
                         .await;
@@ -96431,9 +96787,8 @@ mod local_host_pure_client_tests {
                 let mut input = make_input(&sock, "ticket-12a");
                 input.lease_seconds = 1;
                 let mut stderr = Vec::new();
-                let started_all = std::time::Instant::now();
                 let res = tokio::time::timeout(
-                    Duration::from_secs(3),
+                    Duration::from_secs(6),
                     execute_task_client_inner(
                         input,
                         real_lease_cfg,
@@ -96452,17 +96807,24 @@ mod local_host_pure_client_tests {
                     Err(FormalHostClientFailure::BareOperatorRefusal)
                 ));
                 let prov_done = provider_done_at.lock().unwrap().unwrap();
+                let prep_seen = prepare_seen_at.lock().unwrap().unwrap();
                 let post_provider = finished_at.saturating_duration_since(prov_done);
-                let total = finished_at.saturating_duration_since(started_all);
+                let lease_elapsed = finished_at.saturating_duration_since(prep_seen);
                 assert!(
                     post_provider < Duration::from_millis(650),
-                    "lease deadline must anchor before PrepareExecution, not after provider spend (post_provider={post_provider:?}, total={total:?})"
+                    "lease deadline must anchor before PrepareExecution, not after provider spend (post_provider={post_provider:?}, lease_elapsed={lease_elapsed:?})"
                 );
                 assert!(
-                    total < Duration::from_millis(1600),
-                    "total duration exceeded 1s real lease window: {total:?}"
+                    lease_elapsed < Duration::from_millis(1500),
+                    "lease duration from PrepareExecution exceeded 1s real lease window: {lease_elapsed:?}"
                 );
-                assert_eq!(stderr.len(), 1);
+                assert_eq!(
+                    stderr.len(),
+                    2,
+                    "expected pending_retry + aborted lines: {stderr:?}"
+                );
+                assert!(stderr[0].contains("\"status\":\"pending_retry\""));
+                assert!(stderr[1].contains("\"status\":\"aborted\""));
             }
 
             // 12b) lease_seconds = 2, fast provider, authority refuses bare for 1100ms then succeeds:
@@ -97368,7 +97730,16 @@ mod local_host_pure_client_tests {
             assert_eq!(out["value"]["episode_cost_id"], "formal-cost-ticket-cw-4a");
             assert_eq!(req2["command"]["meter_response_utf8"], meter_body);
             assert_eq!(meter_hits.load(Ordering::SeqCst), 1);
-            assert!(stderr.is_empty());
+            assert_eq!(
+                stderr.len(),
+                2,
+                "expected pending_retry + committed lines: {stderr:?}"
+            );
+            assert!(stderr[0].contains("status=pending_retry"));
+            assert!(
+                stderr[1].contains("formal_meter_reconciled")
+                    && stderr[1].contains("status=committed")
+            );
 
             let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = tcp.local_addr().unwrap();
@@ -97469,8 +97840,15 @@ mod local_host_pure_client_tests {
             assert_eq!(meter_hits.load(Ordering::SeqCst), 1);
             match err {
                 FormalHostClientFailure::MeterDiagnostic(line) => {
-                    assert_eq!(stderr, vec![line.clone()]);
+                    assert_eq!(
+                        stderr.len(),
+                        2,
+                        "expected pending_retry + aborted: {stderr:?}"
+                    );
+                    assert!(stderr[0].contains("status=pending_retry"));
+                    assert_eq!(stderr[1], line);
                     assert!(line.contains("failure_kind=record_cost_transport_failed"));
+                    assert!(line.contains("status=aborted"));
                 }
                 other => panic!("expected record_cost_transport_failed, got {other:?}"),
             }
@@ -97550,6 +97928,7 @@ mod local_host_pure_client_tests {
                     FormalHostClientFailure::MeterDiagnostic(line) => {
                         assert_eq!(stderr, vec![line.clone()]);
                         assert!(line.contains("failure_kind=record_cost_refused"));
+                        assert!(line.contains("status=aborted"));
                         assert!(line.contains(&format!("request_digest={expected_req_digest}")));
                         assert!(
                             line.contains(&format!(
@@ -97624,7 +98003,19 @@ mod local_host_pure_client_tests {
                 );
                 assert_eq!(r1["command"], r2["command"]);
                 assert_eq!(meter_hits.load(Ordering::SeqCst), 1);
-                assert!(stderr.is_empty());
+                assert_eq!(
+                    stderr.len(),
+                    2,
+                    "expected pending_retry + committed: {stderr:?}"
+                );
+                assert!(
+                    stderr[0].contains("status=pending_retry")
+                        && stderr[0].contains("refusal_code=bare_refused")
+                );
+                assert!(
+                    stderr[1].contains("formal_meter_reconciled")
+                        && stderr[1].contains("status=committed")
+                );
             }
 
             // 4d-bare-expire) Persistent bare refusal on RecordCost until deadline -> retries >= 2
@@ -97684,8 +98075,18 @@ mod local_host_pure_client_tests {
                 assert!(rc_attempts.load(Ordering::SeqCst) >= 2);
                 match err {
                     FormalHostClientFailure::MeterDiagnostic(line) => {
-                        assert_eq!(stderr, vec![line.clone()]);
+                        assert_eq!(
+                            stderr.len(),
+                            2,
+                            "expected pending_retry + aborted: {stderr:?}"
+                        );
+                        assert!(
+                            stderr[0].contains("status=pending_retry")
+                                && stderr[0].contains("refusal_code=bare_refused")
+                        );
+                        assert_eq!(stderr[1], line);
                         assert!(line.contains("failure_kind=record_cost_refused"));
+                        assert!(line.contains("status=aborted"));
                         assert!(line.contains(&format!("request_digest={expected_req_digest}")));
                         assert!(
                             line.contains(&format!(
@@ -97805,11 +98206,23 @@ mod local_host_pure_client_tests {
                 );
                 match err {
                     FormalHostClientFailure::MeterDiagnostic(line) => {
-                        assert_eq!(stderr, vec![line.clone()], "{tag}");
+                        assert_eq!(
+                            stderr.len(),
+                            2,
+                            "{tag}: expected pending_retry + aborted: {stderr:?}"
+                        );
+                        assert!(
+                            stderr[0].contains("status=pending_retry")
+                                && stderr[0].contains("refusal_code=malformed_response"),
+                            "{tag}: {}",
+                            stderr[0]
+                        );
+                        assert_eq!(stderr[1], line, "{tag}");
                         assert!(
                             line.contains("failure_kind=record_cost_refused"),
                             "{tag}: {line}"
                         );
+                        assert!(line.contains("status=aborted"), "{tag}: {line}");
                         assert!(
                             line.contains(&format!("request_digest={expected_req_digest}")),
                             "{tag}"
@@ -97838,6 +98251,1045 @@ mod local_host_pure_client_tests {
                     }
                 }
             }
+        }
+
+        println!("{DONE}");
+    }
+
+    #[tokio::test]
+    async fn round2_reconciliation_deadline_utf8_possibly_billed_and_retry_window_guards() {
+        const CHILD: &str = "RSIA_PURE_CLIENT_R2_CHILD";
+        const SOCKET_KEY: &str = "RSIA_TEST_R2_SOCK_KEY";
+        const SOCKET_SECRET: &str = "host-r2-socket-bearer-secret-32-byte!";
+        const PROVIDER_KEY: &str = "RSIA_TEST_R2_PROV_KEY";
+        const PROVIDER_SECRET: &str = "provider-r2-api-secret-never-leak!!!!";
+        const METER_KEY: &str = "RSIA_TEST_R2_METER_KEY";
+        const METER_SECRET: &str = "meter-r2-api-secret-never-leak-9999!!";
+        const DONE: &str = "PURE-CLIENT-R2-GUARDS-OK";
+
+        if std::env::var(CHILD).as_deref() != Ok("1") {
+            use std::os::unix::fs::PermissionsExt;
+            let directory = tempfile::Builder::new()
+                .permissions(std::fs::Permissions::from_mode(0o700))
+                .tempdir()
+                .unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "formal_authority::local_host_pure_client_tests::round2_reconciliation_deadline_utf8_possibly_billed_and_retry_window_guards",
+                    "--nocapture",
+                ])
+                .current_dir(directory.path())
+                .env(CHILD, "1")
+                .env("RUST_MIN_STACK", super::LARGE_TEST_BODY_STACK)
+                .env(SOCKET_KEY, SOCKET_SECRET)
+                .env(PROVIDER_KEY, PROVIDER_SECRET)
+                .env(METER_KEY, METER_SECRET)
+                .output()
+                .unwrap();
+            let stdout_str = String::from_utf8_lossy(&output.stdout);
+            let stderr_str = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success() && stdout_str.contains(DONE),
+                "stdout={stdout_str} stderr={stderr_str}"
+            );
+            // Verify live OS stderr emission using `ClientRetryConfig::default()` (`emit_live_stderr: true`).
+            assert!(
+                stderr_str.contains("\"ticket_id\":\"ticket-r2-live-exec\"")
+                    && stderr_str.contains("\"status\":\"pending_retry\"")
+                    && stderr_str.contains("\"status\":\"aborted\""),
+                "expected live OS stderr reconciliation lines for execute_task under ClientRetryConfig::default(), got: {stderr_str}"
+            );
+            assert!(
+                stderr_str.contains("ticket_id=ticket-r2-default-rc-win")
+                    && stderr_str.contains("status=pending_retry")
+                    && stderr_str.contains("formal_meter_reconciled")
+                    && stderr_str.contains("status=committed"),
+                "expected live OS stderr reconciliation lines for capture_and_record_cost under ClientRetryConfig::default(), got: {stderr_str}"
+            );
+            assert!(!stderr_str.contains(PROVIDER_SECRET));
+            assert!(!stderr_str.contains(METER_SECRET));
+            assert!(!stderr_str.contains(SOCKET_SECRET));
+            return;
+        }
+
+        let uid = current_euid();
+        let cwd = std::env::current_dir().unwrap();
+        let prov = sample_provider_v3(PROVIDER_KEY, PROVIDER_SECRET, 5);
+        let meter_principal = hash(METER_SECRET.as_bytes());
+        let projection = RunProjection {
+            bundle_digest: hash(b"bundle-r2"),
+            instructions: vec!["solve task r2".into()],
+            tools: vec![],
+        };
+        let make_prep_value = |dispatch_id: &str| {
+            json!({
+                "call_id": "formal-call-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "dispatch_id": dispatch_id,
+                "new_dispatch": true,
+                "projection": projection,
+                "model_digest": prov.model_digest,
+                "provider_registration": prov,
+            })
+        };
+        let make_exec_input = |sock: &std::path::Path, ticket_id: &str| FormalExecuteTaskInput {
+            socket: sock.to_string_lossy().into_owned(),
+            expected_authority_uid: uid,
+            credential_environment_key: SOCKET_KEY.into(),
+            forbidden_secret_environment_keys: vec![METER_KEY.into()],
+            ticket_id: ticket_id.into(),
+            target_id: "g1".into(),
+            side: crate::streaming_evaluator::ExecutionSide::Candidate,
+            mandatory_context: "ctx-r2".into(),
+            task_input_utf8: "input-r2".into(),
+            max_cost_micros: 1000,
+            lease_seconds: 60,
+        };
+        let make_capture_value = |ticket_id: &str| {
+            let req_obj = json!({
+                "schema_version": "rsia.episode_resource_measurement_request.v1",
+                "namespace": "ns-r2-cost",
+                "ticket_id": ticket_id,
+                "episode_id": "ep-r2",
+                "billing_scope": "bill-r2",
+                "root_budget_id": "root-r2",
+                "root_snapshot_digest": hash(b"root-snap-r2"),
+                "host_registration_id": "formal-host-v3-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "call_count": 1,
+                "dispatch_group_count": 1,
+                "stage_totals": []
+            });
+            let req_digest = evo_core::canonical_fingerprint(&req_obj).unwrap();
+            json!({
+                "request": req_obj,
+                "request_digest": req_digest,
+                "meter": {
+                    "id": "meter-r2",
+                    "endpoint": "https://meter.fixture.invalid/v1/measure",
+                    "credential_environment_key": METER_KEY,
+                    "credential_principal": meter_principal,
+                    "instrumentation_code_digest": hash(b"meter-code-r2"),
+                }
+            })
+        };
+        let make_cost_input =
+            |sock: &std::path::Path, ticket_id: &str| FormalCaptureAndRecordCostInput {
+                socket: sock.to_string_lossy().into_owned(),
+                expected_authority_uid: uid,
+                credential_environment_key: SOCKET_KEY.into(),
+                provider_credential_environment_key: PROVIDER_KEY.into(),
+                forbidden_secret_environment_keys: vec![],
+                ticket_id: ticket_id.into(),
+                profile_registration_id: "prof-r2".into(),
+            };
+        let ok_commit_envelope = json!({
+            "status": "complete",
+            "value": {
+                "receipt_id": "formal-execution-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "capture_id": "formal-capture-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "call_state": "finalized",
+                "response_usable": true,
+                "block_reason": null,
+            }
+        });
+        let ok_record_envelope = |ticket_id: &str| {
+            json!({
+                "status": "complete",
+                "value": {
+                    "episode_cost_id": format!("formal-cost-{ticket_id}"),
+                    "measurement_source_ids": EPISODE_COST_DIMENSIONS
+                        .iter()
+                        .map(|dim| format!("formal-meter-{ticket_id}-{dim}"))
+                        .collect::<Vec<_>>()
+                }
+            })
+        };
+
+        // 1) Mid-retry future drop (SIGTERM / cancellation reproducer): long 60s retry window
+        //    with 30s initial retry sleep, dropped right after attempt 1 fails and enters sleep ->
+        //    BOTH CommitExecution (bare, malformed, disconnect) AND RecordCost (bare, malformed,
+        //    disconnect) MUST already have emitted `pending_retry` BEFORE the sleep finishes!
+        let slow_first_sleep_cfg = ClientRetryConfig {
+            connect_backoff: Duration::from_millis(5),
+            io_timeout: Duration::from_secs(5),
+            retry_initial_backoff: Duration::from_secs(30),
+            retry_max_backoff: Duration::from_secs(30),
+            retry_window_override: Some(Duration::from_secs(60)),
+            emit_live_stderr: false,
+        };
+        for (tag, mode) in [("bare", 0u8), ("malformed", 1u8), ("disconnect", 2u8)] {
+            let body = json!({
+                "id": format!("chatcmpl-drop-{tag}"),
+                "model": "model-client-v1",
+                "choices": [{"message": {"role": "assistant", "content": "paid-drop-body"}}],
+                "usage": {"prompt_tokens": 12, "completion_tokens": 6}
+            })
+            .to_string();
+            let body_srv = body.clone();
+            let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = tcp.local_addr().unwrap();
+            let srv = tokio::spawn(async move {
+                let (mut s, _) = tcp.accept().await.unwrap();
+                let mut buf = vec![0u8; 64 * 1024];
+                let _ = s.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body_srv.len(),
+                    body_srv
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            });
+            let sock = cwd.join(format!("e1-{mode}.sock"));
+            let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+            let prep_v = make_prep_value(&format!("disp-drop-{tag}"));
+            let (first_fail_tx, first_fail_rx) = tokio::sync::oneshot::channel::<()>();
+            let auth = tokio::spawn(async move {
+                let (mut s1, _) = listener.accept().await.unwrap();
+                let _ = read_one_framed_json(&mut s1, MAX_DEFAULT_REQUEST_FRAME_BYTES).await;
+                write_one_framed_json(&mut s1, &json!({"status": "complete", "value": prep_v}))
+                    .await;
+                let mut signaled = Some(first_fail_tx);
+                loop {
+                    let Ok((mut sc, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let _ = read_one_framed_json(&mut sc, MAX_COMMIT_EXECUTION_REQUEST_FRAME_BYTES)
+                        .await;
+                    match mode {
+                        0 => write_one_framed_json(&mut sc, &json!({"status": "refused"})).await,
+                        1 => {
+                            let bad = b"not-json";
+                            let _ = sc.write_u32(bad.len() as u32).await;
+                            let _ = sc.write_all(bad).await;
+                            let _ = sc.flush().await;
+                        }
+                        _ => drop(sc),
+                    }
+                    if let Some(tx) = signaled.take() {
+                        let _ = tx.send(());
+                    }
+                }
+            });
+            let mut stderr = Vec::new();
+            let exec_url = format!("http://{addr}/v1/chat/completions");
+            let dropped_mid_sleep = {
+                let fut = execute_task_client_inner(
+                    make_exec_input(&sock, &format!("ticket-drop-exec-{tag}")),
+                    slow_first_sleep_cfg,
+                    Duration::ZERO,
+                    Some(&exec_url),
+                    &mut stderr,
+                );
+                tokio::pin!(fut);
+                tokio::select! {
+                    res = &mut fut => panic!("{tag}: expected CommitExecution to still be sleeping in retry, got {res:?}"),
+                    _ = async {
+                        first_fail_rx.await.unwrap();
+                        tokio::time::sleep(Duration::from_millis(80)).await;
+                    } => true,
+                }
+            };
+            assert!(dropped_mid_sleep);
+            auth.abort();
+            srv.await.unwrap();
+            assert_eq!(
+                stderr.len(),
+                1,
+                "{tag}: dropped CommitExecution retry must ALREADY have emitted 1 pending_retry line, got {stderr:?}"
+            );
+            let rec: Value = serde_json::from_str(&stderr[0]).unwrap();
+            assert_eq!(rec["event"], "formal_post_spend_reconciliation");
+            assert_eq!(rec["status"], "pending_retry");
+            assert_eq!(rec["response_sha256"], hash(body.as_bytes()));
+            assert_eq!(rec["response_bytes"], body.len());
+            assert!(!stderr[0].contains("paid-drop-body"));
+
+            // Same future-drop reproducer on RecordCost!
+            let meter_body = format!(r#"{{"id":"m-drop-{tag}","secret":"hide-drop"}}"#);
+            let meter_body_srv = meter_body.clone();
+            let tcp_m = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr_m = tcp_m.local_addr().unwrap();
+            let srv_m = tokio::spawn(async move {
+                let (mut s, _) = tcp_m.accept().await.unwrap();
+                let mut buf = vec![0u8; 32 * 1024];
+                let _ = s.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    meter_body_srv.len(),
+                    meter_body_srv
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            });
+            let sock_m = cwd.join(format!("r1-{mode}.sock"));
+            let listener_m = tokio::net::UnixListener::bind(&sock_m).unwrap();
+            let cap_v = make_capture_value(&format!("ticket-drop-rc-{tag}"));
+            let (first_fail_rc_tx, first_fail_rc_rx) = tokio::sync::oneshot::channel::<()>();
+            let auth_m = tokio::spawn(async move {
+                let (mut s1, _) = listener_m.accept().await.unwrap();
+                let _ = read_one_framed_json(&mut s1, MAX_DEFAULT_REQUEST_FRAME_BYTES).await;
+                write_one_framed_json(&mut s1, &json!({"status": "complete", "value": cap_v}))
+                    .await;
+                let mut signaled = Some(first_fail_rc_tx);
+                loop {
+                    let Ok((mut sc, _)) = listener_m.accept().await else {
+                        break;
+                    };
+                    let _ =
+                        read_one_framed_json(&mut sc, MAX_RECORD_COST_REQUEST_FRAME_BYTES).await;
+                    match mode {
+                        0 => write_one_framed_json(&mut sc, &json!({"status": "refused"})).await,
+                        1 => {
+                            let bad = b"bad-rc-frame";
+                            let _ = sc.write_u32(bad.len() as u32).await;
+                            let _ = sc.write_all(bad).await;
+                            let _ = sc.flush().await;
+                        }
+                        _ => drop(sc),
+                    }
+                    if let Some(tx) = signaled.take() {
+                        let _ = tx.send(());
+                    }
+                }
+            });
+            let mut stderr_m = Vec::new();
+            let meter_url = format!("http://{addr_m}/v1/measure");
+            let dropped_rc_mid_sleep = {
+                let fut_m = capture_and_record_cost_client_inner(
+                    make_cost_input(&sock_m, &format!("ticket-drop-rc-{tag}")),
+                    slow_first_sleep_cfg,
+                    Some((&meter_url, Duration::from_secs(5))),
+                    &mut stderr_m,
+                );
+                tokio::pin!(fut_m);
+                tokio::select! {
+                    res = &mut fut_m => panic!("{tag}: expected RecordCost to still be sleeping in retry, got {res:?}"),
+                    _ = async {
+                        first_fail_rc_rx.await.unwrap();
+                        tokio::time::sleep(Duration::from_millis(80)).await;
+                    } => true,
+                }
+            };
+            assert!(dropped_rc_mid_sleep);
+            auth_m.abort();
+            srv_m.await.unwrap();
+            assert_eq!(
+                stderr_m.len(),
+                1,
+                "{tag}: dropped RecordCost retry must ALREADY have emitted 1 pending_retry line, got {stderr_m:?}"
+            );
+            assert!(stderr_m[0].contains("status=pending_retry"));
+            assert!(
+                stderr_m[0].contains(&format!("response_sha256={}", hash(meter_body.as_bytes())))
+            );
+            assert!(!stderr_m[0].contains("hide-drop"));
+        }
+
+        // 2) Disconnect -> `pending_retry` emitted -> subsequent coded refusal MUST STILL emit
+        //    terminal refusal line (kills gating terminal line on `!reconciliation_emitted`!)
+        for (idx, (tag, ticket_id, use_default_cfg, coded_err, expected_code)) in [
+            (
+                "live-default-reg-stale",
+                "ticket-r2-live-exec",
+                true,
+                json!({
+                    "status": "refused",
+                    "error": {
+                        "schema_version": "rsia.formal_operator_refusal.v1",
+                        "code": "formal_state_conflict",
+                        "details": {"state": "registration_stale"}
+                    }
+                }),
+                "formal_state_conflict:registration_stale",
+            ),
+            (
+                "call-uncertain-after-disconnect",
+                "ticket-r2-disc-uncertain",
+                false,
+                json!({
+                    "status": "refused",
+                    "error": {
+                        "schema_version": "rsia.formal_operator_refusal.v1",
+                        "code": "formal_state_conflict",
+                        "details": {"state": "call_uncertain"}
+                    }
+                }),
+                "formal_call_uncertain_reconcile",
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let body = json!({
+                "id": format!("chatcmpl-{tag}"),
+                "model": "model-client-v1",
+                "choices": [{"message": {"role": "assistant", "content": "hidden-after-disc"}}],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 50}
+            })
+            .to_string();
+            let body_srv = body.clone();
+            let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = tcp.local_addr().unwrap();
+            let srv = tokio::spawn(async move {
+                let (mut s, _) = tcp.accept().await.unwrap();
+                let mut buf = vec![0u8; 64 * 1024];
+                let _ = s.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body_srv.len(),
+                    body_srv
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            });
+            let sock = cwd.join(format!("e2-{idx}.sock"));
+            let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+            let prep_v = make_prep_value(&format!("disp-disc-{tag}"));
+            let coded_c = coded_err.clone();
+            let auth = tokio::spawn(async move {
+                let (mut s1, _) = listener.accept().await.unwrap();
+                let _ = read_one_framed_json(&mut s1, MAX_DEFAULT_REQUEST_FRAME_BYTES).await;
+                write_one_framed_json(&mut s1, &json!({"status": "complete", "value": prep_v}))
+                    .await;
+                let (mut s2, _) = listener.accept().await.unwrap();
+                let _ =
+                    read_one_framed_json(&mut s2, MAX_COMMIT_EXECUTION_REQUEST_FRAME_BYTES).await;
+                drop(s2);
+                let (mut s3, _) = listener.accept().await.unwrap();
+                let _ =
+                    read_one_framed_json(&mut s3, MAX_COMMIT_EXECUTION_REQUEST_FRAME_BYTES).await;
+                write_one_framed_json(&mut s3, &coded_c).await;
+            });
+            let cfg = if use_default_cfg {
+                ClientRetryConfig::default()
+            } else {
+                fast_retry_cfg(Duration::from_secs(5))
+            };
+            let mut stderr = Vec::new();
+            let err = execute_task_client_inner(
+                make_exec_input(&sock, ticket_id),
+                cfg,
+                Duration::ZERO,
+                Some(&format!("http://{addr}/v1/chat/completions")),
+                &mut stderr,
+            )
+            .await
+            .unwrap_err();
+            auth.await.unwrap();
+            srv.await.unwrap();
+            assert!(
+                matches!(err, FormalHostClientFailure::CodedOperatorRefusal(_)),
+                "{tag}: got {err:?}"
+            );
+            assert_eq!(
+                stderr.len(),
+                2,
+                "{tag}: disconnect + coded refusal MUST emit BOTH pending_retry and terminal lines, got {stderr:?}"
+            );
+            let l0: Value = serde_json::from_str(&stderr[0]).unwrap();
+            let l1: Value = serde_json::from_str(&stderr[1]).unwrap();
+            assert_eq!(l0["status"], "pending_retry", "{tag}");
+            assert_eq!(l0["refusal_code"], "transport_io", "{tag}");
+            if expected_code == "formal_call_uncertain_reconcile" {
+                assert_eq!(l1["event"], "formal_call_uncertain_reconcile", "{tag}");
+            } else {
+                assert_eq!(l1["status"], "aborted", "{tag}");
+                assert_eq!(l1["refusal_code"], expected_code, "{tag}");
+            }
+        }
+
+        // Same disconnect -> pending_retry -> coded refusal check on RecordCost!
+        {
+            let meter_body = r#"{"id":"m-disc-coded","ok":true}"#;
+            let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = tcp.local_addr().unwrap();
+            let srv = tokio::spawn(async move {
+                let (mut s, _) = tcp.accept().await.unwrap();
+                let mut buf = vec![0u8; 32 * 1024];
+                let _ = s.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    meter_body.len(),
+                    meter_body
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            });
+            let sock = cwd.join("r2.sock");
+            let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+            let cap_v = make_capture_value("ticket-r2-rc-disc-coded");
+            let auth = tokio::spawn(async move {
+                let (mut s1, _) = listener.accept().await.unwrap();
+                let _ = read_one_framed_json(&mut s1, MAX_DEFAULT_REQUEST_FRAME_BYTES).await;
+                write_one_framed_json(&mut s1, &json!({"status": "complete", "value": cap_v}))
+                    .await;
+                let (mut s2, _) = listener.accept().await.unwrap();
+                let _ = read_one_framed_json(&mut s2, MAX_RECORD_COST_REQUEST_FRAME_BYTES).await;
+                drop(s2);
+                let (mut s3, _) = listener.accept().await.unwrap();
+                let _ = read_one_framed_json(&mut s3, MAX_RECORD_COST_REQUEST_FRAME_BYTES).await;
+                write_one_framed_json(
+                    &mut s3,
+                    &json!({
+                        "status": "refused",
+                        "error": {
+                            "schema_version": "rsia.formal_operator_refusal.v1",
+                            "code": "formal_idempotency_conflict"
+                        }
+                    }),
+                )
+                .await;
+            });
+            let mut stderr = Vec::new();
+            let err = capture_and_record_cost_client_inner(
+                make_cost_input(&sock, "ticket-r2-rc-disc-coded"),
+                fast_retry_cfg(Duration::from_secs(5)),
+                Some((&format!("http://{addr}/v1/measure"), Duration::from_secs(5))),
+                &mut stderr,
+            )
+            .await
+            .unwrap_err();
+            auth.await.unwrap();
+            srv.await.unwrap();
+            assert!(matches!(err, FormalHostClientFailure::MeterDiagnostic(_)));
+            assert_eq!(stderr.len(), 2, "got {stderr:?}");
+            assert!(
+                stderr[0].contains("status=pending_retry")
+                    && stderr[0].contains("refusal_code=transport_io")
+            );
+            assert!(
+                stderr[1].contains("status=aborted")
+                    && stderr[1].contains("refusal_code=formal_idempotency_conflict")
+            );
+        }
+
+        // 3) Invalid UTF-8 response body AND secret-redacted response body MUST BOTH emit
+        //    diagnostic lines carrying identical fields (`ticket_id`, `dispatch_id`, `call_id`,
+        //    `response_sha256`, `response_bytes`, `refusal_code`)!
+        {
+            let bad_utf8: &[u8] = b"\xff\xfe\xfd\x80";
+            let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = tcp.local_addr().unwrap();
+            let srv = tokio::spawn(async move {
+                let (mut s, _) = tcp.accept().await.unwrap();
+                let mut buf = vec![0u8; 64 * 1024];
+                let _ = s.read(&mut buf).await;
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    bad_utf8.len()
+                );
+                let _ = s.write_all(hdr.as_bytes()).await;
+                let _ = s.write_all(bad_utf8).await;
+            });
+            let sock = cwd.join("u8.sock");
+            let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+            let prep_v = make_prep_value("disp-bad-utf8");
+            let ok_env = ok_commit_envelope.clone();
+            let auth = tokio::spawn(async move {
+                let (mut s1, _) = listener.accept().await.unwrap();
+                let _ = read_one_framed_json(&mut s1, MAX_DEFAULT_REQUEST_FRAME_BYTES).await;
+                write_one_framed_json(&mut s1, &json!({"status": "complete", "value": prep_v}))
+                    .await;
+                let (mut s2, _) = listener.accept().await.unwrap();
+                let c =
+                    read_one_framed_json(&mut s2, MAX_COMMIT_EXECUTION_REQUEST_FRAME_BYTES).await;
+                assert_eq!(c["command"]["outcome"]["kind"], "failed");
+                write_one_framed_json(&mut s2, &ok_env).await;
+            });
+            let mut stderr = Vec::new();
+            execute_task_client_inner(
+                make_exec_input(&sock, "ticket-r2-bad-utf8"),
+                fast_retry_cfg(Duration::from_secs(2)),
+                Duration::ZERO,
+                Some(&format!("http://{addr}/v1/chat/completions")),
+                &mut stderr,
+            )
+            .await
+            .unwrap();
+            auth.await.unwrap();
+            srv.await.unwrap();
+            assert_eq!(
+                stderr.len(),
+                1,
+                "expected 1 invalid-UTF-8 diagnostic line: {stderr:?}"
+            );
+            let d_utf8: Value = serde_json::from_str(&stderr[0]).unwrap();
+            assert_eq!(d_utf8["event"], "formal_host_invalid_response_to_failed");
+            assert_eq!(d_utf8["ticket_id"], "ticket-r2-bad-utf8");
+            assert_eq!(d_utf8["dispatch_id"], "disp-bad-utf8");
+            assert_eq!(
+                d_utf8["call_id"],
+                "formal-call-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            );
+            assert_eq!(d_utf8["response_sha256"], hash(bad_utf8));
+            assert_eq!(d_utf8["response_bytes"], bad_utf8.len());
+            assert_eq!(d_utf8["refusal_code"], "response_not_valid_utf8");
+
+            let non_json: &[u8] = b"<html>gateway error</html>";
+            let tcp_nj = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr_nj = tcp_nj.local_addr().unwrap();
+            let srv_nj = tokio::spawn(async move {
+                let (mut s, _) = tcp_nj.accept().await.unwrap();
+                let mut buf = vec![0u8; 64 * 1024];
+                let _ = s.read(&mut buf).await;
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    non_json.len()
+                );
+                let _ = s.write_all(hdr.as_bytes()).await;
+                let _ = s.write_all(non_json).await;
+            });
+            let sock_nj = cwd.join("nj.sock");
+            let listener_nj = tokio::net::UnixListener::bind(&sock_nj).unwrap();
+            let prep_nj = make_prep_value("disp-non-json");
+            let ok_env_nj = ok_commit_envelope.clone();
+            let auth_nj = tokio::spawn(async move {
+                let (mut s1, _) = listener_nj.accept().await.unwrap();
+                let _ = read_one_framed_json(&mut s1, MAX_DEFAULT_REQUEST_FRAME_BYTES).await;
+                write_one_framed_json(&mut s1, &json!({"status": "complete", "value": prep_nj}))
+                    .await;
+                let (mut s2, _) = listener_nj.accept().await.unwrap();
+                let c =
+                    read_one_framed_json(&mut s2, MAX_COMMIT_EXECUTION_REQUEST_FRAME_BYTES).await;
+                assert_eq!(c["command"]["outcome"]["kind"], "failed");
+                write_one_framed_json(&mut s2, &ok_env_nj).await;
+            });
+            let mut stderr_nj = Vec::new();
+            execute_task_client_inner(
+                make_exec_input(&sock_nj, "ticket-r2-non-json"),
+                fast_retry_cfg(Duration::from_secs(2)),
+                Duration::ZERO,
+                Some(&format!("http://{addr_nj}/v1/chat/completions")),
+                &mut stderr_nj,
+            )
+            .await
+            .unwrap();
+            auth_nj.await.unwrap();
+            srv_nj.await.unwrap();
+            assert_eq!(
+                stderr_nj.len(),
+                1,
+                "expected 1 non-JSON diagnostic line: {stderr_nj:?}"
+            );
+            let d_nj: Value = serde_json::from_str(&stderr_nj[0]).unwrap();
+            assert_eq!(d_nj["event"], "formal_host_invalid_response_to_failed");
+            assert_eq!(d_nj["ticket_id"], "ticket-r2-non-json");
+            assert_eq!(d_nj["dispatch_id"], "disp-non-json");
+            assert_eq!(
+                d_nj["call_id"],
+                "formal-call-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            );
+            assert_eq!(d_nj["response_sha256"], hash(non_json));
+            assert_eq!(d_nj["response_bytes"], non_json.len());
+            assert_eq!(d_nj["refusal_code"], "response_not_valid_json");
+
+            let leaked_body = format!(r#"{{"choices":[{{"content":"{PROVIDER_SECRET}"}}]}}"#);
+            let leaked_srv = leaked_body.clone();
+            let tcp2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr2 = tcp2.local_addr().unwrap();
+            let srv2 = tokio::spawn(async move {
+                let (mut s, _) = tcp2.accept().await.unwrap();
+                let mut buf = vec![0u8; 64 * 1024];
+                let _ = s.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    leaked_srv.len(),
+                    leaked_srv
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            });
+            let sock2 = cwd.join("sc.sock");
+            let listener2 = tokio::net::UnixListener::bind(&sock2).unwrap();
+            let prep_v2 = make_prep_value("disp-secret-fields");
+            let ok_env2 = ok_commit_envelope.clone();
+            let auth2 = tokio::spawn(async move {
+                let (mut s1, _) = listener2.accept().await.unwrap();
+                let _ = read_one_framed_json(&mut s1, MAX_DEFAULT_REQUEST_FRAME_BYTES).await;
+                write_one_framed_json(&mut s1, &json!({"status": "complete", "value": prep_v2}))
+                    .await;
+                let (mut s2, _) = listener2.accept().await.unwrap();
+                let c =
+                    read_one_framed_json(&mut s2, MAX_COMMIT_EXECUTION_REQUEST_FRAME_BYTES).await;
+                assert_eq!(c["command"]["outcome"]["kind"], "failed");
+                write_one_framed_json(&mut s2, &ok_env2).await;
+            });
+            let mut stderr2 = Vec::new();
+            execute_task_client_inner(
+                make_exec_input(&sock2, "ticket-r2-secret-fields"),
+                fast_retry_cfg(Duration::from_secs(2)),
+                Duration::ZERO,
+                Some(&format!("http://{addr2}/v1/chat/completions")),
+                &mut stderr2,
+            )
+            .await
+            .unwrap();
+            auth2.await.unwrap();
+            srv2.await.unwrap();
+            assert_eq!(stderr2.len(), 1);
+            let d_sec: Value = serde_json::from_str(&stderr2[0]).unwrap();
+            assert_eq!(d_sec["event"], "formal_host_secret_redacted_to_failed");
+            assert_eq!(d_sec["ticket_id"], "ticket-r2-secret-fields");
+            assert_eq!(d_sec["dispatch_id"], "disp-secret-fields");
+            assert_eq!(
+                d_sec["call_id"],
+                "formal-call-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            );
+            assert_eq!(d_sec["response_sha256"], hash(leaked_body.as_bytes()));
+            assert_eq!(d_sec["response_bytes"], leaked_body.len());
+            assert_eq!(d_sec["refusal_code"], "secret_leak_redacted");
+            assert!(!stderr2[0].contains(PROVIDER_SECRET));
+        }
+
+        // 4) Over-2MiB (both Content-Length header and chunked stream) & mid-stream disconnect:
+        //    NOT counted as response-in-hand (submits Failed{}, no post-spend retry), emits
+        //    `possibly_billed: true` + exact `received_bytes` + NO `response_sha256`!
+        for (tag, mode, expected_kind, expected_billed, min_received_bytes) in [
+            (
+                "over-2m-header",
+                0u8,
+                "provider_response_over_2mib",
+                true,
+                0usize,
+            ),
+            (
+                "over-2m-chunked",
+                1u8,
+                "provider_response_over_2mib",
+                true,
+                PROVIDER_MAX_RESPONSE_BYTES + 1,
+            ),
+            (
+                "mid-stream-eof",
+                2u8,
+                "provider_body_interrupted",
+                true,
+                1024usize,
+            ),
+            ("non-2xx", 3u8, "provider_http_non_2xx", false, 0usize),
+        ] {
+            let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = tcp.local_addr().unwrap();
+            let srv = tokio::spawn(async move {
+                let (mut s, _) = tcp.accept().await.unwrap();
+                let mut buf = vec![0u8; 64 * 1024];
+                let _ = s.read(&mut buf).await;
+                match mode {
+                    0 => {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            PROVIDER_MAX_RESPONSE_BYTES + 1
+                        );
+                        let _ = s.write_all(hdr.as_bytes()).await;
+                    }
+                    1 => {
+                        let _ = s
+                            .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
+                            .await;
+                        let chunk = vec![b'a'; 64 * 1024];
+                        let chunk_hdr = format!("{:x}\r\n", chunk.len());
+                        for _ in 0..33 {
+                            if s.write_all(chunk_hdr.as_bytes()).await.is_err()
+                                || s.write_all(&chunk).await.is_err()
+                                || s.write_all(b"\r\n").await.is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                    2 => {
+                        let _ = s
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n")
+                            .await;
+                        let _ = s.write_all(&vec![b'x'; 1024]).await;
+                        let _ = s.flush().await;
+                        drop(s);
+                    }
+                    _ => {
+                        let _ = s
+                            .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    }
+                }
+            });
+            let sock = cwd.join(format!("p4-{mode}.sock"));
+            let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+            let prep_v = make_prep_value(&format!("disp-pb-{tag}"));
+            let commit_hits = Arc::new(AtomicUsize::new(0));
+            let commit_hits_c = commit_hits.clone();
+            let auth = tokio::spawn(async move {
+                let (mut s1, _) = listener.accept().await.unwrap();
+                let _ = read_one_framed_json(&mut s1, MAX_DEFAULT_REQUEST_FRAME_BYTES).await;
+                write_one_framed_json(&mut s1, &json!({"status": "complete", "value": prep_v}))
+                    .await;
+                let (mut s2, _) = listener.accept().await.unwrap();
+                commit_hits_c.fetch_add(1, Ordering::SeqCst);
+                let c =
+                    read_one_framed_json(&mut s2, MAX_COMMIT_EXECUTION_REQUEST_FRAME_BYTES).await;
+                assert_eq!(c["command"]["outcome"]["kind"], "failed");
+                write_one_framed_json(&mut s2, &json!({"status": "refused"})).await;
+                if let Ok(Ok((_s3, _))) =
+                    tokio::time::timeout(Duration::from_millis(80), listener.accept()).await
+                {
+                    commit_hits_c.fetch_add(1, Ordering::SeqCst);
+                }
+            });
+            let mut stderr = Vec::new();
+            let err = execute_task_client_inner(
+                make_exec_input(&sock, &format!("ticket-pb-{tag}")),
+                fast_retry_cfg(Duration::from_secs(2)),
+                Duration::ZERO,
+                Some(&format!("http://{addr}/v1/chat/completions")),
+                &mut stderr,
+            )
+            .await
+            .unwrap_err();
+            auth.await.unwrap();
+            srv.await.unwrap();
+            assert!(
+                matches!(err, FormalHostClientFailure::BareOperatorRefusal),
+                "{tag}"
+            );
+            assert_eq!(
+                commit_hits.load(Ordering::SeqCst),
+                1,
+                "{tag}: over-2MiB / mid-stream / non-2xx must NOT retry CommitExecution"
+            );
+            assert_eq!(stderr.len(), 1, "{tag}: got {stderr:?}");
+            let diag: Value = serde_json::from_str(&stderr[0]).unwrap();
+            assert_eq!(diag["event"], "formal_host_provider_call_failed", "{tag}");
+            assert_eq!(diag["failure_kind"], expected_kind, "{tag}");
+            assert_eq!(diag["possibly_billed"], expected_billed, "{tag}");
+            let got_bytes = diag["received_bytes"].as_u64().unwrap() as usize;
+            if mode == 2 {
+                assert_eq!(got_bytes, 1024, "{tag}");
+            } else if mode == 1 {
+                assert!(got_bytes >= min_received_bytes, "{tag}: got {got_bytes}");
+            } else {
+                assert_eq!(got_bytes, 0, "{tag}");
+            }
+            assert!(
+                diag.get("response_sha256").is_none(),
+                "{tag}: must not include response_sha256: {diag}"
+            );
+        }
+
+        // 5) Deadline enforcement: no post-deadline send & per-attempt I/O timeout capped to `min(remaining, 300s)`!
+        {
+            let body = json!({
+                "id": "chatcmpl-expired-pre0",
+                "model": "model-client-v1",
+                "choices": [{"message": {"role": "assistant", "content": "expired"}}],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 5}
+            })
+            .to_string();
+            let body_srv = body.clone();
+            let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = tcp.local_addr().unwrap();
+            let srv = tokio::spawn(async move {
+                let (mut s, _) = tcp.accept().await.unwrap();
+                let mut buf = vec![0u8; 64 * 1024];
+                let _ = s.read(&mut buf).await;
+                tokio::time::sleep(Duration::from_millis(1150)).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body_srv.len(),
+                    body_srv
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            });
+            let sock = cwd.join("d5a.sock");
+            let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+            let prep_v = make_prep_value("disp-expired-pre0");
+            let commit_accepts = Arc::new(AtomicUsize::new(0));
+            let commit_accepts_c = commit_accepts.clone();
+            let auth = tokio::spawn(async move {
+                let (mut s1, _) = listener.accept().await.unwrap();
+                let _ = read_one_framed_json(&mut s1, MAX_DEFAULT_REQUEST_FRAME_BYTES).await;
+                write_one_framed_json(&mut s1, &json!({"status": "complete", "value": prep_v}))
+                    .await;
+                if let Ok(Ok((_s2, _))) =
+                    tokio::time::timeout(Duration::from_millis(1500), listener.accept()).await
+                {
+                    commit_accepts_c.fetch_add(1, Ordering::SeqCst);
+                }
+            });
+            let mut inp = make_exec_input(&sock, "ticket-r2-expired-pre0");
+            inp.lease_seconds = 1;
+            let cfg_pre0 = ClientRetryConfig {
+                retry_window_override: None,
+                emit_live_stderr: false,
+                ..ClientRetryConfig::default()
+            };
+            let mut stderr = Vec::new();
+            let err = execute_task_client_inner(
+                inp,
+                cfg_pre0,
+                Duration::ZERO,
+                Some(&format!("http://{addr}/v1/chat/completions")),
+                &mut stderr,
+            )
+            .await
+            .unwrap_err();
+            auth.await.unwrap();
+            srv.await.unwrap();
+            assert!(matches!(err, FormalHostClientFailure::TransportTimeout));
+            assert_eq!(
+                commit_accepts.load(Ordering::SeqCst),
+                0,
+                "must NEVER send CommitExecution once deadline has already passed"
+            );
+            assert_eq!(stderr.len(), 1);
+            let rec: Value = serde_json::from_str(&stderr[0]).unwrap();
+            assert_eq!(rec["status"], "aborted");
+            assert_eq!(rec["refusal_code"], "transport_timeout");
+
+            // 5b) Per-attempt I/O timeout capped to `min(remaining, 300s)`!
+            let body_b = json!({
+                "id": "chatcmpl-io-cap",
+                "model": "model-client-v1",
+                "choices": [{"message": {"role": "assistant", "content": "cap"}}],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 5}
+            })
+            .to_string();
+            let body_b_srv = body_b.clone();
+            let tcp_b = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr_b = tcp_b.local_addr().unwrap();
+            let srv_b = tokio::spawn(async move {
+                let (mut s, _) = tcp_b.accept().await.unwrap();
+                let mut buf = vec![0u8; 64 * 1024];
+                let _ = s.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body_b_srv.len(),
+                    body_b_srv
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            });
+            let sock_b = cwd.join("d5b.sock");
+            let listener_b = tokio::net::UnixListener::bind(&sock_b).unwrap();
+            let prep_vb = make_prep_value("disp-io-cap");
+            let (commit_seen_tx, commit_seen_rx) =
+                tokio::sync::oneshot::channel::<std::time::Instant>();
+            let auth_b = tokio::spawn(async move {
+                let (mut s1, _) = listener_b.accept().await.unwrap();
+                let _ = read_one_framed_json(&mut s1, MAX_DEFAULT_REQUEST_FRAME_BYTES).await;
+                write_one_framed_json(&mut s1, &json!({"status": "complete", "value": prep_vb}))
+                    .await;
+                let (mut s2, _) = listener_b.accept().await.unwrap();
+                let _ =
+                    read_one_framed_json(&mut s2, MAX_COMMIT_EXECUTION_REQUEST_FRAME_BYTES).await;
+                let _ = commit_seen_tx.send(std::time::Instant::now());
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            });
+            let cfg_cap = ClientRetryConfig {
+                connect_backoff: Duration::from_millis(5),
+                io_timeout: OPERATOR_EXCHANGE_IO_TIMEOUT,
+                retry_initial_backoff: Duration::from_millis(10),
+                retry_max_backoff: Duration::from_millis(20),
+                retry_window_override: Some(Duration::from_millis(350)),
+                emit_live_stderr: false,
+            };
+            let mut stderr_b = Vec::new();
+            let err_b = tokio::time::timeout(
+                Duration::from_secs(5),
+                execute_task_client_inner(
+                    make_exec_input(&sock_b, "ticket-r2-io-cap"),
+                    cfg_cap,
+                    Duration::ZERO,
+                    Some(&format!("http://{addr_b}/v1/chat/completions")),
+                    &mut stderr_b,
+                ),
+            )
+            .await
+            .expect("per-attempt I/O timeout MUST be capped to remaining (<350ms), not 300s")
+            .unwrap_err();
+            let commit_received_at = commit_seen_rx.await.unwrap();
+            let commit_wait_elapsed = commit_received_at.elapsed();
+            auth_b.abort();
+            srv_b.await.unwrap();
+            assert!(matches!(err_b, FormalHostClientFailure::TransportTimeout));
+            assert!(
+                commit_wait_elapsed < Duration::from_millis(900),
+                "expected prompt timeout bounded by remaining 350ms after CommitExecution received, took {commit_wait_elapsed:?}"
+            );
+            assert_eq!(stderr_b.len(), 1);
+            assert!(stderr_b[0].contains("\"status\":\"aborted\""));
+        }
+
+        // 6) Default `RECORD_COST_RETRY_WINDOW` (`retry_window_override: None`, `ClientRetryConfig::default()`):
+        //    Mock authority drops RecordCost connections for 3.3s, then accepts!
+        //    Succeeds under `RECORD_COST_RETRY_WINDOW = 300s`, FAILS RED if mutated to `3s`!
+        {
+            let meter_body = r#"{"id":"m-default-win","ok":true}"#;
+            let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = tcp.local_addr().unwrap();
+            let meter_hits = Arc::new(AtomicUsize::new(0));
+            let meter_hits_c = meter_hits.clone();
+            let srv = tokio::spawn(async move {
+                let (mut s, _) = tcp.accept().await.unwrap();
+                meter_hits_c.fetch_add(1, Ordering::SeqCst);
+                let mut buf = vec![0u8; 32 * 1024];
+                let _ = s.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    meter_body.len(),
+                    meter_body
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            });
+            let sock = cwd.join("rc6.sock");
+            let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+            let cap_v = make_capture_value("ticket-r2-default-rc-win");
+            let ok_rc = ok_record_envelope("ticket-r2-default-rc-win");
+            let rc_attempts = Arc::new(AtomicUsize::new(0));
+            let rc_attempts_c = rc_attempts.clone();
+            let auth = tokio::spawn(async move {
+                let (mut s1, _) = listener.accept().await.unwrap();
+                let _ = read_one_framed_json(&mut s1, MAX_DEFAULT_REQUEST_FRAME_BYTES).await;
+                write_one_framed_json(&mut s1, &json!({"status": "complete", "value": cap_v}))
+                    .await;
+                let outage_start = std::time::Instant::now();
+                loop {
+                    let (mut sc, _) = listener.accept().await.unwrap();
+                    rc_attempts_c.fetch_add(1, Ordering::SeqCst);
+                    let _ =
+                        read_one_framed_json(&mut sc, MAX_RECORD_COST_REQUEST_FRAME_BYTES).await;
+                    if outage_start.elapsed() < Duration::from_millis(3300) {
+                        drop(sc);
+                    } else {
+                        write_one_framed_json(&mut sc, &ok_rc).await;
+                        break;
+                    }
+                }
+            });
+            let mut stderr = Vec::new();
+            let out = tokio::time::timeout(
+                Duration::from_secs(12),
+                capture_and_record_cost_client_inner(
+                    make_cost_input(&sock, "ticket-r2-default-rc-win"),
+                    ClientRetryConfig::default(),
+                    Some((&format!("http://{addr}/v1/measure"), Duration::from_secs(5))),
+                    &mut stderr,
+                ),
+            )
+            .await
+            .expect("default RECORD_COST_RETRY_WINDOW test must complete promptly")
+            .expect("RecordCost must survive a 3.3s outage under 300s RECORD_COST_RETRY_WINDOW");
+            auth.await.unwrap();
+            srv.await.unwrap();
+            assert_eq!(
+                out["value"]["episode_cost_id"],
+                "formal-cost-ticket-r2-default-rc-win"
+            );
+            assert_eq!(meter_hits.load(Ordering::SeqCst), 1);
+            assert!(rc_attempts.load(Ordering::SeqCst) >= 3);
+            assert_eq!(
+                stderr.len(),
+                2,
+                "expected pending_retry + committed: {stderr:?}"
+            );
+            assert!(stderr[0].contains("status=pending_retry"));
+            assert!(
+                stderr[1].contains("formal_meter_reconciled")
+                    && stderr[1].contains("status=committed")
+            );
         }
 
         println!("{DONE}");

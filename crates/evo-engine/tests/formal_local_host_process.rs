@@ -3,9 +3,10 @@
 #![cfg(unix)]
 
 use evo_engine::formal_authority::{
-    ApproveLineageParent, ApproveResponse, MAX_COMMIT_EXECUTION_REQUEST_FRAME_BYTES,
-    MAX_DEFAULT_REQUEST_FRAME_BYTES, MAX_RECORD_COST_REQUEST_FRAME_BYTES,
-    approve_supersedes_non_parent_notice,
+    ApproveLineageParent, ApproveResponse, ExternalServiceCategory,
+    MAX_COMMIT_EXECUTION_REQUEST_FRAME_BYTES, MAX_DEFAULT_REQUEST_FRAME_BYTES,
+    MAX_RECORD_COST_REQUEST_FRAME_BYTES, PROVIDER_CURRENT_SCHEMA, RegisteredExternalProviderV2,
+    RegisteredExternalProviderV3, approve_supersedes_non_parent_notice,
 };
 use evo_engine::release_store::PersistentReleaseState;
 use serde_json::{Value, json};
@@ -646,4 +647,236 @@ fn subprocess_removed_direct_db_modes_refuse_exit_2_with_zero_files_created() {
         0,
         "removed direct-DB operations must create zero files or lock artifacts"
     );
+}
+
+#[tokio::test]
+async fn subprocess_execute_task_live_stderr_diagnostics_and_cli_arg_refusal() {
+    const SOCK_KEY: &str = "RSIA_PROC_EXEC_R2_SOCK_KEY";
+    const SOCK_SECRET: &str = "process-exec-r2-socket-secret-32-byte!";
+    const PROV_KEY: &str = "RSIA_PROC_EXEC_R2_PROV_KEY";
+    const PROV_SECRET: &str = "process-exec-r2-provider-secret-32-by!";
+
+    let uid = current_euid();
+    let dir = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+
+    // 1) Any command-line argument is immediately rejected with exit 2 and invalid refusal JSON,
+    //    even when stdin contains a valid `fixture` command that would otherwise exit 0.
+    let valid_fixture_stdin = br#"{"operation":"fixture","input":"must-not-run"}"#;
+    for arg in ["--help", "--unexpected", "extra-positional", ""] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_formal_local_host"))
+            .arg(arg)
+            .current_dir(dir.path())
+            .env_clear()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(valid_fixture_stdin)
+            .unwrap();
+        drop(child.stdin.take());
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "arg={arg}");
+        assert!(out.stdout.is_empty(), "arg={arg}");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&out.stderr).unwrap(),
+            json!({"status": "refused", "reason": "invalid"}),
+            "arg={arg}"
+        );
+    }
+
+    // 2) Real `formal_local_host` execute_task subprocess MUST emit live stderr JSON
+    //    (kills mutating `ClientRetryConfig::default().emit_live_stderr` to `false`!).
+    //    Test both pre-write TLS-drop failure (`provider_connect_failed`, `possibly_billed=false`,
+    //    `received_bytes=0`, no digest) and credential-alias refusal
+    //    (`formal_host_credential_alias_refused`).
+    let make_prep = |endpoint: &str, cred_key: &str, cred_secret: &str| {
+        let protocol = evo_core::model_protocol::ModelProtocolId::ChatCompletionsNonstreamV1;
+        let sampling = evo_core::model_protocol::SamplingProfileId::TemperatureZeroV1;
+        let provider =
+            RegisteredExternalProviderV3::from_configuration(RegisteredExternalProviderV2 {
+                id: "prov-proc-r2".into(),
+                schema_version: PROVIDER_CURRENT_SCHEMA.into(),
+                namespace: "ns-proc-r2".into(),
+                host_registration_id: "formal-host-v3-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+                endpoint: endpoint.into(),
+                provider_model: "model-proc-r2".into(),
+                model_digest: evo_core::hash(b"model-proc-r2"),
+                transport_code_digest: evo_core::hash(b"transport-code"),
+                credential_environment_key: cred_key.into(),
+                credential_principal: evo_core::hash(cred_secret.as_bytes()),
+                currency: "USD".into(),
+                pricing_version: "pricing-v1".into(),
+                input_micros_per_million_tokens: 1_000_000,
+                output_micros_per_million_tokens: 2_000_000,
+                max_output_tokens: 128,
+                authorized_by: "admin-a".into(),
+                service_category: ExternalServiceCategory::Model,
+                protocol_id: protocol,
+                sampling_profile: sampling,
+                sampling_digest: evo_core::model_protocol::sampling_digest_v1(protocol, sampling)
+                    .unwrap(),
+                request_timeout_seconds: 5,
+            })
+            .unwrap();
+        json!({
+            "call_id": "formal-call-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "dispatch_id": "disp-proc-r2",
+            "new_dispatch": true,
+            "projection": {
+                "bundle_digest": evo_core::hash(b"bundle"),
+                "instructions": ["solve task"],
+                "tools": []
+            },
+            "model_digest": provider.model_digest,
+            "provider_registration": provider
+        })
+    };
+
+    let ok_commit = json!({
+        "status": "complete",
+        "value": {
+            "receipt_id": null,
+            "capture_id": null,
+            "call_state": "finalized",
+            "response_usable": false,
+            "block_reason": "reconciled_without_response"
+        }
+    });
+
+    // 2a) Local TLS accept-and-drop -> provider_connect_failed with possibly_billed=false, received_bytes=0, no response_sha256!
+    {
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let drop_srv = tokio::spawn(async move {
+            let (s, _) = tcp.accept().await.unwrap();
+            drop(s);
+        });
+        let sock = dir.path().join("exec-r2-drop.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let prep_val = make_prep(
+            &format!("https://127.0.0.1:{}/v1/chat/completions", addr.port()),
+            PROV_KEY,
+            PROV_SECRET,
+        );
+        let ok_c = ok_commit.clone();
+        let auth = tokio::spawn(async move {
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let r1 = read_one_framed_json(&mut s1, MAX_DEFAULT_REQUEST_FRAME_BYTES).await;
+            assert_eq!(r1["command"]["operation"], "prepare_execution");
+            write_one_framed_json(&mut s1, &json!({"status": "complete", "value": prep_val})).await;
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let r2 = read_one_framed_json(&mut s2, MAX_COMMIT_EXECUTION_REQUEST_FRAME_BYTES).await;
+            assert_eq!(r2["command"]["operation"], "commit_execution");
+            assert_eq!(r2["command"]["outcome"]["kind"], "failed");
+            write_one_framed_json(&mut s2, &ok_c).await;
+        });
+        let payload = serde_json::to_vec(&json!({
+            "operation": "execute_task",
+            "socket": sock.to_str().unwrap(),
+            "expected_authority_uid": uid,
+            "credential_environment_key": SOCK_KEY,
+            "ticket_id": "ticket-proc-r2-drop",
+            "target_id": "t1",
+            "side": "candidate",
+            "mandatory_context": "ctx",
+            "task_input_utf8": "input",
+            "max_cost_micros": 1000,
+            "lease_seconds": 60
+        }))
+        .unwrap();
+        let dir_path = dir.path().to_path_buf();
+        let out = tokio::task::spawn_blocking(move || {
+            run_formal_local_host(
+                &dir_path,
+                &[(SOCK_KEY, SOCK_SECRET), (PROV_KEY, PROV_SECRET)],
+                &payload,
+            )
+        })
+        .await
+        .unwrap();
+        auth.await.unwrap();
+        drop_srv.await.unwrap();
+        assert_eq!(out.status.code(), Some(0));
+        let stderr_str = String::from_utf8_lossy(&out.stderr);
+        let lines: Vec<&str> = stderr_str.lines().collect();
+        assert_eq!(
+            lines.len(),
+            1,
+            "real binary execute_task must emit 1 live stderr diagnostic line, got {lines:?}"
+        );
+        let diag: Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(diag["event"], "formal_host_provider_call_failed");
+        assert_eq!(diag["ticket_id"], "ticket-proc-r2-drop");
+        assert_eq!(diag["dispatch_id"], "disp-proc-r2");
+        assert_eq!(
+            diag["call_id"],
+            "formal-call-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        );
+        assert_eq!(diag["failure_kind"], "provider_connect_failed");
+        assert_eq!(diag["possibly_billed"], false);
+        assert_eq!(diag["received_bytes"], 0);
+        assert!(diag.get("response_sha256").is_none());
+        assert!(!stderr_str.contains(PROV_SECRET));
+        assert!(!stderr_str.contains(SOCK_SECRET));
+    }
+
+    // 2b) Aliased provider secret == socket secret -> formal_host_credential_alias_refused on stderr!
+    {
+        let sock = dir.path().join("exec-r2-alias.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let prep_val = make_prep(
+            "https://provider.fixture.invalid/v1/chat/completions",
+            PROV_KEY,
+            SOCK_SECRET,
+        );
+        let ok_c = ok_commit.clone();
+        let auth = tokio::spawn(async move {
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let _ = read_one_framed_json(&mut s1, MAX_DEFAULT_REQUEST_FRAME_BYTES).await;
+            write_one_framed_json(&mut s1, &json!({"status": "complete", "value": prep_val})).await;
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let _ = read_one_framed_json(&mut s2, MAX_COMMIT_EXECUTION_REQUEST_FRAME_BYTES).await;
+            write_one_framed_json(&mut s2, &ok_c).await;
+        });
+        let payload = serde_json::to_vec(&json!({
+            "operation": "execute_task",
+            "socket": sock.to_str().unwrap(),
+            "expected_authority_uid": uid,
+            "credential_environment_key": SOCK_KEY,
+            "ticket_id": "ticket-proc-r2-alias",
+            "target_id": "t1",
+            "side": "candidate",
+            "mandatory_context": "ctx",
+            "task_input_utf8": "input",
+            "max_cost_micros": 1000,
+            "lease_seconds": 60
+        }))
+        .unwrap();
+        let dir_path = dir.path().to_path_buf();
+        let out = tokio::task::spawn_blocking(move || {
+            run_formal_local_host(
+                &dir_path,
+                &[(SOCK_KEY, SOCK_SECRET), (PROV_KEY, SOCK_SECRET)],
+                &payload,
+            )
+        })
+        .await
+        .unwrap();
+        auth.await.unwrap();
+        assert_eq!(out.status.code(), Some(0));
+        let stderr_str = String::from_utf8_lossy(&out.stderr);
+        let lines: Vec<&str> = stderr_str.lines().collect();
+        assert_eq!(lines.len(), 1, "expected 1 live stderr line, got {lines:?}");
+        let diag: Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(diag["event"], "formal_host_credential_alias_refused");
+        assert!(!stderr_str.contains(SOCK_SECRET));
+    }
 }
