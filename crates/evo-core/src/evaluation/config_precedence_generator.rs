@@ -1,4 +1,28 @@
 //! Closed public toy inputs; this factory grants no execution or evaluation authority.
+//!
+//! A semantic cluster is (template, layer set, key type). There are 3 templates
+//! and 5 key types, so each layer set yields 15 clusters. Later catalogs must fit
+//! next to this one without reusing a name (plan2:A4-01, plan2:LC-06b):
+//!
+//! | demand                                       | clusters |
+//! |----------------------------------------------|----------|
+//! | this catalog (D 7, T 8, S 8, A 7)            |       30 |
+//! | A-4: 27 Development + 24 AcceptanceEpoch     |       51 |
+//! | promotion: n = 177 x M = 1, AcceptanceEpoch  |      177 |
+//! | total if all three are disjoint              |      258 |
+//!
+//! | layer names | sets of 2 or more layers      | clusters |
+//! |-------------|-------------------------------|----------|
+//! | 3           |  4                            |       60 |
+//! | 4           | 11                            |      165 |
+//! | 5           | 26                            |      390 |
+//! | 5           | 15 (only sets with `defaults`)|      225 |
+//!
+//! So there are five layer names and every set of two or more of them is usable:
+//! 390 clusters, 360 outside this catalog, 132 spare. A set lists its layers in
+//! the order of [`LAYER_ORDER`], highest first, so precedence is read off the
+//! task itself. This catalog still holds only [`LAYER_COUNTS`]; the other 24
+//! sets are produced only when a selector names them.
 use super::{
     CONTROLLED_TASK_PROFILE_ID_V1, CONTROLLED_TASK_PROFILE_SCHEMA_V1,
     ControlledTaskAlphaRegistrationV1, ControlledTaskAnchorExpectedV1,
@@ -35,7 +59,44 @@ pub enum Template {
 pub enum Layers {
     L2,
     L3,
+    /// A layer set outside this module's own catalog.
+    Extended(ExtendedLayers),
 }
+/// Opaque index into the closed list of extended layer sets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExtendedLayers(u8);
+/// Every layer name, highest precedence first.
+pub const LAYER_ORDER: [&str; 5] = ["override", "local", "project", "user", "defaults"];
+// (task-id code, layers): all sets of two or more names except those of L2 and L3.
+const EXTENDED_LAYERS: [(&str, &[&str]); 24] = [
+    ("Sol", &["override", "local"]),
+    ("Sop", &["override", "project"]),
+    ("Sou", &["override", "user"]),
+    ("Slp", &["local", "project"]),
+    ("Slu", &["local", "user"]),
+    ("Sld", &["local", "defaults"]),
+    ("Spu", &["project", "user"]),
+    ("Spd", &["project", "defaults"]),
+    ("Sud", &["user", "defaults"]),
+    ("Solp", &["override", "local", "project"]),
+    ("Solu", &["override", "local", "user"]),
+    ("Sold", &["override", "local", "defaults"]),
+    ("Sopu", &["override", "project", "user"]),
+    ("Soud", &["override", "user", "defaults"]),
+    ("Slpu", &["local", "project", "user"]),
+    ("Slpd", &["local", "project", "defaults"]),
+    ("Slud", &["local", "user", "defaults"]),
+    ("Spud", &["project", "user", "defaults"]),
+    ("Solpu", &["override", "local", "project", "user"]),
+    ("Solpd", &["override", "local", "project", "defaults"]),
+    ("Solud", &["override", "local", "user", "defaults"]),
+    ("Sopud", &["override", "project", "user", "defaults"]),
+    ("Slpud", &["local", "project", "user", "defaults"]),
+    (
+        "Solpud",
+        &["override", "local", "project", "user", "defaults"],
+    ),
+];
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyType {
     B,
@@ -133,13 +194,27 @@ impl Layers {
         match self {
             Self::L2 => "L2",
             Self::L3 => "L3",
+            Self::Extended(set) => EXTENDED_LAYERS[usize::from(set.0)].0,
         }
     }
     pub fn names(self) -> &'static [&'static str] {
         match self {
             Self::L2 => &["override", "defaults"],
             Self::L3 => &["override", "project", "defaults"],
+            Self::Extended(set) => EXTENDED_LAYERS[usize::from(set.0)].1,
         }
+    }
+    /// All 26 usable layer sets: this catalog's two, then the extended ones.
+    pub fn all() -> impl Iterator<Item = Self> {
+        LAYER_COUNTS.into_iter().chain(
+            (0u8..)
+                .take(EXTENDED_LAYERS.len())
+                .map(|i| Self::Extended(ExtendedLayers(i))),
+        )
+    }
+    /// Exact match on names and order; no other spelling of a set exists.
+    pub fn from_names(names: &[&str]) -> Option<Self> {
+        Self::all().find(|set| set.names() == names)
     }
 }
 impl KeyType {
@@ -234,10 +309,18 @@ pub fn parse_case_selector(value: &Value) -> Result<ClosedCaseSelector> {
             .map(ClosedCaseSelector::Anchor)
             .ok_or_else(|| invalid("unknown anchor"));
     }
-    const KEYS: [&str; 5] = ["template", "layer_count", "key_type", "placement", "seed"];
-    if object.len() != KEYS.len() || KEYS.iter().any(|key| !object.contains_key(*key)) {
+    // `layer_count` names this catalog's two sets; `layers` names an extended set.
+    let extended = object.contains_key("layers");
+    let keys = [
+        "template",
+        if extended { "layers" } else { "layer_count" },
+        "key_type",
+        "placement",
+        "seed",
+    ];
+    if object.len() != keys.len() || keys.iter().any(|key| !object.contains_key(*key)) {
         return Err(invalid(
-            "selector fields must be exactly template/layer_count/key_type/placement/seed",
+            "selector fields must be exactly template/(layer_count|layers)/key_type/placement/seed",
         ));
     }
     let template = match object["template"].as_str() {
@@ -246,10 +329,21 @@ pub fn parse_case_selector(value: &Value) -> Result<ClosedCaseSelector> {
         Some("X") => Template::X,
         _ => return Err(invalid("unknown template")),
     };
-    let layer_count = match object["layer_count"].as_u64() {
-        Some(2) => Layers::L2,
-        Some(3) => Layers::L3,
-        _ => return Err(invalid("layer_count must be integer 2 or 3")),
+    let layer_count = if extended {
+        let names = object["layers"]
+            .as_array()
+            .and_then(|list| list.iter().map(Value::as_str).collect::<Option<Vec<_>>>())
+            .ok_or_else(|| invalid("layers must be an array of layer names"))?;
+        match Layers::from_names(&names) {
+            Some(set @ Layers::Extended(_)) => set,
+            _ => return Err(invalid("layers must name one extended set in order")),
+        }
+    } else {
+        match object["layer_count"].as_u64() {
+            Some(2) => Layers::L2,
+            Some(3) => Layers::L3,
+            _ => return Err(invalid("layer_count must be integer 2 or 3")),
+        }
     };
     let key_type = match object["key_type"].as_str() {
         Some("B") => KeyType::B,
@@ -372,7 +466,12 @@ impl GeneratedConfigCase {
         Ok(json!({"anchor":anchor.id(),"intent":intent,"task":self.material()}))
     }
 }
+/// This catalog's assignment. An extended set has none here; it reads as
+/// `AcceptanceEpoch`, which no development path accepts.
 pub fn partition_for(template: Template, layers: Layers, key: KeyType) -> DataUse {
+    if matches!(layers, Layers::Extended(_)) {
+        return DataUse::AcceptanceEpoch;
+    }
     let row = match template {
         Template::F => 0,
         Template::N => 2,
@@ -405,7 +504,9 @@ fn anchor_task(anchor: Anchor) -> (Template, Layers, KeyType, Placement, Seed, C
 fn layer_file(layer: &str) -> (&'static [&'static str], &'static str) {
     match layer {
         "override" => (&["override", "config.json"], "override/config.json"),
+        "local" => (&["local", "config.json"], "local/config.json"),
         "project" => (&["project", "config.json"], "project/config.json"),
+        "user" => (&["user", "config.json"], "user/config.json"),
         "defaults" => (&["defaults", "base.json"], "defaults/base.json"),
         _ => unreachable!("closed layer"),
     }
@@ -460,10 +561,14 @@ pub fn generate_case(selector: ClosedCaseSelector) -> Result<GeneratedConfigCase
             utf8: "x = 1\n".into(),
         });
     } else {
-        for &layer in layer_count.names() {
+        let names = layer_count.names();
+        for (rank, &layer) in names.iter().enumerate() {
             let mut inner = Map::new();
-            if placement != Placement::Z && (placement == Placement::E || layer == "defaults") {
-                let value = if layer == "override" {
+            let lowest = rank + 1 == names.len();
+            if placement != Placement::Z && (placement == Placement::E || lowest) {
+                // The highest layer holds the falsy or null value; each lower
+                // layer holds its own value, so a wrong order changes the answer.
+                let value = if rank == 0 {
                     match key_type {
                         KeyType::B => json!(false),
                         KeyType::I => json!(0),
@@ -471,18 +576,15 @@ pub fn generate_case(selector: ClosedCaseSelector) -> Result<GeneratedConfigCase
                         KeyType::N0 | KeyType::H => Value::Null,
                     }
                 } else {
-                    let prefix = if layer == "project" {
-                        "project"
-                    } else {
-                        "base"
+                    let (prefix, number) = match layer {
+                        "local" => ("local", 8 - 7 * seed.number()),
+                        "project" => ("project", 4 + seed.number()),
+                        "user" => ("user", 6 + seed.number()),
+                        _ => ("base", 2 + seed.number()),
                     };
                     match key_type {
                         KeyType::B => json!(true),
-                        KeyType::I => json!(if layer == "project" {
-                            4 + seed.number()
-                        } else {
-                            2 + seed.number()
-                        }),
+                        KeyType::I => json!(number),
                         KeyType::S => json!(format!("{prefix}-{}", seed.number())),
                         KeyType::N0 => json!(format!("{prefix}-note-{}", seed.number())),
                         KeyType::H => json!(format!("{prefix}-theme-{}", seed.number())),
@@ -525,6 +627,29 @@ pub fn generate_case(selector: ClosedCaseSelector) -> Result<GeneratedConfigCase
         files,
         intent,
     })
+}
+
+/// The case for a later catalog that assigns its own use to an extended cluster.
+/// This catalog's clusters keep the use fixed by [`partition_for`].
+pub fn generate_case_for_use(
+    selector: ClosedCaseSelector,
+    data_use: DataUse,
+) -> Result<GeneratedConfigCase> {
+    if !matches!(
+        selector,
+        ClosedCaseSelector::Task {
+            layer_count: Layers::Extended(_),
+            ..
+        }
+    ) {
+        return Err(invalid("use is fixed for this cluster"));
+    }
+    if !matches!(data_use, DataUse::Development | DataUse::AcceptanceEpoch) {
+        return Err(invalid("use must be Development or AcceptanceEpoch"));
+    }
+    let mut case = generate_case(selector)?;
+    case.data_use = data_use;
+    Ok(case)
 }
 
 // Preflight decoded allocation; braces and escaped quotes in strings remain data.
